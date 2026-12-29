@@ -1,0 +1,194 @@
+# Dustpan CI — every required suite must pass. Safe for fork PRs:
+# read-only GITHUB_TOKEN, no secrets, no pull_request_target, pinned actions.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  BITCOIN_VERSION: "28.1"
+  PYTHON_VERSION: "3.12"
+  # Well-known zero-value test vector only — never a funded key.
+  # (sign-cli / vendor-smoke use the same BIP32 testnet WIF.)
+
+jobs:
+  vendor:
+    name: Vendor audit + smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4.2.0
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5.4.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Audit + smoke
+        run: |
+          python3 tools/audit-vendor.py
+          node tools/vendor-smoke.mjs
+
+  decoder:
+    name: psbt-decoder tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4.2.0
+        with:
+          node-version: "22"
+      - name: Run decoder node tests
+        working-directory: psbt-decoder
+        run: |
+          set -euo pipefail
+          for f in test/test-*.js; do
+            echo "== $f =="
+            node "$f"
+          done
+
+  server-sign:
+    name: Server hardening + sign-psbt CLI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5.4.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install embit
+        run: pip install embit==0.8.0
+      - name: Server hardening
+        run: python3 tests/test_server_hardening.py
+      - name: sign-psbt CLI
+        run: python3 tests/test_sign_psbt_cli.py
+
+  playwright:
+    name: Playwright (unit + security + pages)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5.4.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install Playwright + Chromium
+        run: |
+          pip install playwright==1.66.1
+          python3 -m playwright install --with-deps chromium
+      - name: Unit suite
+        run: python3 tests/test_psbt_builder.py
+      - name: Security hardening
+        run: python3 tests/test_security_hardening.py
+      - name: GitHub Pages static mode
+        run: python3 tests/test_pages_static.py
+
+  offline:
+    name: Offline build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5.4.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Build offline HTML
+        run: |
+          python3 tools/build-offline.py
+          test -f dist/dustpan-offline.html
+          test -s dist/dustpan-offline.html
+      - name: Offline CSP self-check (unit section also covers file://)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          html = Path("dist/dustpan-offline.html").read_text(encoding="utf-8")
+          assert "connect-src 'none'" in html, "offline CSP missing connect-src none"
+          assert "__OFFLINE_BUILD__" in html, "offline flag missing"
+          assert "offlineDecoderDoc" in html, "embedded decoder missing"
+          print("offline build checks ok")
+          PY
+
+  regtest:
+    name: Regtest E2E + connect + Coldcard sim
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5.4.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install Playwright + Chromium
+        run: |
+          pip install playwright==1.66.1 embit==0.8.0
+          python3 -m playwright install --with-deps chromium
+      - name: Download Bitcoin Core (sha256 verified)
+        run: |
+          set -euo pipefail
+          VER="${BITCOIN_VERSION}"
+          ARCH="x86_64-linux-gnu"
+          BASE="https://bitcoincore.org/bin/bitcoin-core-${VER}"
+          curl -fsSL -o SHA256SUMS "${BASE}/SHA256SUMS"
+          curl -fsSL -o bitcoin.tar.gz "${BASE}/bitcoin-${VER}-${ARCH}.tar.gz"
+          grep "bitcoin-${VER}-${ARCH}.tar.gz$" SHA256SUMS | sha256sum -c -
+          tar -xzf bitcoin.tar.gz
+          sudo cp "bitcoin-${VER}/bin/bitcoind" "bitcoin-${VER}/bin/bitcoin-cli" /usr/local/bin/
+          bitcoind --version | head -1
+      - name: Regtest E2E
+        run: python3 tests/test_regtest_e2e.py
+      - name: Connect-bridge mode
+        run: python3 tests/test_connect_mode.py
+      - name: Coldcard simulation (bitcoin-cli, no firmware)
+        run: python3 tests/test_coldcard_simulation.py
+
+  # Stable merge gate: fails if any required job failed, was cancelled, or was skipped.
+  all-checks-passed:
+    name: All checks passed
+    if: always()
+    needs:
+      - vendor
+      - decoder
+      - server-sign
+      - playwright
+      - offline
+      - regtest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify every required job succeeded
+        run: |
+          set -euo pipefail
+          results=(
+            "${{ needs.vendor.result }}"
+            "${{ needs.decoder.result }}"
+            "${{ needs.server-sign.result }}"
+            "${{ needs.playwright.result }}"
+            "${{ needs.offline.result }}"
+            "${{ needs.regtest.result }}"
+          )
+          names=(vendor decoder server-sign playwright offline regtest)
+          failed=0
+          for i in "${!results[@]}"; do
+            r="${results[$i]}"
+            n="${names[$i]}"
+            echo "$n -> $r"
+            if [[ "$r" != "success" ]]; then
+              echo "::error::Required job '$n' did not succeed (result=$r)"
+              failed=1
+            fi
+          done
+          exit "$failed"

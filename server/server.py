@@ -25,6 +25,13 @@ Usage:
     python3 server/server.py [port] --connect [host[:rpcport]] \
         [--chain {mainnet,testnet4,regtest}] \
         [--rpccookie FILE | --rpcuser USER --rpcpassword PASS]
+    python3 server/server.py [port] --lan   # bind 0.0.0.0 (default is 127.0.0.1)
+
+Security (local test server only — production is static GitHub Pages):
+  - Binds 127.0.0.1 by default; pass --lan to expose on all interfaces.
+  - CORS reflects only http://127.0.0.1 / http://localhost origins.
+  - Static files are allowlisted (HTML/JS/assets/vendor/psbt-decoder); secrets
+    like settings.json, .env, and .git are never served.
 """
 
 import argparse
@@ -41,7 +48,7 @@ import tempfile
 import threading
 import time
 from http.server import HTTPServer, SimpleHTTPRequestHandler
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 # Resolve paths relative to this script
 _DIR = os.path.dirname(os.path.abspath(__file__))
@@ -51,6 +58,65 @@ _PROJECT_ROOT = os.path.dirname(_DIR)
 _regtest_node = None     # RegtestNode, when _mode == "regtest"
 _connect_node = None     # ConnectNode, when _mode == "connect"
 _mode = "static"         # "static" | "regtest" | "connect"
+_bind_host = "127.0.0.1" # set by run_server(); used for CORS fallback
+_listen_port = 8000
+
+# Static files this local server may expose. Production does not use server.py.
+_STATIC_ALLOW_EXACT = frozenset({
+    "index.html",
+    "donate.html",
+    "app.js",
+    "donate.js",
+    "qr_generator.js",
+    "LICENSE",
+    "README.md",
+    "favicon.ico",
+})
+_STATIC_ALLOW_PREFIXES = (
+    "assets/",
+    "vendor/",
+    "psbt-decoder/",
+)
+_STATIC_DENY_NAMES = frozenset({
+    "settings.json",
+    ".env",
+    ".env.local",
+    ".git",
+    ".gitmodules",
+    ".gitignore",
+})
+
+
+def _cors_origin_for_request(handler):
+    """Return an Access-Control-Allow-Origin value, never '*'."""
+    origin = (handler.headers.get("Origin") or "").strip()
+    if origin:
+        try:
+            u = urlparse(origin)
+        except Exception:
+            u = None
+        if u and u.scheme in ("http", "https") and u.hostname in ("127.0.0.1", "localhost"):
+            return origin
+    return f"http://{_bind_host}:{_listen_port}"
+
+
+def _static_path_allowed(url_path):
+    """Allowlist check for static GETs. url_path is the URL path (no query)."""
+    raw = unquote(url_path.split("?", 1)[0])
+    if not raw or raw == "/":
+        rel = "index.html"
+    else:
+        rel = raw.lstrip("/")
+    if ".." in rel.split("/") or rel.startswith("/"):
+        return False
+    base = rel.split("/", 1)[0]
+    if base in _STATIC_DENY_NAMES or rel in _STATIC_DENY_NAMES:
+        return False
+    if any(part.startswith(".") for part in rel.split("/") if part):
+        return False
+    if rel in _STATIC_ALLOW_EXACT:
+        return True
+    return any(rel.startswith(p) for p in _STATIC_ALLOW_PREFIXES)
 
 
 # ============================================================
@@ -515,10 +581,20 @@ def _fees_connect(node):
 # ============================================================
 
 class PsbtServerHandler(SimpleHTTPRequestHandler):
-    """Serves static files from project root + API endpoints for regtest/connect."""
+    """Serves allowlisted static files from project root + API for regtest/connect."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=_PROJECT_ROOT, **kwargs)
+
+    def do_OPTIONS(self):
+        # Preflight for browser tools hitting the API from another loopback port.
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", _cors_origin_for_request(self))
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -537,7 +613,9 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
             txid = path.split("/api/tx/")[1].split("/hex")[0]
             self._handle_raw_tx(txid)
         else:
-            # Serve static files
+            if not _static_path_allowed(path):
+                self._send_json({"error": "Not found"}, 404)
+                return
             super().do_GET()
 
     def do_POST(self):
@@ -691,7 +769,8 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", len(body))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", _cors_origin_for_request(self))
+        self.send_header("Vary", "Origin")
         self.end_headers()
         self.wfile.write(body)
 
@@ -700,7 +779,8 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", len(body))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", _cors_origin_for_request(self))
+        self.send_header("Vary", "Origin")
         self.end_headers()
         self.wfile.write(body)
 
@@ -742,10 +822,15 @@ class ReusableTCPServer(HTTPServer):
 # ============================================================
 
 def run_server(port=8000, regtest=False, connect_value=None, chain=None,
-               rpccookie=None, rpcuser=None, rpcpassword=None):
+               rpccookie=None, rpcuser=None, rpcpassword=None, lan=False):
     """Start the HTTP server, optionally spawning a regtest node (--regtest)
-    or bridging an existing one (--connect)."""
-    global _regtest_node, _connect_node, _mode
+    or bridging an existing one (--connect).
+
+    Binds 127.0.0.1 by default. Pass lan=True (--lan) to bind 0.0.0.0.
+    """
+    global _regtest_node, _connect_node, _mode, _bind_host, _listen_port
+    _bind_host = "0.0.0.0" if lan else "127.0.0.1"
+    _listen_port = port
 
     if regtest:
         for binary in ["bitcoind", "bitcoin-cli"]:
@@ -782,8 +867,11 @@ def run_server(port=8000, regtest=False, connect_value=None, chain=None,
               f"blocks={info.get('blocks')}")
         print()
 
-    server = ReusableTCPServer(("0.0.0.0", port), PsbtServerHandler)
-    print(f"Dustpan Server running on http://localhost:{port}")
+    server = ReusableTCPServer((_bind_host, port), PsbtServerHandler)
+    print(f"Dustpan Server running on http://127.0.0.1:{port}"
+          + (f" (bound {_bind_host})" if lan else " (localhost only)"))
+    if lan:
+        print("  WARNING: --lan binds all interfaces. Use only on a trusted network.")
     if _mode == "regtest":
         print("  Mode: REGTEST (test coins, no real value)")
     elif _mode == "connect":
@@ -830,6 +918,9 @@ if __name__ == "__main__":
                              "Linux: ~/.bitcoin; regtest/testnet4 subdirs)")
     parser.add_argument("--rpcuser", default=None, help="--connect only")
     parser.add_argument("--rpcpassword", default=None, help="--connect only")
+    parser.add_argument("--lan", action="store_true",
+                        help="bind 0.0.0.0 instead of 127.0.0.1 (exposes the "
+                             "server on all interfaces; default is localhost-only)")
     args = parser.parse_args()
 
     if args.regtest and args.connect is not None:
@@ -841,4 +932,4 @@ if __name__ == "__main__":
 
     run_server(args.port, regtest=args.regtest, connect_value=args.connect,
               chain=args.chain, rpccookie=args.rpccookie,
-              rpcuser=args.rpcuser, rpcpassword=args.rpcpassword)
+              rpcuser=args.rpcuser, rpcpassword=args.rpcpassword, lan=args.lan)

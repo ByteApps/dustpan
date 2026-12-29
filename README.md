@@ -200,6 +200,13 @@ python3 tests/test_regtest_e2e.py
 # and one browser pass proving network auto-select + UI fetch through it
 python3 tests/test_connect_mode.py
 
+# Security / Pages / CLI (also covered by CI)
+python3 tests/test_server_hardening.py
+python3 tests/test_sign_psbt_cli.py
+python3 tests/test_security_hardening.py
+python3 tests/test_pages_static.py          # /dustpan/ subpath, mocked APIs, no server.py
+python3 tools/build-offline.py             # offline single-file build
+
 # Coldcard simulation tests -- 43 tests, requires bitcoind + embit (~120s)
 # Simulates Coldcard signing via bitcoin-cli walletprocesspsbt
 python3 tests/test_coldcard_simulation.py
@@ -241,11 +248,14 @@ Fund the wallet at the [testnet4 faucet](https://mempool.space/testnet4/faucet).
 
 ### CLI Signing Tool
 
-For hot wallet signing without Bitcoin Core:
+For hot wallet signing without Bitcoin Core. The WIF is never taken from argv
+(process lists / shell history) — use the environment, a file, or a prompt:
 
 ```bash
 pip install embit
-python3 tools/sign-psbt.py unsigned.psbt <WIF-private-key>
+DUSTPAN_WIF='c...' python3 tools/sign-psbt.py unsigned.psbt
+# or:
+python3 tools/sign-psbt.py unsigned.psbt --wif-file ./key.wif
 # Outputs: unsigned-signed.psbt
 ```
 
@@ -262,6 +272,36 @@ python3 tools/sign-psbt.py unsigned.psbt <WIF-private-key>
 - [embit](https://github.com/diybitcoin/embit): `pip install embit` (for `tools/sign-psbt.py` and Coldcard tests)
 - [ckcc-protocol](https://github.com/Coldcard/ckcc-protocol): `pip install ckcc-protocol` (for real Coldcard MK4 tests only)
 - Bitcoin Core v30+ (for regtest E2E tests only)
+
+## Continuous Integration
+
+Every pull request and push to `main` runs GitHub Actions (`.github/workflows/ci.yml`):
+
+| Job | What it covers |
+|-----|----------------|
+| Vendor audit + smoke | `tools/audit-vendor.py` + `tools/vendor-smoke.mjs` |
+| psbt-decoder tests | Pinned submodule’s `node test/test-*.js` |
+| Server hardening + sign-psbt CLI | Localhost bind/CORS/allowlist; WIF via env/`--wif-file` |
+| Playwright (unit + security + pages) | Browser unit suite, security hardening, `/dustpan/` static hosting with mocked APIs |
+| Offline build | `tools/build-offline.py` + CSP/`__OFFLINE_BUILD__` checks |
+| Regtest E2E + connect + Coldcard sim | Bitcoin Core (sha256-verified download), `server.py --regtest` / `--connect`, bitcoin-cli Coldcard simulation |
+
+The merge gate job is named exactly **`All checks passed`**. It fails if any required job failed, was cancelled, or was skipped. No path filters; fork PRs get a read-only `GITHUB_TOKEN` and no secrets.
+
+**Excluded from CI (need secrets, private infra, hardware, or real funds):**
+
+| Suite | Why excluded |
+|-------|----------------|
+| `comparison` (`test_core_tx_comparison.py`) | Needs the private companion `prime/ui-automation/node-env.sh` Pi node |
+| `cc-regtest` / `cc-testnet4` / `cc-website` | Need Coldcard firmware simulator (`COLDCARD_FIRMWARE`) or a physical MK4 |
+| `test_testnet4_e2e.py` | Needs a funded `TESTNET4_WIF` (real testnet4 coins) |
+| Interactive Coldcard volume tests | Need a mounted COLDCARD disk / human interaction |
+
+Run the full local plan with `python3 tests/run_all.py` (add `--testnet4` only when you intend to spend testnet4 funds that return to the same WIF).
+
+### Backend / explorer trust
+
+UTXO lists, fee estimates, and raw previous transactions come from mempool.space by default, or from a custom esplora-compatible backend you configure (localhost / same-origin only — see CSP). Dustpan does **not** send WIF private keys to any network endpoint (only derived addresses). A compromised or malicious explorer can lie about balances and fee rates; SegWit/Taproot signatures commit to input amounts, so a lying amount usually yields a rejected broadcast rather than silent theft — but you should still verify every destination and amount in the Transaction Preview (and prefer your own node when privacy matters). Production GitHub Pages never runs `server/server.py`; that process is a local test/dev bridge only.
 
 ## Content Security Policy
 

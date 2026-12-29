@@ -510,8 +510,8 @@ def run_tests():
                     const rows = document.querySelectorAll('[data-utxo]');
                     return Array.from(rows).map((r, i) => ({
                         index: i,
-                        hasWif: !!r.getAttribute('data-wif'),
-                        wifPrefix: (r.getAttribute('data-wif') || '')[0] || 'none'
+                        hasWif: !!(window._fn.getRowWif(r) || r.getAttribute('data-has-wif')),
+                        wifPrefix: (window._fn.getRowWif(r) || '')[0] || 'none'
                     }));
                 }""")
                 print(f"\n  UTXO WIF info:")

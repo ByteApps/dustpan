@@ -1105,10 +1105,13 @@ def run_tests(page, base_url, cli, server_url):
     test("wif fetch: at least 1 UTXO row", utxo_count >= 1,
          f"got {utxo_count}")
 
-    # Verify data-wif attribute is set
-    data_wif_val = page.evaluate(
+    # WIF must not be in a DOM attribute; WeakMap hook holds it
+    data_wif_attr = page.evaluate(
         "() => document.querySelector('[data-utxo]').getAttribute('data-wif')")
-    test("wif fetch: data-wif attribute set", data_wif_val == kp_wif["wif"])
+    test("wif fetch: data-wif attribute absent", data_wif_attr in (None, ""))
+    data_wif_val = page.evaluate(
+        "() => window._fn.getRowWif(document.querySelector('[data-utxo]'))")
+    test("wif fetch: getRowWif returns key", data_wif_val == kp_wif["wif"])
 
     # Verify WIF toggle shows checkmark
     wif_toggle = page.evaluate(

@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 """Sign a PSBT file with a WIF private key.
 
-Usage: python3 tools/sign-psbt.py <psbt-file> <wif>
+Usage:
+    DUSTPAN_WIF='c...' python3 tools/sign-psbt.py <psbt-file>
+    python3 tools/sign-psbt.py <psbt-file> --wif-file /path/to/key.wif
+
+The WIF is never taken from argv (process lists / shell history). Prefer the
+DUSTPAN_WIF environment variable, or --wif-file, or an interactive prompt.
 
 Outputs: <psbt-file>-signed.psbt in the same directory.
 Requires: pip install embit
 """
 
+from __future__ import annotations
+
 import argparse
+import getpass
 import os
 import sys
 
@@ -19,10 +27,41 @@ except ImportError:
     sys.exit(1)
 
 
+def load_wif(args) -> str:
+    if args.wif_file:
+        with open(args.wif_file, encoding="utf-8") as f:
+            wif = f.read().strip()
+        if not wif:
+            raise SystemExit(f"Error: empty WIF file: {args.wif_file}")
+        return wif
+    env = os.environ.get("DUSTPAN_WIF", "").strip()
+    if env:
+        return env
+    if sys.stdin.isatty():
+        wif = getpass.getpass("WIF (input hidden): ").strip()
+        if wif:
+            return wif
+    raise SystemExit(
+        "Error: no WIF provided. Set DUSTPAN_WIF, pass --wif-file PATH, "
+        "or run interactively to be prompted."
+    )
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Sign a PSBT file with a WIF private key")
+    parser = argparse.ArgumentParser(
+        description="Sign a PSBT file with a WIF private key "
+                    "(WIF from DUSTPAN_WIF, --wif-file, or prompt — never argv).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Examples:\n"
+               "  DUSTPAN_WIF='c...' python3 tools/sign-psbt.py unsigned.psbt\n"
+               "  python3 tools/sign-psbt.py unsigned.psbt --wif-file ./key.wif\n",
+    )
     parser.add_argument("psbt_file", help="Path to the unsigned PSBT file")
-    parser.add_argument("wif", help="WIF-encoded private key")
+    parser.add_argument(
+        "--wif-file",
+        metavar="PATH",
+        help="Read the WIF from this file (single line). Preferred over a prompt.",
+    )
     args = parser.parse_args()
 
     if not os.path.isfile(args.psbt_file):
@@ -39,12 +78,19 @@ def main():
         sys.exit(1)
 
     try:
-        key = ec.PrivateKey.from_wif(args.wif)
+        wif = load_wif(args)
+        key = ec.PrivateKey.from_wif(wif)
+    except SystemExit:
+        raise
     except Exception as e:
         print(f"Error parsing WIF: {e}", file=sys.stderr)
         sys.exit(1)
 
-    sigs_added = psbt.sign_with(key)
+    try:
+        sigs_added = psbt.sign_with(key)
+    except Exception as e:
+        print(f"Error signing PSBT: {e}", file=sys.stderr)
+        sys.exit(1)
 
     if sigs_added == 0:
         print("Warning: no inputs matched this key (0 signatures added)", file=sys.stderr)

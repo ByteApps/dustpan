@@ -1354,10 +1354,18 @@ def run_tests(page, base_url):
          "not a psbt" in feedback.lower(),
          f"got {feedback}")
 
-    # Raw transaction hex → sets finalTxHex and shows broadcast section
-    # Build a fake raw tx hex (version 2 + segwit marker + dummy data)
+    # Raw transaction hex → sets finalTxHex and shows broadcast section.
+    # Truncated hex is not a parseable tx; with no session intent the scan
+    # path asks for an informed confirm (auto-accepted here). Clear any
+    # leftover Create-step intent so this exercises the foreign-tx confirm
+    # path rather than the intent-mismatch reject.
     raw_tx_hex = "02000000" + "0001" + "aa" * 100  # 216 hex chars
-    page.evaluate('() => { window._fn.showCard("cardBroadcast"); }')
+    page.evaluate("""() => {
+        window._fn.clearIntent();
+        window._fn.finalTxHex = null;
+        window._fn.showCard("cardBroadcast");
+    }""")
+    _all_dialogs.clear()
     page.evaluate(f'() => window._fn.handleScannedQR("{raw_tx_hex}")')
     final_tx = page.evaluate("() => window._fn.finalTxHex")
     test("handleScannedQR: raw tx hex sets finalTxHex",
@@ -1371,9 +1379,14 @@ def run_tests(page, base_url):
     test("handleScannedQR: raw tx shows broadcast section",
          broadcast_visible,
          f"broadcastSection visible={broadcast_visible}")
+    test("handleScannedQR: raw tx without intent prompts confirm",
+         any("decode" in d.lower() or "destination" in d.lower() or "trust" in d.lower()
+             for d in _all_dialogs),
+         f"got {_all_dialogs}")
 
     # Version 1 raw tx also detected
     raw_tx_v1 = "01000000" + "bb" * 50
+    _all_dialogs.clear()
     page.evaluate(f'() => window._fn.handleScannedQR("{raw_tx_v1}")')
     final_tx_v1 = page.evaluate("() => window._fn.finalTxHex")
     test("handleScannedQR: version 1 raw tx detected",
@@ -1514,9 +1527,11 @@ def run_tests(page, base_url):
     test("WIF toggle: shows checkmark when WIF present",
          '\u2714' in wif_toggle_text, f"got '{wif_toggle_text}'")
 
-    # Check data-wif attribute is set
+    # WIF must NOT be in a DOM attribute; use the WeakMap hook instead
     data_wif = page.evaluate("() => document.querySelector('[data-utxo]').getAttribute('data-wif')")
-    test("data-wif attribute: set on UTXO row", data_wif == 'cTestWif')
+    test("data-wif attribute: absent on UTXO row", data_wif in (None, ""))
+    via_api = page.evaluate("() => window._fn.getRowWif(document.querySelector('[data-utxo]'))")
+    test("getRowWif: returns accepted WIF", via_api == 'cTestWif')
 
     # Add another UTXO without WIF → false (mixed)
     page.evaluate("""() => {
@@ -1985,7 +2000,7 @@ def run_tests(page, base_url):
         // Row on the Create step: outpoint 11..11:0 with a WIF
         window._fn.addInput(null, '11'.repeat(32), 0, 100000, spk);
         const row = document.querySelector('#utxoContainer [data-utxo]');
-        row.setAttribute('data-wif', kp.toWIF());
+        window._fn.setRowWif(row, kp.toWIF());
         // Uploaded PSBT spends a DIFFERENT outpoint (22..22:0)
         const psbt = window._fn.createPsbtFromInputs(
             [{ txid: '22'.repeat(32), vout: 0, value: 100000, scriptPubKey: spk }],

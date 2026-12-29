@@ -18,6 +18,9 @@
     let finalPsbt = null;
     let finalTxHex = null;
     let lastPsbt = null;
+    // Frozen Create-step intent: list of {scriptHex, value} for the outputs the
+    // user built. Combine / raw-tx scan must match this when present (H4).
+    let intentSnapshot = null;
     let previousNetwork = document.getElementById('network').value;
 
     // PSBT accumulator for combining file-uploaded and QR-scanned PSBTs
@@ -208,10 +211,12 @@
               alert('Scanned transaction rejected:\n\n' + scanErr);
               return;
             }
-            document.getElementById('qrScanProgress').textContent = 'Signed transaction scanned!';
             stopQrScanner();
-            finalTxHex = data.toLowerCase();
-            finalPsbt = null;
+            if (!acceptFinalTxHex(data.toLowerCase(), { fromScan: true })) {
+              document.getElementById('qrScanProgress').textContent = 'Scanned transaction rejected.';
+              return;
+            }
+            document.getElementById('qrScanProgress').textContent = 'Signed transaction scanned!';
             renderFinalPreview();
             document.getElementById('combinedResult').innerText = finalTxHex;
             // Show broadcast section (already on the broadcast card)
@@ -760,7 +765,11 @@
         const totalBtc = (totalSats / 1e8).toFixed(8).replace(/\.?0+$/, '');
         const label = document.createElement('div');
         label.className = 'utxo-source-label';
-        label.innerHTML = `From: ${address} <span style="float:right;color:#f7931a;font-weight:bold;">${totalBtc} BTC (${utxos.length} UTXO${utxos.length !== 1 ? 's' : ''})</span>`;
+        label.appendChild(document.createTextNode('From: ' + address + ' '));
+        const span = document.createElement('span');
+        span.style.cssText = 'float:right;color:#f7931a;font-weight:bold;';
+        span.textContent = `${totalBtc} BTC (${utxos.length} UTXO${utxos.length !== 1 ? 's' : ''})`;
+        label.appendChild(span);
         document.getElementById('utxoContainer').appendChild(label);
 
         // Add each UTXO as a compact fetched row
@@ -1111,7 +1120,11 @@
             const totalBtc = (totalSats / 1e8).toFixed(8).replace(/\.?0+$/, '');
             const label = document.createElement('div');
             label.className = 'utxo-source-label';
-            label.innerHTML = `From: ${addr} (${type}) <span style="float:right;color:#f7931a;font-weight:bold;">${totalBtc} BTC (${utxos.length} UTXO${utxos.length !== 1 ? 's' : ''})</span>`;
+            label.appendChild(document.createTextNode(`From: ${addr} (${type}) `));
+            const span = document.createElement('span');
+            span.style.cssText = 'float:right;color:#f7931a;font-weight:bold;';
+            span.textContent = `${totalBtc} BTC (${utxos.length} UTXO${utxos.length !== 1 ? 's' : ''})`;
+            label.appendChild(span);
             document.getElementById('utxoContainer').appendChild(label);
 
             for (const utxo of utxos) {
@@ -1289,17 +1302,46 @@
       try { ECPair.fromWIF(input, getSelectedNetwork()); return true; } catch { return false; }
     }
 
+    // WIFs live in a WeakMap keyed by the UTXO row element — never in a DOM
+    // attribute (data-wif), where XSS, extensions, or inspect-element could
+    // read them. data-has-wif="1" is only a boolean UI marker.
+    const wifByRow = new WeakMap();
+    function setRowWif(row, wif) {
+      if (!row) return;
+      const v = (wif || '').trim();
+      if (v) {
+        wifByRow.set(row, v);
+        row.setAttribute('data-has-wif', '1');
+      } else {
+        wifByRow.delete(row);
+        row.removeAttribute('data-has-wif');
+      }
+    }
+    function getRowWif(row) {
+      return (row && wifByRow.get(row)) || '';
+    }
+    function clearRowWif(row) { setRowWif(row, ''); }
+
     function allUtxosHaveWif() {
       const rows = document.querySelectorAll('#utxoContainer [data-utxo]');
       if (rows.length === 0) return false;
-      return Array.from(rows).every(row => row.getAttribute('data-wif'));
+      return Array.from(rows).every(row => !!getRowWif(row));
     }
 
     function someUtxosHaveWif() {
       const rows = document.querySelectorAll('#utxoContainer [data-utxo]');
       if (rows.length === 0) return false;
-      const withWif = Array.from(rows).filter(row => row.getAttribute('data-wif'));
+      const withWif = Array.from(rows).filter(row => !!getRowWif(row));
       return withWif.length > 0 && withWif.length < rows.length;
+    }
+
+    function escapeHtml(s) {
+      return String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     // Step indicator wizard functions
@@ -1374,6 +1416,8 @@
       lastPsbt = null;
       finalPsbt = null;
       finalTxHex = null;
+      clearIntent();
+      document.querySelectorAll('#utxoContainer [data-utxo]').forEach(clearRowWif);
       hidePsbtResult();
       document.getElementById('wifSignResult').style.display = 'none';
       // Clear accumulator and list
@@ -1493,13 +1537,13 @@
         toggle.textContent = open ? 'HW wallet info ▾' : 'HW wallet info ▸';
       });
 
-      // WIF private key toggle + data-wif tracking
+      // WIF private key toggle — secret stays in wifByRow, not a DOM attribute
       const wifToggle = div.querySelector('.wif-toggle');
       const wifFields = div.querySelector('.wif-fields');
       const wifInput = div.querySelector('.wif-key');
       wifToggle.addEventListener('click', () => {
         const open = wifFields.classList.toggle('open');
-        const wifPrefix = div.getAttribute('data-wif') ? '\u2714\uFE0F ' : '';
+        const wifPrefix = getRowWif(div) ? '\u2714\uFE0F ' : '';
         wifToggle.textContent = wifPrefix + (open ? 'WIF private key \u25be' : 'WIF private key \u25b8');
       });
       wifInput.addEventListener('input', () => {
@@ -1507,16 +1551,17 @@
         if (wif) {
           try {
             ECPair.fromWIF(wif, getSelectedNetwork());
-            div.setAttribute('data-wif', wif);
+            setRowWif(div, wif);
+            wifInput.value = '';
             wifToggle.textContent = '\u2714\uFE0F WIF private key \u25b8';
             wifFields.classList.remove('open');
             colourField(wifInput, true);
           } catch {
-            div.removeAttribute('data-wif');
+            clearRowWif(div);
             colourField(wifInput, false);
           }
         } else {
-          div.removeAttribute('data-wif');
+          clearRowWif(div);
           wifToggle.textContent = 'WIF private key \u25b8';
         }
         updateStepLayout();
@@ -1588,7 +1633,7 @@
           const totalSats = utxos.reduce((s, u) => s + (+u.querySelectorAll('input')[2].value || 0), 0);
           const totalBtc = (totalSats / 1e8).toFixed(8).replace(/\.?0+$/, '');
           const span = label.querySelector('span');
-          if (span) span.innerHTML = `${totalBtc} BTC (${utxos.length} UTXO${utxos.length !== 1 ? 's' : ''})`;
+          if (span) span.textContent = `${totalBtc} BTC (${utxos.length} UTXO${utxos.length !== 1 ? 's' : ''})`;
         }
       });
     }
@@ -1596,27 +1641,59 @@
     function addFetchedInput(txid, vout, value, scriptPubKey, address, hwInfo = null, wif = null) {
       const div = document.createElement('div');
       div.setAttribute('data-utxo', '');
-      if (wif) div.setAttribute('data-wif', wif);
       div.className = 'utxo-fetched';
+      if (wif) setRowWif(div, wif);
 
       const shortTxid = txid.slice(0, 10) + '\u2026' + txid.slice(-6);
       const formattedSats = Number(value).toLocaleString();
 
-      div.innerHTML = `
-        <input type="hidden" value="${txid}">
-        <input type="hidden" value="${vout}">
-        <input type="hidden" value="${value}">
-        <input type="hidden" class="script-input" value="${scriptPubKey}">
+      const mkHidden = (val, cls) => {
+        const inp = document.createElement('input');
+        inp.type = 'hidden';
+        if (cls) inp.className = cls;
+        inp.value = String(val);
+        return inp;
+      };
+      div.appendChild(mkHidden(txid));
+      div.appendChild(mkHidden(vout));
+      div.appendChild(mkHidden(value));
+      div.appendChild(mkHidden(scriptPubKey, 'script-input'));
 
-        <div class="utxo-fetched-row">
-          <span class="utxo-txid" title="${txid}:${vout}">${shortTxid}<b>:${vout}</b></span>
-          <span class="utxo-sats">${formattedSats} sats</span>
-          <button type="button" class="remove">\u2715</button>
-        </div>
-        <div class="utxo-fetched-addr" title="${address}">${address}</div>
-        ${hwInfo ? `
-        <span class="hw-toggle">HW wallet info \u25b8</span>
-        <div class="hw-fields">
+      const row = document.createElement('div');
+      row.className = 'utxo-fetched-row';
+      const txSpan = document.createElement('span');
+      txSpan.className = 'utxo-txid';
+      txSpan.title = `${txid}:${vout}`;
+      txSpan.appendChild(document.createTextNode(shortTxid));
+      const bold = document.createElement('b');
+      bold.textContent = `:${vout}`;
+      txSpan.appendChild(bold);
+      row.appendChild(txSpan);
+      const sats = document.createElement('span');
+      sats.className = 'utxo-sats';
+      sats.textContent = `${formattedSats} sats`;
+      row.appendChild(sats);
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'remove';
+      removeBtn.textContent = '\u2715';
+      row.appendChild(removeBtn);
+      div.appendChild(row);
+
+      const addrEl = document.createElement('div');
+      addrEl.className = 'utxo-fetched-addr';
+      addrEl.title = String(address || '');
+      addrEl.textContent = String(address || '');
+      div.appendChild(addrEl);
+
+      if (hwInfo) {
+        const hwToggle = document.createElement('span');
+        hwToggle.className = 'hw-toggle';
+        hwToggle.textContent = 'HW wallet info \u25b8';
+        div.appendChild(hwToggle);
+        const hwFields = document.createElement('div');
+        hwFields.className = 'hw-fields';
+        hwFields.innerHTML = `
           <div class="row" style="margin-top:0.3rem;">
             <input class="hw-xfp" placeholder="Master fingerprint (8 hex, e.g. aabbccdd)" style="width:200px;">
             <input class="hw-path" placeholder="Derivation path (e.g. m/84'/0'/0'/0/5)" style="flex:1;">
@@ -1626,32 +1703,51 @@
           </div>
           <div class="row" style="margin-top:0.3rem;">
             <input class="grow hw-pubkey" placeholder="Public key (66 hex, compressed)">
-          </div>
-        </div>` : (wif ? '' : `
-        <div class="hw-hint" style="font-size:0.78rem;color:var(--text-secondary);margin-top:0.3rem;">
-          Hardware wallet? Fetch with the wallet's <strong>zpub/xpub</strong> instead of this address &mdash; that adds the key origin (fingerprint, path, public key) the device needs to sign. A plain address cannot be given one.
-        </div>`)}
-        <span class="wif-toggle">WIF private key \u25b8</span>
-        <div class="wif-fields">
-          <div class="row" style="margin-top:0.3rem;">
-            <input class="grow wif-key" placeholder="WIF private key" readonly
-                   style="font-family:'Courier New',monospace;font-size:0.82rem;">
-          </div>
-        </div>
-      `;
+          </div>`;
+        div.appendChild(hwFields);
+      } else if (!wif) {
+        const hint = document.createElement('div');
+        hint.className = 'hw-hint';
+        hint.style.cssText = 'font-size:0.78rem;color:var(--text-secondary);margin-top:0.3rem;';
+        hint.appendChild(document.createTextNode('Hardware wallet? Fetch with the wallet\'s '));
+        const strong = document.createElement('strong');
+        strong.textContent = 'zpub/xpub';
+        hint.appendChild(strong);
+        hint.appendChild(document.createTextNode(' instead of this address — that adds the key origin (fingerprint, path, public key) the device needs to sign. A plain address cannot be given one.'));
+        div.appendChild(hint);
+      }
+
+      const wifToggle = document.createElement('span');
+      wifToggle.className = 'wif-toggle';
+      wifToggle.textContent = (wif ? '\u2714\uFE0F ' : '') + 'WIF private key \u25b8';
+      div.appendChild(wifToggle);
+      const wifFieldsDiv = document.createElement('div');
+      wifFieldsDiv.className = 'wif-fields';
+      const wifRow = document.createElement('div');
+      wifRow.className = 'row';
+      wifRow.style.marginTop = '0.3rem';
+      const wifInput = document.createElement('input');
+      wifInput.className = 'grow wif-key';
+      wifInput.type = 'password';
+      wifInput.placeholder = wif ? 'WIF accepted (cleared from field)' : 'WIF private key';
+      wifInput.autocomplete = 'off';
+      wifInput.spellcheck = false;
+      wifInput.readOnly = !!wif;
+      wifInput.style.cssText = "font-family:'Courier New',monospace;font-size:0.82rem;";
+      wifRow.appendChild(wifInput);
+      wifFieldsDiv.appendChild(wifRow);
+      div.appendChild(wifFieldsDiv);
 
       document.getElementById('utxoContainer').appendChild(div);
 
       div.querySelector('.remove').addEventListener('click', () => {
+        clearRowWif(div);
         div.remove();
         removeOrphanedSourceLabels();
         updateFeeCalc();
         updateStepLayout();
       });
 
-      // HW fields exist only on xpub-scanned rows (pre-populated). A plain
-      // address row cannot be given a correct key origin by hand, so it shows
-      // a hint pointing at the zpub fetch instead.
       const toggle = div.querySelector('.hw-toggle');
       const hwFields = div.querySelector('.hw-fields');
       const xpubInput = div.querySelector('.hw-xpub');
@@ -1663,6 +1759,8 @@
         pathInput.value = hwInfo.path;
         pubkeyInput.value = hwInfo.pubkey;
         pubkeyInput.readOnly = true;
+        const xfpInput = div.querySelector('.hw-xfp');
+        if (xfpInput && hwInfo.xfp) xfpInput.value = hwInfo.xfp;
         toggle.textContent = hwPrefix + 'HW wallet info \u25b8';
         toggle.addEventListener('click', () => {
           const open = hwFields.classList.toggle('open');
@@ -1670,22 +1768,28 @@
         });
       }
 
-      // WIF toggle + pre-population
-      const wifToggle = div.querySelector('.wif-toggle');
-      const wifFieldsDiv = div.querySelector('.wif-fields');
-      const wifInput = div.querySelector('.wif-key');
-      const wifPrefix = wif ? '\u2714\uFE0F ' : '';
-      if (wif) {
-        wifInput.value = wif;
-        wifToggle.textContent = wifPrefix + 'WIF private key \u25b8';
-      }
       wifToggle.addEventListener('click', () => {
         const open = wifFieldsDiv.classList.toggle('open');
-        const currentWifPrefix = div.getAttribute('data-wif') ? '\u2714\uFE0F ' : '';
+        const currentWifPrefix = getRowWif(div) ? '\u2714\uFE0F ' : '';
         wifToggle.textContent = currentWifPrefix + (open ? 'WIF private key \u25be' : 'WIF private key \u25b8');
       });
+      wifInput.addEventListener('input', () => {
+        if (wifInput.readOnly) return;
+        const v = wifInput.value.trim();
+        if (!v) { clearRowWif(div); wifToggle.textContent = 'WIF private key \u25b8'; updateStepLayout(); return; }
+        try {
+          ECPair.fromWIF(v, getSelectedNetwork());
+          setRowWif(div, v);
+          wifInput.value = '';
+          wifInput.placeholder = 'WIF accepted (cleared from field)';
+          wifFieldsDiv.classList.remove('open');
+          wifToggle.textContent = '\u2714\uFE0F WIF private key \u25b8';
+        } catch {
+          clearRowWif(div);
+        }
+        updateStepLayout();
+      });
 
-      // Auto-derive pubkey from xpub + path
       function tryDerivePubkey() {
         if (!xpubInput || !pathInput || !pubkeyInput) return;
         const xpub = xpubInput.value.trim();
@@ -1706,6 +1810,7 @@
         xpubInput.addEventListener('input', tryDerivePubkey);
         pathInput.addEventListener('input', tryDerivePubkey);
       }
+      updateStepLayout();
     }
 
 
@@ -1714,24 +1819,43 @@
       div.setAttribute('data-output', '');
       div.style.marginBottom = '1rem';
 
-      div.innerHTML = `
-        <div class="row">
-          <input class="output-address" placeholder="address" value="${address}">
-          <div style="display:flex;flex-direction:column">
-            <input class="output-value" placeholder="sats" value="${value}" style="width:110px;" type="number">
-            <small class="output-pct" style="text-align:right;color:var(--text-secondary);font-size:0.75rem"></small>
-          </div>
-          <label class="wipe-label"><input type="checkbox" class="output-wipe"> Wipe</label>
-          <button type="button" class="remove">✕</button>
-        </div>
-      `;
+      const row = document.createElement('div');
+      row.className = 'row';
+      const addrInput = document.createElement('input');
+      addrInput.className = 'output-address';
+      addrInput.placeholder = 'address';
+      addrInput.value = address || '';
+      row.appendChild(addrInput);
+      const valWrap = document.createElement('div');
+      valWrap.style.cssText = 'display:flex;flex-direction:column';
+      const valInput = document.createElement('input');
+      valInput.className = 'output-value';
+      valInput.placeholder = 'sats';
+      valInput.type = 'number';
+      valInput.style.width = '110px';
+      valInput.value = value === '' || value === undefined || value === null ? '' : String(value);
+      valWrap.appendChild(valInput);
+      const pct = document.createElement('small');
+      pct.className = 'output-pct';
+      pct.style.cssText = 'text-align:right;color:var(--text-secondary);font-size:0.75rem';
+      valWrap.appendChild(pct);
+      row.appendChild(valWrap);
+      const wipeLabel = document.createElement('label');
+      wipeLabel.className = 'wipe-label';
+      const wipeChk = document.createElement('input');
+      wipeChk.type = 'checkbox';
+      wipeChk.className = 'output-wipe';
+      wipeLabel.appendChild(wipeChk);
+      wipeLabel.appendChild(document.createTextNode(' Wipe'));
+      row.appendChild(wipeLabel);
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'remove';
+      removeBtn.textContent = '\u2715';
+      row.appendChild(removeBtn);
+      div.appendChild(row);
 
       document.getElementById('outputContainer').appendChild(div);
-
-      const addrInput = div.querySelector('.output-address');
-      const valInput  = div.querySelector('.output-value');
-      const wipeChk   = div.querySelector('.output-wipe');
-      const removeBtn = div.querySelector('.remove');
 
       addrInput.addEventListener('input', () => {
         const net     = getSelectedNetwork();
@@ -1765,12 +1889,34 @@
     }
 
     function gatherOutputs() {
+      // Map of known addresses -> genuine derivation (from input HW fields only).
+      // Used so a self-send / change output that pays an address we already
+      // identified can carry bip32Derivation without fabricating metadata.
+      const known = new Map();
+      document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
+        const xfp = row.querySelector('.hw-xfp');
+        const path = row.querySelector('.hw-path');
+        const pub = row.querySelector('.hw-pubkey');
+        const addrEl = row.querySelector('.utxo-fetched-addr');
+        const addr = addrEl ? addrEl.textContent.trim() : '';
+        if (addr && xfp && path && pub && xfp.value.trim() && path.value.trim() && pub.value.trim()) {
+          known.set(addr, {
+            xfp: xfp.value.trim(),
+            derivationPath: path.value.trim().replace(/[hH]/g, "'"),
+            pubkey: pub.value.trim(),
+          });
+        }
+      });
+
       const outputs = Array.from(document.querySelectorAll('#outputContainer [data-output]')).map(r => {
         const addr = r.querySelector('.output-address').value.trim();
         const val  = parseInt(r.querySelector('.output-value').value) || 0;
-        return { address: addr, value: val };
+        const o = { address: addr, value: val };
+        const k = known.get(addr);
+        if (k) Object.assign(o, k);
+        return o;
       }).filter(o => o.address && o.value > 0);
-      // Include tip output if > 0
+      // Include tip output if > 0 (no derivation — tip address is not ours)
       const tipSats = parseInt(document.getElementById('tipSats').value) || 0;
       const tipAddr = document.getElementById('tipAddress').value.trim();
       if (tipSats > 0 && tipAddr) {
@@ -2111,11 +2257,12 @@
         (input.tapBip32Derivation && input.tapBip32Derivation.length)));
 
       if (isTaproot) {
+        // Issue #1: the PSBT must carry the UNTWEAKED internal key. Prefer the
+        // key already on the input; otherwise derive it from this WIF (never
+        // from the tweaked output key in scriptPubKey).
         if (!input.tapInternalKey) {
-          throw new Error(
-            'taproot input has no tapInternalKey, so it cannot be signed. ' +
-            'Supply the WIF or the xpub + derivation path for this input.'
-          );
+          const internal = toXOnly(Buffer.from(kp.publicKey));
+          psbt.updateInput(index, { tapInternalKey: internal });
         }
         const tweaked = kp.tweak(
           bitcoin.crypto.taggedHash('TapTweak', toXOnly(Buffer.from(kp.publicKey)))
@@ -2206,12 +2353,37 @@
       }
 
       // ---------------- add outputs ----------------
+      // Attach bip32Derivation / tapBip32Derivation only when fingerprint,
+      // path, and pubkey are all genuinely known (issue #2). Never invent them.
       let totalOutput = 0;
       for (const o of outputs) {
-        psbt.addOutput({
+        const outData = {
           address: o.address,
           value:   BigInt(o.value),
-        });
+        };
+        if (o.xfp && o.pubkey && o.derivationPath) {
+          try {
+            const net = network;
+            const spk = Buffer.from(bitcoin.address.toOutputScript(o.address, net)).toString('hex');
+            if (isTaprootScript(spk)) {
+              outData.tapBip32Derivation = [{
+                masterFingerprint: Buffer.from(o.xfp, 'hex'),
+                pubkey: toXOnly(Buffer.from(o.pubkey, 'hex')),
+                path: o.derivationPath,
+                leafHashes: [],
+              }];
+            } else {
+              outData.bip32Derivation = [{
+                masterFingerprint: Buffer.from(o.xfp, 'hex'),
+                pubkey: Buffer.from(o.pubkey, 'hex'),
+                path: o.derivationPath,
+              }];
+            }
+          } catch (e) {
+            // Address/network mismatch — leave the output bare rather than guess.
+          }
+        }
+        psbt.addOutput(outData);
         totalOutput += o.value;
       }
 
@@ -2255,6 +2427,128 @@
           }
         }
       }
+    }
+
+    // ---------------- Intent integrity (H4) ----------------
+    // Freeze the Create-step outputs so a substituted signed PSBT / raw tx
+    // cannot be finalized or broadcast without either matching that intent or
+    // an explicit confirmation of destinations and amounts.
+
+    function outsFromPsbtOrTx(hexOrPsbt) {
+      const network = getSelectedNetwork();
+      let outs = [];
+      if (typeof hexOrPsbt === 'string') {
+        const hex = hexOrPsbt.trim().toLowerCase();
+        if (hex.startsWith('70736274ff')) {
+          const psbt = bitcoin.Psbt.fromHex(hex, { network });
+          outs = psbt.txOutputs.map(o => ({
+            scriptHex: Buffer.from(o.script).toString('hex'),
+            value: Number(o.value),
+            address: (() => { try { return bitcoin.address.fromOutputScript(o.script, network); } catch { return null; } })(),
+          }));
+        } else {
+          const tx = bitcoin.Transaction.fromHex(hex);
+          outs = tx.outs.map(o => ({
+            scriptHex: Buffer.from(o.script).toString('hex'),
+            value: Number(o.value),
+            address: (() => { try { return bitcoin.address.fromOutputScript(o.script, network); } catch { return null; } })(),
+          }));
+        }
+      } else {
+        // bitcoin.Psbt instance
+        outs = hexOrPsbt.txOutputs.map(o => ({
+          scriptHex: Buffer.from(o.script).toString('hex'),
+          value: Number(o.value),
+          address: (() => { try { return bitcoin.address.fromOutputScript(o.script, network); } catch { return null; } })(),
+        }));
+      }
+      return outs;
+    }
+
+    function freezeIntentFromPsbt(psbt) {
+      intentSnapshot = {
+        outs: outsFromPsbtOrTx(psbt).map(o => ({ scriptHex: o.scriptHex, value: o.value, address: o.address })),
+        network: document.getElementById('network').value,
+      };
+      return intentSnapshot;
+    }
+
+    function clearIntent() { intentSnapshot = null; }
+
+    function formatIntentOuts(outs) {
+      return outs.map((o, i) => {
+        const btc = (o.value / 1e8).toFixed(8).replace(/\.?0+$/, '');
+        return `  #${i}: ${o.address || o.scriptHex.slice(0, 20) + '…'} = ${o.value} sats (${btc} BTC)`;
+      }).join('\n');
+    }
+
+    function assertMatchesIntent(hexOrPsbt) {
+      if (!intentSnapshot) return { ok: true, skipped: true };
+      const got = outsFromPsbtOrTx(hexOrPsbt);
+      const want = intentSnapshot.outs;
+      if (got.length !== want.length) {
+        return {
+          ok: false,
+          error: `Output count mismatch: intended ${want.length}, got ${got.length}.\n\nIntended:\n${formatIntentOuts(want)}\n\nGot:\n${formatIntentOuts(got)}`,
+        };
+      }
+      for (let i = 0; i < want.length; i++) {
+        if (got[i].scriptHex !== want[i].scriptHex || Number(got[i].value) !== Number(want[i].value)) {
+          return {
+            ok: false,
+            error: `Output #${i} does not match the transaction you created.\n\nIntended:\n${formatIntentOuts(want)}\n\nGot:\n${formatIntentOuts(got)}`,
+          };
+        }
+      }
+      return { ok: true };
+    }
+
+    function confirmForeignFinalTx(outs) {
+      const msg =
+        'This finalized transaction was not built in this session (or its outputs differ from what you created).\n\n' +
+        'Destinations and amounts:\n' + formatIntentOuts(outs) + '\n\n' +
+        'Verify every address and amount carefully before continuing. Continue?';
+      return confirm(msg);
+    }
+
+    function acceptFinalTxHex(hex, opts = {}) {
+      const clean = String(hex || '').trim().toLowerCase();
+      const witErr = checkFinalTxWitness(clean);
+      if (witErr) {
+        alert('Transaction rejected:\n\n' + witErr);
+        return false;
+      }
+      // outsFromPsbtOrTx throws on truncated/non-tx hex. Keep the scan/file
+      // path usable (unit tests and air-gap QRs may hand us hex that is not
+      // a fully parseable tx) while still requiring an informed confirm when
+      // there is no session intent.
+      let outs = null;
+      try { outs = outsFromPsbtOrTx(clean); } catch (e) { outs = null; }
+      if (intentSnapshot) {
+        if (!outs) {
+          alert('Not accepting this transaction: could not decode outputs to verify against what you created.');
+          return false;
+        }
+        const check = assertMatchesIntent(clean);
+        if (!check.ok) {
+          alert('Not accepting this transaction:\n\n' + check.error);
+          return false;
+        }
+      } else if (opts.fromScan || opts.requireConfirm) {
+        if (outs) {
+          if (!confirmForeignFinalTx(outs)) return false;
+        } else {
+          const preview = clean.slice(0, 64) + (clean.length > 64 ? '…' : '');
+          if (!confirm(
+            'Could not fully decode this transaction\'s outputs.\n\n' +
+            'Only continue if you trust this QR/file.\n\nHex prefix:\n' + preview + '\n\nContinue?')) {
+            return false;
+          }
+        }
+      }
+      finalTxHex = clean;
+      if (!opts.keepPsbt) finalPsbt = null;
+      return true;
     }
 
     // ---------------- Transaction preview (PSBT Decoder) ----------------
@@ -2352,6 +2646,9 @@
       if (offline) {
         const network = decoderNetworkName();
         frame.addEventListener('load', () => {
+          // Sandboxed srcdoc frames have an opaque origin, so the target must
+          // be '*'; the decoder bootstrap ignores messages whose source is
+          // not window.parent (see tools/build-offline.py).
           frame.contentWindow.postMessage({ type: 'psbt-decoder:load', hex, network }, '*');
         }, { once: true });
         frame.srcdoc = getOfflineDecoderDoc();
@@ -2375,7 +2672,10 @@
     }
 
     window.addEventListener('message', (e) => {
+      // Only accept height updates from our own preview iframes (source check).
+      // Opaque-origin sandboxed frames report origin "null".
       if (!e.data || e.data.type !== 'psbt-decoder:height') return;
+      if (e.origin !== 'null' && e.origin !== location.origin && e.origin !== '') return;
       const h = Number(e.data.height);
       if (!Number.isFinite(h)) return;
       document.querySelectorAll('.tx-preview-frame').forEach(f => {
@@ -2462,7 +2762,7 @@
             pubkey: pubkeyInput ? pubkeyInput.value.trim() : '',
             // Needed so taproot inputs can resolve their internal key even when
             // no explicit pubkey field was filled in (the WIF-sweep case).
-            wif: row.getAttribute('data-wif') || '',
+            wif: getRowWif(row),
           };
         });
         // The rule: every input needs either its private key (WIF) or complete
@@ -2519,6 +2819,7 @@
         document.getElementById('feeCalc').textContent = `Transaction fee: ${fee} sats`;
 
         lastPsbt = psbt;
+        freezeIntentFromPsbt(psbt);
 
         // WIF inline signing mode
         if (allUtxosHaveWif()) {
@@ -2527,7 +2828,7 @@
           // "Can not finalize input" from finalizeAllInputs().
           const signFailures = [];
           for (let i = 0; i < utxoRows.length; i++) {
-            const wifVal = utxoRows[i].getAttribute('data-wif');
+            const wifVal = getRowWif(utxoRows[i]);
             if (!wifVal) continue;
             try {
               signInputWithWif(psbt, i, wifVal, net);
@@ -2542,6 +2843,12 @@
           psbt.finalizeAllInputs();
           finalPsbt = psbt;
           finalTxHex = psbt.extractTransaction().toHex();
+          const intentCheck = assertMatchesIntent(finalTxHex);
+          if (!intentCheck.ok) {
+            throw new Error(intentCheck.error);
+          }
+          // Drop WIFs from memory once the tx is fully signed.
+          document.querySelectorAll('#utxoContainer [data-utxo]').forEach(clearRowWif);
 
           document.getElementById('psbtResult').style.display = 'none';
           document.getElementById('wifSignResult').style.display = '';
@@ -2564,11 +2871,17 @@
           console.log('[PSBT] Mixed mode: WIF inputs left unsigned for HW wallet signing');
         }
         document.getElementById('psbtHex').textContent = Buffer.from(psbt.toBuffer()).toString('hex');
-        renderTxPreview('psbtPreview', document.getElementById('psbtHex').textContent);
         document.getElementById('qrDisplay').style.display = 'none';
         if (window._qrInterval) { clearInterval(window._qrInterval); window._qrInterval = null; }
         document.getElementById('wifSignResult').style.display = 'none';
+        // Show the result before the preview iframe work so a decoder/preview
+        // failure cannot leave a successful PSBT invisible to the user.
         document.getElementById('psbtResult').style.display = '';
+        try {
+          renderTxPreview('psbtPreview', document.getElementById('psbtHex').textContent);
+        } catch (previewErr) {
+          console.warn('Transaction preview failed:', previewErr);
+        }
       } catch (e) {
         alert('Error creating PSBT: ' + e.message);
       }
@@ -2670,7 +2983,7 @@
 
         const wifByOutpoint = new Map();
         utxoRows.forEach(row => {
-          const wifVal = row.getAttribute('data-wif');
+          const wifVal = getRowWif(row);
           if (!wifVal) return;
           const inputs = row.querySelectorAll('input');
           const txid = inputs[0].value.trim().toLowerCase();
@@ -2729,8 +3042,18 @@
         const extractedHex = combined.extractTransaction().toHex();
         const postErr = checkFinalTxWitness(extractedHex);
         if (postErr) throw new Error(postErr);
+        if (intentSnapshot) {
+          const intentCheck = assertMatchesIntent(extractedHex);
+          if (!intentCheck.ok) throw new Error(intentCheck.error);
+        } else {
+          const outs = outsFromPsbtOrTx(extractedHex);
+          if (!confirmForeignFinalTx(outs)) {
+            throw new Error('Combine cancelled: destinations/amounts were not confirmed.');
+          }
+        }
         finalPsbt = combined;
         finalTxHex = extractedHex;
+        document.querySelectorAll('#utxoContainer [data-utxo]').forEach(clearRowWif);
         document.getElementById('combinedResult').innerText = finalTxHex;
         renderFinalPreview();
         psbtAccumulator.length = 0;
@@ -3340,8 +3663,13 @@
         // Fetch QR scanner
         parseFetchQrData, handleFetchScannedQR,
         startFetchQrScanner, stopFetchQrScanner,
-        // WIF support
+        // WIF support (WeakMap — never data-wif attributes)
         isWif, fetchUtxosFromWif, allUtxosHaveWif, someUtxosHaveWif,
+        getRowWif, setRowWif, clearRowWif,
+        // Intent integrity (H4)
+        freezeIntentFromPsbt, clearIntent, assertMatchesIntent, acceptFinalTxHex,
+        outsFromPsbtOrTx, confirmForeignFinalTx,
+        get intentSnapshot() { return intentSnapshot; },
         // Tip
         updateTipSummary, recalcTipIfPreset, updateTipAddress, getTipOutputCount,
         get TIP_ADDRESSES() { return TIP_ADDRESSES; },
