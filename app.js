@@ -3495,7 +3495,7 @@
     updateBroadcastLabel();
 
     const TIP_ADDRESSES = {
-      mainnet: 'bc1qrfagrsfrm8erdsmrku3fgq5yc573zyp2q3uje8',
+      mainnet: 'bc1qkmg7qek6vuuw6hqp9sm06krzcr7pwd5jhcr43f',
       testnet: 'tb1q2ylq48ne37ng9clds23xjcrxp8hmn707j5vpyk',
       regtest: 'bcrt1qrx4ree6dujheqmpd62cnws9zs0eak8v7vtuhv9',
     };

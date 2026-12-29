@@ -1688,8 +1688,26 @@ def run_tests(page, base_url):
     page.select_option("#network", "mainnet")
     time.sleep(1)
     tip_addr = page.evaluate("() => document.getElementById('tipAddress').value")
-    test("mainnet tip address", tip_addr == "bc1qrfagrsfrm8erdsmrku3fgq5yc573zyp2q3uje8",
-         f"got '{tip_addr}'")
+    # ByteApps donation address (graffito); tip % stays 0.99% by default.
+    BYTEAPPS_MAINNET = "bc1qkmg7qek6vuuw6hqp9sm06krzcr7pwd5jhcr43f"
+    LEGACY_MAINNET = "bc1qrfagrsfrm8erdsmrku3fgq5yc573zyp2q3uje8"
+    test("mainnet tip address is ByteApps donation address",
+         tip_addr == BYTEAPPS_MAINNET, f"got '{tip_addr}'")
+    test("mainnet tip address is not the legacy address", tip_addr != LEGACY_MAINNET)
+    tip_map = page.evaluate("() => window._fn.TIP_ADDRESSES")
+    test("TIP_ADDRESSES.mainnet is ByteApps address",
+         tip_map.get("mainnet") == BYTEAPPS_MAINNET, f"got {tip_map}")
+    test("TIP_ADDRESSES.testnet unchanged",
+         tip_map.get("testnet") == "tb1q2ylq48ne37ng9clds23xjcrxp8hmn707j5vpyk")
+    test("TIP_ADDRESSES.regtest unchanged",
+         tip_map.get("regtest") == "bcrt1qrx4ree6dujheqmpd62cnws9zs0eak8v7vtuhv9")
+    # Default tip preset must stay on at 0.99% (address change must not touch %).
+    active_pct = page.evaluate("""() => {
+        const btn = document.querySelector('.tip-preset.active');
+        return btn ? btn.dataset.pct : null;
+    }""")
+    test("after network switch: default tip preset still 0.99%", active_pct == "0.99",
+         f"got {active_pct}")
 
     page.select_option("#network", "regtest")
     time.sleep(1)

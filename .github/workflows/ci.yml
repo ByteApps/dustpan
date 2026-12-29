@@ -129,6 +129,10 @@ jobs:
           assert "connect-src 'none'" in html, "offline CSP missing connect-src none"
           assert "__OFFLINE_BUILD__" in html, "offline flag missing"
           assert "offlineDecoderDoc" in html, "embedded decoder missing"
+          BYTEAPPS = "bc1qkmg7qek6vuuw6hqp9sm06krzcr7pwd5jhcr43f"
+          LEGACY = "bc1qrfagrsfrm8erdsmrku3fgq5yc573zyp2q3uje8"
+          assert BYTEAPPS in html, "offline build missing ByteApps tip/donation address"
+          assert LEGACY not in html, "offline build still contains legacy tip/donation address"
           print("offline build checks ok")
           PY
 

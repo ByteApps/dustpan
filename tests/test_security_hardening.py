@@ -11,6 +11,7 @@ import os
 import socket
 import sys
 import threading
+import time
 import traceback
 
 from playwright.sync_api import sync_playwright
@@ -335,6 +336,78 @@ def main():
                 and ("mempool" in readme)
                 and ("utxo" in readme or "address" in readme),
             )
+
+            # ----------------------------------------------------------
+            section("Donation / tip address: ByteApps mainnet destination")
+            # ----------------------------------------------------------
+            BYTEAPPS = "bc1qkmg7qek6vuuw6hqp9sm06krzcr7pwd5jhcr43f"
+            LEGACY = "bc1qrfagrsfrm8erdsmrku3fgq5yc573zyp2q3uje8"
+            # Source files that must carry the ByteApps address (and not the legacy one).
+            tip_sources = [
+                "app.js",
+                "index.html",
+                "donate.html",
+                "donate.js",
+                "README.md",
+            ]
+            for rel in tip_sources:
+                text = open(os.path.join(_ROOT, rel), encoding="utf-8").read()
+                test(f"{rel} contains ByteApps tip/donation address", BYTEAPPS in text)
+                test(f"{rel} does not contain legacy tip/donation address", LEGACY not in text)
+            # Condensed / substring forms of the legacy address must also be gone.
+            legacy_fragments = ("rfagrsfrm8erd", "qrfagrsfrm", "q3uje8")
+            for rel in tip_sources:
+                text = open(os.path.join(_ROOT, rel), encoding="utf-8").read()
+                for frag in legacy_fragments:
+                    test(f"{rel} has no legacy fragment {frag!r}", frag not in text)
+            # Gift Paper Wallet note applied only to the old address — must be gone.
+            donate_html = open(os.path.join(_ROOT, "donate.html"), encoding="utf-8").read()
+            readme_raw = open(os.path.join(_ROOT, "README.md"), encoding="utf-8").read()
+            test(
+                "donate.html has no Bitcoin Gift Paper Wallet generation note",
+                "Gift Paper Wallet" not in donate_html and "generated-with" not in donate_html,
+            )
+            test(
+                "README has no Bitcoin Gift Paper Wallet generation note for tip address",
+                "Gift Paper Wallet" not in readme_raw,
+            )
+            # Live donation page: address display + bitcoin: URI.
+            # `base` is .../index.html — do not append relative paths to it.
+            root = f"http://127.0.0.1:{port}"
+            page.goto(f"{root}/donate.html", wait_until="domcontentloaded", timeout=15000)
+            time.sleep(0.4)
+            donate_addr = page.evaluate(
+                "() => (document.getElementById('addressDisplay') || {}).textContent || ''"
+            )
+            donate_addr = donate_addr.strip()
+            test("donate page shows ByteApps address", donate_addr == BYTEAPPS, f"got {donate_addr!r}")
+            href = page.evaluate(
+                """() => {
+                  const a = document.querySelector('a[href^="bitcoin:"]');
+                  return a ? a.getAttribute('href') : '';
+                }"""
+            )
+            test(
+                "donate page bitcoin: URI uses ByteApps address",
+                href == f"bitcoin:{BYTEAPPS}",
+                f"got {href!r}",
+            )
+            # Tip panel on main page must show ByteApps on mainnet with 0.99% still default-on.
+            page.goto(base, wait_until="domcontentloaded", timeout=15000)
+            page.wait_for_function("() => window._fn !== undefined", timeout=20000)
+            time.sleep(0.3)
+            page.select_option("#network", "mainnet")
+            time.sleep(0.3)
+            tip_val = page.evaluate("() => document.getElementById('tipAddress').value")
+            test("index tipAddress input is ByteApps mainnet address", tip_val == BYTEAPPS, f"got {tip_val!r}")
+            active_pct = page.evaluate(
+                """() => {
+                  const btn = document.querySelector('.tip-preset.active');
+                  return btn ? btn.dataset.pct : null;
+                }"""
+            )
+            test("default tip preset remains 0.99% after address migration", active_pct == "0.99",
+                 f"got {active_pct}")
 
             browser.close()
     except Exception:

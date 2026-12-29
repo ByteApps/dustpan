@@ -1,4 +1,4 @@
-    const ADDRESS = 'bc1qrfagrsfrm8erdsmrku3fgq5yc573zyp2q3uje8';
+    const ADDRESS = 'bc1qkmg7qek6vuuw6hqp9sm06krzcr7pwd5jhcr43f';
     const BIP21_URI = 'bitcoin:' + ADDRESS;
 
     (function() {

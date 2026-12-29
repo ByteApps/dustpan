@@ -338,9 +338,7 @@ Building and maintaining open-source Bitcoin tools takes time, caffeine, and com
 
 <div align="center">
 
-**`bc1qrfagrsfrm8erdsmrku3fgq5yc573zyp2q3uje8`**
-
-*This address was generated using [₿itcoin Gift Paper Wallet](https://objsal.github.io/bitcoin-gift-paper-wallet/)*
+**`bc1qkmg7qek6vuuw6hqp9sm06krzcr7pwd5jhcr43f`**
 
 </div>
 
