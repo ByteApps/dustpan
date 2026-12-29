@@ -149,7 +149,8 @@ SIGNING_HELPERS_JS = r"""() => {
 def signing_sections(browser, base):
     """Output metadata, sighash policy, HD origin registry, form edits (A-D)."""
     state = {"tip": 900000, "accept": True, "posts": [], "utxos": {}, "hold": False, "held": [],
-             "hold_tx": False, "held_tx": [], "hold_tip": False, "held_tip": []}
+             "hold_tx": False, "held_tx": [], "hold_tip": False, "held_tip": [],
+             "hold_post": False, "held_post": []}
     dialogs: list[tuple[str, str]] = []
     page = browser.new_context().new_page()
     page.add_init_script("window.__TEST_MODE__ = true;")
@@ -165,6 +166,9 @@ def signing_sections(browser, base):
         url = req.url
         if req.method == "POST" and url.endswith("/tx"):
             state["posts"].append(req.post_data)
+            if state["hold_post"]:
+                state["held_post"].append(rt)
+                return None
             return rt.fulfill(status=200, content_type="text/plain", body="ab" * 32)
         if url.endswith("/blocks/tip/height"):
             if state["hold_tip"]:
@@ -1426,6 +1430,103 @@ def signing_sections(browser, base):
     test("failed lookup keeps the dialog open; closing it then keeps the warning",
          kept and not dialog_open() and "Could not check: 0/0" in status(), status())
     state["hold"] = False
+
+    # ----------------------------------------------------------
+    section("Signing L. A late broadcast answer leaves the new page alone")
+    # ----------------------------------------------------------
+    TXID = "cd" * 32
+
+    def start_broadcast():
+        """Create, sign and broadcast a WIF sweep; stop at the POST. Returns (ready, txid)."""
+        page.select_option("#network", "testnet")
+        page.evaluate("() => T.form([[T.key('p2wpkh'), true]])")
+        click("#createPsbt")
+        sent = page.evaluate("() => window._fn.finalTxHex")
+        txid = page.evaluate("(h) => window._bitcoin.Transaction.fromHex(h).getId()", sent) if sent else ""
+        state["posts"].clear()
+        state["held_post"].clear()
+        state["hold_post"] = True
+        click("#broadcastTx")
+        ok = waiting("post", 1) and state["posts"] == [sent] and bool(sent)
+        state["hold_post"] = False
+        ok = ok and rows() == 1 and wifs() == 1 and not dialogs and result() == ""
+        return ok and page.evaluate("() => !!window._fn.intentSnapshot"), txid
+
+    def result():
+        return page.text_content("#broadcastResult")
+
+    def answer_post(how):
+        rt = state["held_post"].pop(0)
+        dialogs.clear()
+        if how is None:
+            rt.abort()
+        else:
+            rt.fulfill(status=how[0], content_type="text/plain", body=how[1],
+                       headers={"Access-Control-Allow-Origin": "*"})
+        page.wait_for_timeout(400)
+
+    def page_state():
+        """What the user sees and holds: keys, results, card, button labels."""
+        return page.evaluate("""() => { const F = window._fn; return JSON.stringify({
+          wifs: [...document.querySelectorAll('#utxoContainer [data-utxo]')].map(r => F.getRowWif(r)),
+          rows: document.getElementById('utxoContainer').innerHTML,
+          intent: F.intentSnapshot, form: F.createdForm, tx: F.finalTxHex,
+          result: document.getElementById('broadcastResult').innerText,
+          button: document.getElementById('createPsbt').textContent,
+          card: document.getElementById('cardCreate').offsetParent !== null,
+        }, (k, v) => typeof v === 'bigint' ? String(v) : v); }""")
+
+    ANSWERS = (
+        ("success", (200, TXID), ("was broadcast", TXID), ("REJECTED", "unknown")),
+        ("HTTP 400", (400, "min relay fee not met"), ("REJECTED", "HTTP 400", "min relay fee not met"),
+         ("was broadcast", "unknown")),
+        ("a 200 without a TXID", (200, "queued"), ("unknown", "queued"), ("was broadcast", "REJECTED")),
+        ("network failure", None, ("unknown", "Failed to fetch"), ("was broadcast", "REJECTED")),
+    )
+    for name, leave in (("reset", reset), ("network switch", switch)):
+        for what, how, says, never in ANSWERS:
+            ready, txid = start_broadcast()
+            test(f"setup {what}, {name}: signed transaction sent, answer pending", ready, f"{dialogs} {result()}")
+            leave()
+            left = rows()
+            # The user starts over with another key and gets as far as the Broadcast step
+            page.evaluate("""() => {
+              document.getElementById('outputContainer').innerHTML = '';
+              T.addRow(T.key('p2wpkh'), true);
+              window._fn.addOutput(null, T.key('p2wpkh').address, 90000);
+              document.querySelector('.tip-preset[data-pct="0"]').click();
+              document.getElementById('feeRate').value = '1';
+              window._fn.updateOutputPercentages();
+            }""")
+            click("#createPsbt")
+            before = page_state()
+            test(f"setup {what}, {name}: the new page has its own key, intent and transaction",
+                 left == 0 and rows() == 1 and wifs() == 1 and result() == "" and not dialogs
+                 and page.evaluate("() => !!window._fn.intentSnapshot && !!window._fn.finalTxHex"), f"{left} {dialogs}")
+            answer_post(how)
+            test(f"{what} after a {name}: the new page keeps its key, intent and empty result",
+                 wifs() == 1 and page_state() == before, f"wifs={wifs()} {result()}")
+            test(f"{what} after a {name}: the outcome is told once",
+                 [t for t, _ in dialogs] == ["alert"] and "before the page was reset" in text()
+                 and all(x in text() for x in says) and not any(x in text() for x in never), f"{dialogs}")
+            if what != "success":
+                test(f"{what} after a {name}: names the transaction to look up", txid and txid in text(), f"{dialogs}")
+
+    # Controls: the same held answers without leaving the page
+    ready, _ = start_broadcast()
+    answer_post((200, TXID))
+    test("control: success without a reset shows the TXID and clears keys and intent",
+         ready and TXID in result() and rows() == 1 and wifs() == 0 and not dialogs
+         and not page.evaluate("() => window._fn.intentSnapshot"), f"{result()} {wifs()} {dialogs}")
+    ready, _ = start_broadcast()
+    answer_post((400, "min relay fee not met"))
+    test("control: HTTP 400 without a reset keeps the keys and shows the reason",
+         ready and "min relay fee not met" in result() and wifs() == 1 and len(dialogs) == 1
+         and text().startswith("Broadcast rejected by the node (HTTP 400)"), f"{result()} {dialogs}")
+    ready, _ = start_broadcast()
+    answer_post(None)
+    test("control: network failure without a reset keeps the keys",
+         ready and result() == "" and wifs() == 1 and text().startswith("Broadcast failed: "), f"{result()} {dialogs}")
     page.context.close()
 
 

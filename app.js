@@ -4071,6 +4071,16 @@
       }
 
       const broadcastUrl = getMempoolBaseUrl() + '/tx';
+      // A reset or network switch does not stop the POST. Its late answer must
+      // not touch the new page (rows, keys, intent, result), but money may have
+      // moved, so the outcome is still told, in an alert only.
+      const session = pageSession;
+      const sentTxid = bitcoin.Transaction.fromHex(finalTxHex).getId();
+      const tellLate = (outcome) =>
+        alert('The transaction sent before the page was reset or the network changed ' + outcome);
+      const unknownOutcome = (reason) =>
+        `may or may not have been broadcast: its outcome is unknown.\n\n${reason}\n\n` +
+        `Look up this TXID before spending the same coins again:\n${sentTxid}`;
 
       try {
         const response = await fetch(broadcastUrl, {
@@ -4080,6 +4090,16 @@
         });
 
         const body = (await response.text()).trim();
+
+        if (pageSession !== session) {
+          if (!response.ok) {
+            return tellLate(`was REJECTED (HTTP ${response.status}):\n\n${body}\n\nTXID:\n${sentTxid}`);
+          }
+          if (!/^[0-9a-fA-F]{64}$/.test(body)) {
+            return tellLate(unknownOutcome(`The node did not return a TXID. It said: ${body}`));
+          }
+          return tellLate(`was broadcast.\n\nTXID:\n${body}`);
+        }
 
         // A rejected broadcast still returns a body -- mempool.space answers
         // HTTP 400 with the node's error string ("min relay fee not met",
@@ -4106,6 +4126,7 @@
         });
         clearIntent();
       } catch (err) {
+        if (pageSession !== session) return tellLate(unknownOutcome(`The request failed: ${err.message}`));
         alert("Broadcast failed: " + err.message);
       }
     };
