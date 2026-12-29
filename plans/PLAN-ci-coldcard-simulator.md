@@ -26,7 +26,8 @@ Measured on this Mac (2026-12-29, firmware `8ba875bd`):
 
 The bundle is `unix/{coldcard-mpy,simulator.py,bare.py,sim_boot.py,variant,work,*-images}` plus
 `shared/` with its symlinks resolved. Tests find it through the existing `COLDCARD_FIRMWARE`
-variable, so the suites need no changes.
+variable, so the suites need no changes. `shared/` links into the `ckcc-protocol` submodule, so
+the build must initialise that one too.
 
 ## Steps
 
