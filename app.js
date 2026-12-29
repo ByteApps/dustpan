@@ -1183,6 +1183,7 @@
       // openHdImport() makes a new Set, so this tells whether the dialog was
       // reopened (for another key, say) while this import was in flight.
       const session = hd.selected;
+      const netName = document.getElementById('network').value;
       const entries = [...hd.selected]
         .map(k => { const [c, i] = k.split('/').map(Number); return hdDerive(hd.type, c, i); })
         .sort((a, b) => a.chain - b.chain || a.index - b.index);
@@ -1219,7 +1220,7 @@
         // Rows are labelled from `hd` (key, type, path) and the selected
         // network. If either changed during the lookups, these results belong
         // to another wallet: adding them would attach the wrong key origin.
-        if (hd.selected !== session || getSelectedNetwork() !== net) {
+        if (hd.selected !== session || document.getElementById('network').value !== netName) {
           statusEl.textContent = 'Import cancelled: the wallet key or network changed while it was running. Nothing was added.';
           if (hd.selected === session) hdCloseDialog();
           return;

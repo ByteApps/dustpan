@@ -158,6 +158,8 @@ def build_plan(args):
         "cc-sim": Suite("cc-sim", [py, t("test_coldcard_simulation.py")], timeout=900),
         "cc-regtest": Suite("cc-regtest", [py, t("_test_coldcard_regtest.py")],
                             skip_reason=cc_skip, timeout=900),
+        "cc-mixed": Suite("cc-mixed", [py, t("_test_coldcard_mixed_sources.py")],
+                          skip_reason=cc_skip, timeout=1200),
         "cc-testnet4": Suite("cc-testnet4", [py, t("_test_coldcard_testnet4.py")],
                              skip_reason=t4_skip, timeout=1200),
         "cc-website": Suite("cc-website", [py, t("_test_coldcard_website_e2e.py")],
@@ -173,6 +175,7 @@ def build_plan(args):
         ("local bitcoind", ["connect"]),
         ("local bitcoind", ["cc-sim"]),
         ("Coldcard simulator, sequential", ["cc-regtest"]),
+        ("Coldcard simulator, sequential", ["cc-mixed"]),
         ("Coldcard simulator + real testnet4, sequential", ["cc-testnet4"]),
         ("Coldcard simulator + real testnet4, sequential", ["cc-website"]),
     ]

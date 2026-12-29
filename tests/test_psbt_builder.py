@@ -70,7 +70,9 @@ def find_free_port():
         return s.getsockname()[1]
 
 
-class QuietDisconnectHTTPServer(http.server.HTTPServer):
+class QuietDisconnectHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
     """A browser dropping a connection mid-transfer is routine; the default
     handle_error traceback trips run_all.py's aborted-run scan."""
     def handle_error(self, request, client_address):
@@ -3162,6 +3164,18 @@ def run_tests(page, base_url):
     test("network changed mid-import: nothing added, dialog closed",
          lookup["hits"] == [hd_addr[0]] and s["rows"] == 0 and not s["open"]
          and s["status"].startswith("Import cancelled"), f"{s}")
+
+    # getSelectedNetwork() builds a new object per call for regtest, so an
+    # unchanged network must be recognised by name there.
+    reset_fetch()
+    page.evaluate("() => { document.getElementById('network').value = 'regtest'; }")
+    set_reply(lambda a: (200, json.dumps([utxo_row("e2")])))
+    page.evaluate("""k => { window._fn.openHdImport(k);
+        window._fn.hdState.selected.add('0/0'); return window._fn.importHdAddresses(); }""",
+        "vpub5YvMuJNjRSYon44z9QmCfdf8SqJRVNvz6m55Qy5iVjZQxDfUgtiQjnc7CC1fAbED2tAGCZRERUfvtn2DstZGU6HMns6dXXH2wujSc2wfi2x")  # ZPUB84 as a vpub
+    s = fetch_state()
+    page.select_option("#network", "mainnet")
+    test("regtest import with nothing changed adds the row", s["rows"] == 1 and not s["open"], f"{s}")
 
     # --- concurrency: the local bridge gets one lookup at a time ---
     page.unroute("**/address/*/utxo", lookup_route)
