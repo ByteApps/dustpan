@@ -219,6 +219,10 @@ python3 tests/test_coldcard_simulation.py
 # Uses the Coldcard firmware's headless simulator; COLDCARD_PHYSICAL=1 for a real MK4
 python3 tests/_test_coldcard_regtest.py
 
+# Mixed-source sweeps -- simulated MK4 and Q1, requires the simulator + bitcoind + Playwright (~3 min)
+# Coldcard BIP84/BIP49/BIP86, a Bitcoin Core wallet and WIFs in one sweep, through the real page
+python3 tests/_test_coldcard_mixed_sources.py
+
 # Coldcard testnet4 tests -- 26 tests, requires ckcc + embit (simulator or real MK4)
 # Builds mixed WIF+CC PSBT, signs via ckcc, broadcasts to testnet4
 python3 tests/_test_coldcard_testnet4.py
