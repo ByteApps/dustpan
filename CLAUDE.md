@@ -421,7 +421,13 @@ origin is left out entirely.
 - `confirmIfFormChanged()`: if the form was edited after Create, Combine, Broadcast, Download and
   the final-transaction QR ask first and list the outputs of the real transaction.
 - Combine without a prior Create asks before any WIF signs, showing total in, total out and fee.
-- `pageSession` is bumped by `resetAll()` and by a network change. Work still running then must add
+- `checkPrevoutsAgree()` (Create and Combine, before signing): the page row, `witnessUtxo` and the
+  previous transaction must agree on each coin's amount and script. A key signs over the PSBT's
+  amount while the user sees the page's, so a disagreement is refused.
+- Create does its network waits before it reads the form; everything after them is synchronous.
+- Broadcast shows the locally computed TXID. Another TXID from the node means "outcome unknown", and
+  the keys stay. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).
+- `pageSession` is bumped by `resetAll()` and by a real network change. Work still running then must add
   nothing to the page (`beginLookup()`), or a WIF could reappear after a reset.
 
 ### Key-Origin Rule at Create (WIF or xfp + path + pubkey)
