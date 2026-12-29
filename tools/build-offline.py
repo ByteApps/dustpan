@@ -74,7 +74,7 @@ DECODER_DIR = ROOT / "psbt-decoder"
 DIST_DIR = ROOT / "dist"
 OUT_FILE = DIST_DIR / "dustpan-offline.html"
 
-DONATE_URL = "https://objsal.github.io/dustpan/donate.html"
+DONATE_URL = "https://dustpan.byteapps.com/donate.html"
 
 # index.html's meta CSP (script-src 'self', connect-src limited to mempool.space
 # and localhost/127.0.0.1 -- the custom-backend feature's allowlist, see CLAUDE.md)
