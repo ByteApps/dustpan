@@ -1020,11 +1020,18 @@
     }
     function hdDerive(type, chain, index) { return hdDeriveFrom(hd, type, chain, index); }
 
-    // Best-guess full derivation path for HW wallet key origin (same rule the
-    // old scan used): account-level key (depth 3) -> m/purpose'/coin'/0'/c/i,
-    // anything else -> relative c/i.
+    // Derivation path of one address for HW wallet key origin:
+    //   account key (depth 3, hardened child number) -> m/purpose'/coin'/account'/c/i
+    //   master key (depth 0) -> m/c/i
+    //   anything else -> relative c/i: the key does not say where it sits below
+    //   the master. isFullKeyPath() keeps those out of PSBTs until the user
+    //   completes the path on the row.
     function hdFullPathFor(wallet, chain, index) {
-      if (wallet.depth === 3) return `m/${HD_TYPES[wallet.type].purpose}'/${wallet.coinType}'/0'/${chain}/${index}`;
+      const account = wallet.node.index - 0x80000000;  // the key's own BIP32 child number
+      if (wallet.depth === 3 && account >= 0) {
+        return `m/${HD_TYPES[wallet.type].purpose}'/${wallet.coinType}'/${account}'/${chain}/${index}`;
+      }
+      if (wallet.depth === 0) return `m/${chain}/${index}`;
       return `${chain}/${index}`;
     }
     function hdFullPath(chain, index) { return hdFullPathFor(hd, chain, index); }
@@ -2105,7 +2112,11 @@
         if (!xpub) { pubkeyInput.placeholder = 'Public key (66 hex, compressed)'; return; }
         if (!path) { pubkeyInput.value = ''; pubkeyInput.placeholder = 'Enter derivation path to derive key'; return; }
         try {
-          pubkeyInput.value = derivePublicKeyFromXpub(xpub, path);
+          const pub = derivePublicKeyFromXpub(xpub, path);
+          if (!pubkeyCorrespondsToAddress(pub, address, getSelectedNetwork())) {
+            throw new Error('This path leads to a different address');
+          }
+          pubkeyInput.value = pub;
           colourField(pubkeyInput, true);
         } catch (e) {
           pubkeyInput.value = '';
@@ -2480,10 +2491,13 @@
       }
     }
 
-    // Native witness programs: P2WPKH (0014+20B), P2WSH (0020+32B), P2TR (5120+32B).
-    // Consensus requires an EMPTY scriptSig when spending any of these.
+    // A path from the master key ("m/84'/0'/0'/0/5"). bip174 drops everything
+    // before the first "/", so a relative path ("0/5") would be written as a
+    // different, wrong path: no key origin is ever written without this check.
+    function isFullKeyPath(path) { return /^m(\/\d+'?)+$/.test(path || ''); }
+
     function hasKeyOrigin(u) {
-      return !!(isValidFingerprint(u.xfp) && u.derivationPath && u.pubkey);
+      return !!(isValidFingerprint(u.xfp) && isFullKeyPath(u.derivationPath) && u.pubkey);
     }
     function inputsMissingKeyOrigin(utxos) {
       return utxos.filter(u => !u.wif && !hasKeyOrigin(u));
@@ -2494,15 +2508,22 @@
         if (!u.xfp) parts.push('fingerprint');
         else if (!isValidFingerprint(u.xfp)) parts.push('valid fingerprint, 8 hex characters');
         if (!u.derivationPath) parts.push('path');
+        else if (!isFullKeyPath(u.derivationPath)) parts.push(`full path starting with m/, now "${u.derivationPath}"`);
         if (!u.pubkey) parts.push('public key');
         return `  ${u.txid}:${u.vout}  (missing: ${parts.join(', ')})`;
       }).join('\n');
-      return `Cannot create the PSBT: ${noKey.length} input(s) have no private key and no complete ` +
-        `key origin, so a hardware wallet cannot sign them:\n\n${list}\n\n` +
+      const partial = noKey.filter(u => u.derivationPath && !isFullKeyPath(u.derivationPath)).length;
+      const pathFix = !partial ? '' :
+        `Full path needed: some extended keys do not say where they sit below the master key. Open ` +
+        `"HW wallet info" on those inputs and type the whole path from your wallet, e.g. ` +
+        `m/84'/0'/0'/0/5, and type the master fingerprint in the wallet's label.\n\n`;
+      const zpubFix = partial === noKey.length ? '' :
         `Fix: fetch this wallet by its zpub/xpub instead of the address, then type the master ` +
         `fingerprint once in the wallet's label. Every UTXO then carries its path and public key.\n` +
         `  Sparrow: open the wallet, Settings tab, Keystore, copy the xPub.\n` +
-        `  Coldcard: Advanced/Tools > Export Wallet > Export XPUB (press 2 for zpub).\n\n` +
+        `  Coldcard: Advanced/Tools > Export Wallet > Export XPUB (press 2 for zpub).\n\n`;
+      return `Cannot create the PSBT: ${noKey.length} input(s) have no private key and no complete ` +
+        `key origin, so a hardware wallet cannot sign them:\n\n${list}\n\n` + pathFix + zpubFix +
         `If a software wallet that recognises its own addresses (Bitcoin Core, Sparrow, Electrum) ` +
         `will sign these inputs instead, tick the box under the Create button.`;
     }
@@ -2515,6 +2536,8 @@
       return segs.length <= 3 && segs.every(sg => /['hH]$/.test(sg));
     }
 
+    // Native witness programs: P2WPKH (0014+20B), P2WSH (0020+32B), P2TR (5120+32B).
+    // Consensus requires an EMPTY scriptSig when spending any of these.
     function isWitnessProgramScript(scriptPubKeyHex) {
       const spk = (scriptPubKeyHex || '').toLowerCase();
       return (spk.startsWith('0014') && spk.length === 44) ||
@@ -2972,10 +2995,7 @@
     // its redeemScript next to bip32Derivation -- a Coldcard rejects the whole
     // PSBT otherwise ("Missing redeem script for output #1").
     function outputOriginFields(o, network) {
-      if (!isValidFingerprint(o.xfp) || !o.pubkey || !o.derivationPath) return null;
-      // bip174 drops everything before the first "/", so a relative path
-      // ("0/5") would be written as a different, wrong path.
-      if (!/^m(\/\d+'?)+$/.test(o.derivationPath)) return null;
+      if (!isValidFingerprint(o.xfp) || !o.pubkey || !isFullKeyPath(o.derivationPath)) return null;
       if (!pubkeyCorrespondsToAddress(o.pubkey, o.address, network)) return null;
       try {
         const spk = Buffer.from(bitcoin.address.toOutputScript(o.address, network)).toString('hex');
@@ -3053,7 +3073,8 @@
 
         // Key identification for HW wallets. Taproot uses tapBip32Derivation
         // with the x-only key; only pre-taproot inputs use bip32Derivation.
-        if (u.xfp && u.pubkey && u.derivationPath) {
+        // No full path: no origin at all rather than a wrong one.
+        if (u.xfp && u.pubkey && isFullKeyPath(u.derivationPath)) {
           if (!isValidFingerprint(u.xfp)) {
             throw new Error(`Input ${u.txid}:${u.vout}: the master fingerprint must be 8 hex characters.`);
           }
@@ -3936,6 +3957,7 @@
         alert("No finalized transaction available");
         return;
       }
+      if (intentSnapshot && !confirmIfFormChanged(outsFromPsbtOrTx(finalTxHex))) return;
       const blob = new Blob([finalTxHex], { type: 'text/plain' });
       const link = document.createElement('a');
       link.href = URL.createObjectURL(blob);
@@ -3960,6 +3982,7 @@
         return;
       }
 
+      if (intentSnapshot && !confirmIfFormChanged(outsFromPsbtOrTx(finalTxHex))) return;
       const raw = Buffer.from(finalTxHex, 'hex');
       // BBQr type 'T' = raw transaction (vs 'P' for PSBT, used above).
       const { parts } = splitQRs(new Uint8Array(raw), 'T', { encoding: 'Z', maxVersion: 20 });
@@ -4503,7 +4526,7 @@
         updateTipSummary, recalcTipIfPreset, updateTipAddress, getTipOutputCount,
         get TIP_ADDRESSES() { return TIP_ADDRESSES; },
         // Witness / key-origin guards
-        hasKeyOrigin, inputsMissingKeyOrigin, missingKeyOriginMessage,
+        isFullKeyPath, hasKeyOrigin, inputsMissingKeyOrigin, missingKeyOriginMessage,
         isWitnessProgramScript, checkPsbtFinalizedInputs, checkFinalTxWitness,
         rowScriptsByOutpoint, looksLikeAccountPath,
         // Transaction preview (PSBT Decoder)

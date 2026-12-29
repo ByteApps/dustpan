@@ -712,6 +712,194 @@ def signing_sections(browser, base):
     create_unsigned("p2wpkh")
     page.evaluate("() => window._fn.resetAll()")
     test("resetAll clears the captured form", page.evaluate("() => window._fn.createdForm") is None)
+
+    # ----------------------------------------------------------
+    section("Signing E. Key-origin paths follow the extended key")
+    # ----------------------------------------------------------
+    def hd_wallet(base_path, kind):
+        """Throwaway wallet from a fixed seed; keys derived from the root, not through the xpub."""
+        return page.evaluate(
+            """([base, kind]) => {
+              const v = window.__vendor, B = window._Buffer, btc = window._bitcoin, net = btc.networks.testnet;
+              const root = v.BIP32Factory(v.ecc).fromSeed(B.alloc(32, 9), net);
+              const node = base === 'm' ? root : root.derivePath(base);
+              const at = (tail) => {
+                const pubkey = B.from(root.derivePath(base + '/' + tail).publicKey);
+                const wpkh = btc.payments.p2wpkh({ pubkey, network: net });
+                const pay = kind === 'p2sh-p2wpkh' ? btc.payments.p2sh({ redeem: wpkh, network: net })
+                  : kind === 'p2tr' ? btc.payments.p2tr({ internalPubkey: window._fn.toXOnly(pubkey), network: net }) : wpkh;
+                return { address: pay.address,
+                         pub: (kind === 'p2tr' ? B.from(window._fn.toXOnly(pubkey)) : pubkey).toString('hex') };
+              };
+              let key = node.neutered().toBase58();
+              if (kind === 'p2sh-p2wpkh') {  // same key as an upub, which selects BIP49
+                const raw = B.from(v.bs58check.decode(key));
+                B.from('044a5262', 'hex').copy(raw, 0);
+                key = v.bs58check.encode(raw);
+              }
+              const parsed = v.BIP32Factory(v.ecc).fromBase58(window._fn.normalizeExtendedKey(key).key, net);
+              return { key, depth: parsed.depth, index: parsed.index, xfp: B.from(root.fingerprint).toString('hex'),
+                       recv: at('0/0'), change: at('1/7') };
+            }""", [base_path, kind])
+
+    def import_and_fill(wal, kind, txid):
+        """Import 0/0 through the dialog, send to change 1/7, type the fingerprint; override off."""
+        page.evaluate("() => window._fn.resetAll()")
+        state["utxos"] = {wal["recv"]["address"]: [
+            {"txid": txid, "vout": 0, "value": 100000, "status": {"confirmed": True}}]}
+        page.fill("#fetchAddress", wal["key"])
+        page.click("#fetchUtxosBtn")
+        if kind != "p2sh-p2wpkh":
+            page.wait_for_selector("#hdImportStepType", state="visible", timeout=8000)
+            page.click(f".hd-type-card >> nth={1 if kind == 'p2tr' else 0}")
+        page.click("#hdAddrList input >> nth=0")
+        page.click("#hdImportGo")
+        page.wait_for_selector("#hdImportOverlay", state="hidden", timeout=15000)
+        page.click('.tip-preset[data-pct="0"]')
+        page.evaluate("(a) => { document.getElementById('outputContainer').innerHTML = '';"
+                      " window._fn.addOutput(null, a, 90000); }", wal["change"]["address"])
+        page.fill("#feeRate", "1")
+        page.fill(".xpub-xfp", wal["xfp"])
+        page.uncheck("#softwareSignerOverride")
+        return page.locator("#utxoContainer [data-utxo]").count() == 1
+
+    def built():
+        """[fingerprint, path, pubkey] of the created PSBT's input and output; None when nothing was created."""
+        return page.evaluate(
+            """() => {
+              if (document.getElementById('psbtResult').style.display === 'none') return null;
+              const h = b => window._Buffer.from(b).toString('hex'), p = T.created();
+              const f = o => [...(o.bip32Derivation || []), ...(o.tapBip32Derivation || [])]
+                .map(d => [h(d.masterFingerprint), d.path, h(d.pubkey)]);
+              return { ins: p.data.inputs.map(f), outs: p.data.outputs.map(f) };
+            }""")
+
+    H = 0x80000000
+    known = [  # name, base path, script type, depth, child number, input path, change path
+        ("BIP84 account 0", "m/84'/1'/0'", "p2wpkh", 3, H, "m/84'/1'/0'/0/0", "m/84'/1'/0'/1/7"),
+        ("BIP84 account 1", "m/84'/1'/1'", "p2wpkh", 3, H + 1, "m/84'/1'/1'/0/0", "m/84'/1'/1'/1/7"),
+        ("BIP49 account 0", "m/49'/1'/0'", "p2sh-p2wpkh", 3, H, "m/49'/1'/0'/0/0", "m/49'/1'/0'/1/7"),
+        ("BIP49 account 1", "m/49'/1'/1'", "p2sh-p2wpkh", 3, H + 1, "m/49'/1'/1'/0/0", "m/49'/1'/1'/1/7"),
+        ("BIP86 account 1", "m/86'/1'/1'", "p2tr", 3, H + 1, "m/86'/1'/1'/0/0", "m/86'/1'/1'/1/7"),
+        ("master key (depth 0)", "m", "p2wpkh", 0, 0, "m/0/0", "m/1/7"),
+    ]
+    for i, (name, base_path, kind, depth, child, in_path, out_path) in enumerate(known):
+        wal = hd_wallet(base_path, kind)
+        ready = import_and_fill(wal, kind, f"{0xc0 + i:02x}" * 32)
+        test(f"setup {name}: imported, depth {depth}, child number {child}",
+             ready and wal["depth"] == depth and wal["index"] == child, f"{wal}")
+        create()
+        got = built()
+        test(f"{name}: input path {in_path}, change path {out_path}",
+             got == {"ins": [[[wal["xfp"], in_path, wal["recv"]["pub"]]]],
+                     "outs": [[[wal["xfp"], out_path, wal["change"]["pub"]]]]} and not dialogs, f"{got} {text()}")
+
+    unknown = [  # name, base path, depth, child number
+        ("depth 1", "m/84'", 1, H + 84),
+        ("depth 4", "m/48'/1'/0'/2'", 4, H + 2),
+        ("depth 3, unhardened", "m/84'/1'/5", 3, 5),
+    ]
+    row_path = page.locator("#utxoContainer .hw-path")
+    for i, (name, base_path, depth, child) in enumerate(unknown):
+        wal = hd_wallet(base_path, "p2wpkh")
+        ready = import_and_fill(wal, "p2wpkh", f"{0xd0 + i:02x}" * 32)
+        test(f"setup {name}: imported, depth {depth}, child number {child}, override off",
+             ready and wal["depth"] == depth and wal["index"] == child
+             and not page.is_checked("#softwareSignerOverride"), f"{wal}")
+        create()
+        test(f"{name}: Create is blocked and asks for the full path",
+             built() is None and "Cannot create the PSBT" in text() and "Full path needed" in text()
+             and 'missing: full path starting with m/, now "0/0")' in text()
+             and "by its zpub/xpub instead" not in text(), f"{built()} {text()}")
+        page.check("#softwareSignerOverride")
+        create()
+        test(f"{name}: with the override the PSBT is created without any key origin",
+             built() == {"ins": [[]], "outs": [[]]} and not dialogs, f"{built()} {text()}")
+        page.uncheck("#softwareSignerOverride")
+        page.click("#utxoContainer .hw-toggle")
+        row_path.fill(f"{base_path}/0/1")
+        create()
+        test(f"{name}: a full path to another address is refused",
+             page.input_value("#utxoContainer .hw-pubkey") == "" and "missing: public key" in text(), text())
+        row_path.fill(f"{base_path}/0/0")
+        create()
+        got = built()
+        test(f"{name}: typing the full path on the row makes it work, override off",
+             got == {"ins": [[[wal["xfp"], f"{base_path}/0/0", wal["recv"]["pub"]]]], "outs": [[]]}
+             and not dialogs, f"{got} {text()}")
+
+    # Whatever reaches the PSBT builder (manual and WIF rows included)
+    r = page.evaluate(
+        """() => {
+          const run = (type, path, withWif) => {
+            const k = T.key(type);
+            const p = window._fn.createPsbtFromInputs(
+              [{ txid: k.txid, vout: 0, value: 100000, scriptPubKey: k.spk, xfp: 'aabbccdd', derivationPath: path,
+                 pubkey: window._Buffer.from(k.pubkey).toString('hex'), wif: withWif ? k.kp.toWIF() : '' }],
+              [{ address: k.address, value: 90000 }], 0, '');
+            const o = window._bitcoin.Psbt.fromHex(p.toHex()).data.inputs[0];
+            return [...(o.bip32Derivation || []), ...(o.tapBip32Derivation || [])].map(d => d.path);
+          };
+          const out = { good: [], bad: [] };
+          for (const type of ['p2wpkh', 'p2sh-p2wpkh', 'p2tr']) for (const wif of [false, true]) {
+            out.good.push(run(type, "m/84'/1'/0'/0/5", wif));
+            for (const path of ['0/5', "84'/1'/0'/0/5", '/0/5', 'm', 'm/']) out.bad.push([type, wif, path, run(type, path, wif)]);
+          }
+          return out;
+        }""")
+    test("setup: a full path is written on every input type", r["good"] == [["m/84'/1'/0'/0/5"]] * 6, f"{r['good']}")
+    test("a path not starting with m/ is never written on an input",
+         len(r["bad"]) == 30 and all(b[3] == [] for b in r["bad"]), f"{[b for b in r['bad'] if b[3]]}")
+
+    # ----------------------------------------------------------
+    section("Signing F. Download and final-tx QR ask after a form edit")
+    # ----------------------------------------------------------
+    downloads = []
+    page.on("download", lambda d: downloads.append(d))
+
+    def finalized(edit):
+        """Create, sign, optionally edit the amount, Combine (accepting). The QR button is offline-only: unhide it."""
+        ok = signed_and_ready()
+        if edit:
+            out_value.fill("70000")
+        page.click('#stepIndicator .step[data-step="2"]')
+        click("#combinePsbt")
+        page.evaluate("() => { document.getElementById('showFinalTxQr').style.display = ''; }")
+        downloads.clear()
+        return (ok and bool(final_hex()) and page.is_visible("#showFinalTxQr") and not page.is_visible("#finalTxQrDisplay")
+                and page.evaluate("() => window._fn.formChangedSinceCreate()") is edit)
+
+    def downloaded():
+        return [open(d.path(), encoding="utf-8").read() for d in downloads]
+
+    test("setup: finalized, form unchanged", finalized(False), text())
+    click("#downloadFinalPsbt")
+    test("unchanged form: Download does not ask", not dialogs and downloaded() == [final_hex()], f"{dialogs}")
+    click("#showFinalTxQr")
+    test("unchanged form: QR does not ask", not dialogs and page.is_visible("#finalTxQrDisplay"), f"{dialogs}")
+
+    page.click("#showFinalTxQr")
+    test("setup: finalized, form changed", finalized(True), text())
+    sends = f"{page.evaluate('() => T.dest')} = 90000 sats"
+    state["accept"] = False
+    click("#downloadFinalPsbt")
+    test("changed form: Download asks, showing what is really sent; Cancel downloads nothing",
+         len(confirms()) == 1 and CHANGED in text() and sends in text() and "70000" not in text()
+         and downloads == [], f"{dialogs} {downloads}")
+    click("#showFinalTxQr")
+    test("changed form: QR asks, showing what is really sent; Cancel shows nothing",
+         len(confirms()) == 1 and CHANGED in text() and sends in text() and "70000" not in text()
+         and not page.is_visible("#finalTxQrDisplay"), f"{dialogs}")
+    state["accept"] = True
+    click("#downloadFinalPsbt")
+    test("changed form, accepted: Download saves the created transaction",
+         len(confirms()) == 1 and downloaded() == [final_hex()], f"{dialogs}")
+    click("#showFinalTxQr")
+    test("changed form, accepted: QR is shown", len(confirms()) == 1 and page.is_visible("#finalTxQrDisplay"), f"{dialogs}")
+    state["accept"] = False
+    click("#showFinalTxQr")
+    state["accept"] = True
+    test("hiding an open QR does not ask", not dialogs and not page.is_visible("#finalTxQrDisplay"), f"{dialogs}")
     page.context.close()
 
 
