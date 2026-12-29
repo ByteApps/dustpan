@@ -148,7 +148,8 @@ SIGNING_HELPERS_JS = r"""() => {
 
 def signing_sections(browser, base):
     """Output metadata, sighash policy, HD origin registry, form edits (A-D)."""
-    state = {"tip": 900000, "accept": True, "posts": [], "utxos": {}, "hold": False, "held": []}
+    state = {"tip": 900000, "accept": True, "posts": [], "utxos": {}, "hold": False, "held": [],
+             "hold_tx": False, "held_tx": [], "hold_tip": False, "held_tip": []}
     dialogs: list[tuple[str, str]] = []
     page = browser.new_context().new_page()
     page.add_init_script("window.__TEST_MODE__ = true;")
@@ -166,7 +167,13 @@ def signing_sections(browser, base):
             state["posts"].append(req.post_data)
             return rt.fulfill(status=200, content_type="text/plain", body="ab" * 32)
         if url.endswith("/blocks/tip/height"):
+            if state["hold_tip"]:
+                state["held_tip"].append(rt)
+                return None
             return rt.fulfill(status=200, content_type="text/plain", body=str(state["tip"]))
+        if state["hold_tx"] and "/tx/" in url and url.endswith("/hex"):
+            state["held_tx"].append(rt)
+            return None
         if "/address/" in url and url.endswith("/utxo"):
             addr = url.split("/address/")[1].split("/")[0]
             if state["hold"]:  # answered later, by release()
@@ -1207,6 +1214,218 @@ def signing_sections(browser, base):
     calls = combine(False)
     test("unknown input amount: the fee is said to be unknown",
          calls == 0 and "Fee: unknown" in text() and "no amount for input 1" in text() and final_hex() is None, text())
+
+    # ----------------------------------------------------------
+    section("Signing J. A reset or network switch stops a running Create")
+    # ----------------------------------------------------------
+    def waiting(kind, count):
+        """Exactly `count` requests of this kind are waiting for their answer."""
+        for _ in range(60):
+            if len(state["held_" + kind]) >= count:
+                break
+            page.wait_for_timeout(50)
+        return len(state["held_" + kind]) == count
+
+    def answer(kind):
+        """Answers what is held; a previous transaction gets a 404, which Create tolerates."""
+        state["hold_" + kind] = False
+        while state["held_" + kind]:
+            rt = state["held_" + kind].pop(0)
+            rt.fulfill(status=200 if kind == "tip" else 404, content_type="text/plain",
+                       headers={"Access-Control-Allow-Origin": "*"}, body=str(state["tip"]))
+        page.wait_for_timeout(400)
+
+    def start_create(kind, wif):
+        """Click Create on a complete form and stop it at the `kind` request."""
+        page.select_option("#network", "testnet")
+        page.evaluate("(wif) => T.form([[T.key('p2wpkh'), wif]])", wif)
+        page.wait_for_timeout(200)
+        ok = page.evaluate("() => window._fn.tipHeight") == state["tip"]
+        if kind == "tip":
+            page.evaluate("() => { window._fn.tipHeight = null; }")  # makes Create ask for it
+        state["held_" + kind].clear()
+        state["hold_" + kind] = True
+        page.evaluate("() => T.countSigning()")
+        click("#createPsbt")
+        ok = ok and waiting(kind, 1) and rows() == 1 and wifs() == int(wif) and not dialogs
+        state["hold_" + kind] = False  # only Create's own request is held
+        return ok and nothing_made() == []
+
+    def nothing_made():
+        """Names of everything Create left behind."""
+        return page.evaluate("""() => {
+          const F = window._fn, shown = id => document.getElementById(id).offsetParent !== null;
+          const left = ['lastPsbt', 'finalPsbt', 'finalTxHex', 'createdForm', 'intentSnapshot'].filter(n => F[n]);
+          if (T.signCalls) left.push('signed with a WIF');
+          ['psbtResult', 'wifSignResult'].forEach(id => {
+            if (document.getElementById(id).style.display !== 'none') left.push(id);
+          });
+          if (!shown('cardCreate') || shown('cardBroadcast')) left.push('broadcast card');
+          return left;
+        }""")
+
+    test("setup: the hook exposes every Create result",
+         page.evaluate("() => ['lastPsbt', 'finalPsbt', 'finalTxHex', 'createdForm', 'intentSnapshot']"
+                       ".every(n => n in window._fn)"))
+    WHERE = {"tx": "previous transactions", "tip": "the chain height"}
+    for kind in ("tx", "tip"):
+        for wif in (True, False):
+            mode = "WIF" if wif else "keyless"
+            for name, leave in (("reset", reset), ("network switch", switch)):
+                ready = start_create(kind, wif)
+                test(f"setup {mode}, {name}: Create waits for {WHERE[kind]}", ready, f"{dialogs} {nothing_made()}")
+                leave()
+                page.wait_for_timeout(300)
+                left = rows()
+                # The user has started over: this must not be created or signed unasked
+                page.evaluate("""(wif) => {
+                  document.getElementById('outputContainer').innerHTML = '';
+                  T.addRow(T.key('p2wpkh'), wif);
+                  window._fn.addOutput(null, T.key('p2wpkh').address, 90000);
+                  document.querySelector('.tip-preset[data-pct="0"]').click();
+                  document.getElementById('feeRate').value = '1';
+                  window._fn.updateOutputPercentages();
+                }""", wif)
+                dialogs.clear()
+                answer(kind)
+                made = nothing_made()
+                test(f"{mode} Create waiting for {WHERE[kind]}, then {name}: nothing made, signed, shown or asked",
+                     left == 0 and rows() == 1 and made == [] and not dialogs, f"left={left} made={made} {dialogs}")
+                test("the Create button is ready for the new page",
+                     page.is_enabled("#createPsbt") and page.text_content("#createPsbt")
+                     == ("Create, Sign & Finalize" if wif else "Create PSBT"), page.text_content("#createPsbt"))
+            # Control: the same held answer without leaving the page
+            ready = start_create(kind, wif)
+            answer(kind)
+            made = nothing_made()
+            want = (["lastPsbt", "finalPsbt", "finalTxHex", "createdForm", "intentSnapshot", "signed with a WIF",
+                     "wifSignResult", "broadcast card"] if wif
+                    else ["lastPsbt", "createdForm", "intentSnapshot", "psbtResult"])
+            test(f"control: {mode} Create waiting for {WHERE[kind]}, no reset: completes",
+                 ready and made == want and not dialogs, f"{made} {dialogs}")
+
+    # A new page still empty: the old Create must not complain about its form
+    ready = start_create("tx", True)
+    reset()
+    dialogs.clear()
+    answer("tx")
+    test("Create waiting for previous transactions, then reset to an empty page: no alert",
+         ready and rows() == 0 and nothing_made() == [] and not dialogs, f"{nothing_made()} {dialogs}")
+
+    # Create does not take the status line from a running lookup
+    ready = start_lookup("address")
+    state["hold"] = False
+    page.evaluate("() => T.addRow(T.key('p2wpkh'), false)")
+    page.evaluate("() => { document.getElementById('feeRate').value = '1'; }")
+    state["hold_tx"] = True
+    page.click("#createPsbt")
+    ready = ready and waiting("tx", 1)
+    test("Create leaves a running lookup's status alone", ready and status().startswith("Fetching UTXOs"), status())
+    reset()
+    answer("tx")
+    release()
+    test("that lookup still reports its own cancellation", rows() == 0 and "Fetch cancelled" in status(), status())
+
+    # A file still being read when the page is reset belongs to the old page
+    for leave_page in (True, False):
+        page.evaluate("""() => { T.form([[T.key('p2wpkh'), false]]);
+          const real = File.prototype.arrayBuffer;
+          window.READS = 0;
+          File.prototype.arrayBuffer = function () { READS++; return new Promise(r => { window.READ = () => {
+            File.prototype.arrayBuffer = real; r(real.call(this)); }; }); }; }""")
+        page.click(STEP2)
+        page.set_input_files("#psbtFiles", {"name": "old.psbt", "mimeType": "application/octet-stream", "buffer": b"psbt\xff"})
+        ready = page.evaluate("() => READS === 1 && window._fn.psbtAccumulator.length === 0")
+        if leave_page:
+            reset()
+        page.evaluate("() => READ()")
+        page.wait_for_timeout(200)
+        n = page.evaluate("() => window._fn.psbtAccumulator.length")
+        if leave_page:
+            test("reset while a PSBT file is read: not added to the new page", ready and rows() == 0 and n == 0, f"{n}")
+        else:
+            test("control: the same slow file without a reset is added", ready and n == 1, f"{n}")
+
+    # ----------------------------------------------------------
+    section("Signing K. Cancelling the HD import dialog cancels the import")
+    # ----------------------------------------------------------
+    def dialog_open():
+        return page.is_visible("#hdImportOverlay")
+
+    def open_key(i):
+        page.fill("#fetchAddress", w[i]["tpub"])
+        page.click("#fetchUtxosBtn")
+        page.click(".hd-type-card >> nth=0")
+
+    def labels():
+        return page.locator(".utxo-source-label").count()
+
+    for button in ("#hdImportCancel", "#hdImportClose"):
+        ready = start_lookup("xpub") and dialog_open() and page.is_disabled("#hdImportGo")
+        test(f"setup {button}: import running in the open dialog", ready)
+        page.click(button)
+        test(f"{button}: closed and reported at once", not dialog_open()
+             and status().startswith("Import cancelled") and "Nothing was added." in status(), status())
+        release()
+        test(f"{button}: the late answer adds nothing", rows() == 0 and labels() == 0
+             and status().startswith("Import cancelled") and not dialog_open(), f"{rows()} {status()}")
+
+    # No further addresses are looked up
+    start_lookup("xpub")
+    page.click("#hdImportCancel")
+    release()
+    open_key(0)
+    page.check("#hdSelectPage")
+    page.click("#hdImportGo")
+    ready = held(5)
+    page.click("#hdImportCancel")
+    for _ in range(5):
+        release()
+    page.wait_for_timeout(400)
+    test("cancel during the first batch: the other addresses are never asked for",
+         ready and state["held"] == [] and rows() == 0, f"{ready} {len(state['held'])} {rows()}")
+
+    # Cancel while the previous transactions are fetched
+    ready = start_lookup("xpub")
+    state["hold_tx"] = True
+    release()
+    ready = ready and waiting("tx", 1) and dialog_open()
+    page.click("#hdImportCancel")
+    answer("tx")
+    test("cancel during the last step: still nothing added",
+         ready and rows() == 0 and labels() == 0 and status().startswith("Import cancelled"), f"{ready} {rows()} {status()}")
+
+    # Reopened for another key before the old answer arrives
+    ready = start_lookup("xpub")
+    page.click("#hdImportCancel")
+    open_key(1)
+    page.click("#hdAddrList input >> nth=0")
+    release()
+    test("reopened for another key: the old answer changes nothing", ready and rows() == 0 and dialog_open()
+         and status() == "" and page.is_enabled("#hdImportGo")
+         and page.text_content("#hdImportGo") == "Import 1 address", f"{rows()} {status()}")
+    page.click("#hdImportGo")
+    ready = held(1)
+    release()
+    test("the second key's import completes and closes the dialog itself", ready and rows() == 1 and not dialog_open()
+         and status().startswith("Imported 1 UTXO")
+         and page.get_attribute(".utxo-source-label", "data-xpub-source") == w[1]["tpub"], status())
+
+    # Controls: closing a dialog that is not importing says nothing new
+    before = status()
+    open_key(0)
+    page.click("#hdImportCancel")
+    test("cancel without an import: rows kept, no message", rows() == 1 and status() == "" and not dialog_open(),
+         f"{before} {status()}")
+    ready = start_lookup("xpub")
+    state["held"].pop()[1].fulfill(status=200, content_type="application/json", body="{}",
+                                   headers={"Access-Control-Allow-Origin": "*"})
+    page.wait_for_timeout(300)
+    kept = ready and dialog_open() and "Could not check: 0/0" in status() and page.is_enabled("#hdImportGo")
+    page.click("#hdImportCancel")
+    test("failed lookup keeps the dialog open; closing it then keeps the warning",
+         kept and not dialog_open() and "Could not check: 0/0" in status(), status())
+    state["hold"] = False
     page.context.close()
 
 
