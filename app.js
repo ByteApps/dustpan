@@ -21,6 +21,8 @@
     // Frozen Create-step intent: list of {scriptHex, value} for the outputs the
     // user built. Combine / raw-tx scan must match this when present (H4).
     let intentSnapshot = null;
+    // The form as it was at Create (see formState), to notice later edits.
+    let createdForm = null;
     let previousNetwork = document.getElementById('network').value;
 
     // PSBT accumulator for combining file-uploaded and QR-scanned PSBTs
@@ -204,7 +206,7 @@
         if (/^[0-9a-fA-F]+$/.test(data) && data.length >= 10 && data.length % 2 === 0) {
           const versionHex = data.substring(0, 8).toLowerCase();
           if (versionHex === '01000000' || versionHex === '02000000') {
-            const scanErr = checkFinalTxWitness(data.toLowerCase());
+            const scanErr = checkFinalTx(data.toLowerCase());
             if (scanErr) {
               stopQrScanner();
               document.getElementById('qrScanProgress').textContent = 'Scanned transaction rejected.';
@@ -459,19 +461,51 @@
     // Cache of txid → full raw transaction hex (for nonWitnessUtxo)
     const rawTxCache = new Map();
 
-    // Addresses Dustpan genuinely knows a derivation for (HD import / HW
-    // fields). Used so change/self-send outputs can carry key origin without
-    // fabrication (issue #2). Cleared on resetAll.
-    const knownOriginsByAddress = new Map();
+    // Key origins Dustpan genuinely knows (HD import), so change/self-send
+    // outputs can carry one without fabrication (issue #2). An xpub does not
+    // reveal the master fingerprint: the user types it into the source label,
+    // usually after the import. So derivations are stored without it and
+    // fingerprints live once per xpub; the two are joined only on read, by
+    // knownOriginFor(). Everything here is cleared on resetAll.
+    const knownOriginsByAddress = new Map();  // address -> {derivationPath, pubkey, xpub, xfp}
+    const hdWallets = new Map();              // "xpub|type" -> imported wallet (see rememberHdWallet)
+    const hdFingerprints = new Map();         // xpub -> valid 8-hex master fingerprint
+
+    function isValidFingerprint(xfp) { return /^[0-9a-f]{8}$/i.test(xfp || ''); }
+
+    // xfp may be missing here; such an entry is unusable until the wallet's
+    // fingerprint is typed (knownOriginFor returns null for it).
     function rememberAddressOrigin(address, origin) {
       if (!address || !origin) return;
-      if (!(origin.xfp && origin.derivationPath && origin.pubkey)) return;
+      if (!(origin.derivationPath && origin.pubkey)) return;
       knownOriginsByAddress.set(address, {
-        xfp: origin.xfp,
+        xfp: isValidFingerprint(origin.xfp) ? origin.xfp : '',
         derivationPath: String(origin.derivationPath).replace(/[hH]/g, "'"),
         pubkey: origin.pubkey,
         xpub: origin.xpub || '',
       });
+    }
+
+    // Sets (valid 8 hex) or clears (anything else) an xpub's fingerprint.
+    function setHdFingerprint(xpub, xfp) {
+      const v = (xfp || '').trim();
+      if (isValidFingerprint(v)) hdFingerprints.set(xpub, v);
+      else hdFingerprints.delete(xpub);
+    }
+
+    // The complete, usable origin of an address, or null. The only reader of
+    // the registry: an origin without a valid fingerprint never gets out.
+    function knownOriginFor(address) {
+      const known = knownOriginsByAddress.get(address) || resolveHdOriginForAddress(address);
+      if (!known) return null;
+      const xfp = (known.xpub && hdFingerprints.get(known.xpub)) || known.xfp;
+      return isValidFingerprint(xfp) ? { ...known, xfp } : null;
+    }
+
+    function clearHdOrigins() {
+      knownOriginsByAddress.clear();
+      hdWallets.clear();
+      hdFingerprints.clear();
     }
 
     async function fetchRawTx(txid) {
@@ -916,18 +950,34 @@
       });
     }
 
-    function hdDerive(type, chain, index) {
-      const child = hd.node.derive(chain).derive(index);
+    // wallet: any {node, depth, coinType, type} -- the open dialog's `hd` state
+    // or a remembered import from hdWallets.
+    function hdDeriveFrom(wallet, type, chain, index) {
+      const child = wallet.node.derive(chain).derive(index);
       const pubkey = Buffer.from(child.publicKey);
       return { address: pubkeyToAddress(pubkey, type, getSelectedNetwork()), pubkey, chain, index };
     }
+    function hdDerive(type, chain, index) { return hdDeriveFrom(hd, type, chain, index); }
 
     // Best-guess full derivation path for HW wallet key origin (same rule the
     // old scan used): account-level key (depth 3) -> m/purpose'/coin'/0'/c/i,
     // anything else -> relative c/i.
-    function hdFullPath(chain, index) {
-      if (hd.depth === 3) return `m/${HD_TYPES[hd.type].purpose}'/${hd.coinType}'/0'/${chain}/${index}`;
+    function hdFullPathFor(wallet, chain, index) {
+      if (wallet.depth === 3) return `m/${HD_TYPES[wallet.type].purpose}'/${wallet.coinType}'/0'/${chain}/${index}`;
       return `${chain}/${index}`;
+    }
+    function hdFullPath(chain, index) { return hdFullPathFor(hd, chain, index); }
+
+    // Keeps an imported wallet resolvable after the dialog moves on to another
+    // xpub. `search` addresses per chain are searched for a change address.
+    function rememberHdWallet(maxIndex) {
+      const key = `${hd.xpub}|${hd.type}`;
+      const prev = hdWallets.get(key);
+      hdWallets.set(key, {
+        xpub: hd.xpub, node: hd.node, depth: hd.depth, coinType: hd.coinType, type: hd.type,
+        search: Math.max(40, hd.shown, maxIndex + 1 + HD_PAGE, prev ? prev.search : 0),
+        derived: null,  // address -> {chain, index, pubkey}, filled on first lookup
+      });
     }
 
     function hdPickType(t) {
@@ -1010,6 +1060,8 @@
       label.appendChild(xfpWrap);
       document.getElementById('utxoContainer').appendChild(label);
       const xfpInput = label.querySelector('.xpub-xfp');
+      // Re-import of a wallet whose fingerprint is already known: show it.
+      xfpInput.value = hdFingerprints.get(xpubStr) || '';
       xfpInput.addEventListener('input', () => {
         const val = xfpInput.value.trim();
         let el = label.nextElementSibling;
@@ -1020,12 +1072,7 @@
           }
           el = el.nextElementSibling;
         }
-        // Stamp fingerprint onto remembered HD origins for this xpub.
-        for (const [addr, origin] of knownOriginsByAddress) {
-          if (origin.xpub === xpubStr) {
-            knownOriginsByAddress.set(addr, { ...origin, xfp: val });
-          }
-        }
+        setHdFingerprint(xpubStr, val);
         document.querySelectorAll('.utxo-source-label[data-xpub-source]').forEach(other => {
           if (other === label) return;
           if (other.getAttribute('data-xpub-source') !== xpubStr) return;
@@ -1077,9 +1124,10 @@
         const allTxids = new Set();
         // Remember every selected HD address's origin (even empty) so a later
         // change/self-send to one of them can carry genuine derivation.
+        rememberHdWallet(Math.max(...entries.map(e => e.index)));
         for (const entry of entries) {
           rememberAddressOrigin(entry.address, {
-            xfp: '', // filled when the user types the fingerprint on the label
+            xfp: '', // joined on read once the label's fingerprint is typed
             derivationPath: hdFullPath(entry.chain, entry.index),
             pubkey: Buffer.from(entry.pubkey).toString('hex'),
             xpub: hd.xpub,
@@ -1557,7 +1605,7 @@
       finalPsbt = null;
       finalTxHex = null;
       clearIntent();
-      knownOriginsByAddress.clear();
+      clearHdOrigins();
       document.querySelectorAll('#utxoContainer [data-utxo]').forEach(clearRowWif);
       hidePsbtResult();
       document.getElementById('wifSignResult').style.display = 'none';
@@ -1870,7 +1918,7 @@
         clearRowWif(div);
         div.remove();
         removeOrphanedSourceLabels();
-        updateFeeCalc();
+        updateOutputPercentages();  // tip preset + wipe value follow the inputs
         updateStepLayout();
       });
 
@@ -1886,7 +1934,8 @@
         pubkeyInput.value = hwInfo.pubkey;
         pubkeyInput.readOnly = true;
         const xfpInput = div.querySelector('.hw-xfp');
-        if (xfpInput && hwInfo.xfp) xfpInput.value = hwInfo.xfp;
+        const xfp = hwInfo.xfp || hdFingerprints.get(hwInfo.xpub);
+        if (xfpInput && xfp) xfpInput.value = xfp;
         toggle.textContent = hwPrefix + 'HW wallet info \u25b8';
         toggle.addEventListener('click', () => {
           const open = hwFields.classList.toggle('open');
@@ -1994,43 +2043,67 @@
       return Math.max(0, totalIn - estFee);
     }
 
-    // When the user still has the HD import session (same xpub), resolve an
-    // output address that Dustpan can derive from that xpub — never guess a
-    // path for an unrelated address.
+    // Resolves an address no import listed (typically the next change address)
+    // against EVERY xpub imported this session -- never guesses a path for an
+    // unrelated address. The result carries no fingerprint of its own;
+    // knownOriginFor() adds the wallet's, or rejects the origin without one.
     function resolveHdOriginForAddress(address) {
-      if (!address || !hd.node || !hd.type) return null;
-      const max = Math.max(hd.shown || 0, HD_PAGE, 40);
-      for (const chain of [0, 1]) {
-        for (let i = 0; i < max; i++) {
-          let d;
-          try { d = hdDerive(hd.type, chain, i); } catch { continue; }
-          if (d.address === address) {
-            // Prefer a fingerprint the user typed on a source label for this xpub.
-            let xfp = '';
-            for (const origin of knownOriginsByAddress.values()) {
-              if (origin.xpub === hd.xpub && origin.xfp) { xfp = origin.xfp; break; }
+      if (!address) return null;
+      for (const w of hdWallets.values()) {
+        if (!hdFingerprints.has(w.xpub)) continue;  // unusable anyway; skip deriving
+        if (!w.derived) {
+          w.derived = new Map();
+          for (const chain of [0, 1]) {
+            for (let i = 0; i < w.search; i++) {
+              try {
+                const d = hdDeriveFrom(w, w.type, chain, i);
+                w.derived.set(d.address, d);
+              } catch { /* invalid child: skip this index */ }
             }
-            if (!xfp) {
-              const label = document.querySelector(`.utxo-source-label[data-xpub-source="${CSS.escape(hd.xpub)}"] .xpub-xfp`);
-              if (label) xfp = label.value.trim();
-            }
-            if (!xfp) return null; // fingerprint required — do not attach incomplete origin
-            return {
-              xfp,
-              derivationPath: hdFullPath(chain, i),
-              pubkey: Buffer.from(d.pubkey).toString('hex'),
-              xpub: hd.xpub,
-            };
           }
+        }
+        const d = w.derived.get(address);
+        if (d) {
+          return {
+            xfp: '',
+            derivationPath: hdFullPathFor(w, d.chain, d.index),
+            pubkey: Buffer.from(d.pubkey).toString('hex'),
+            xpub: w.xpub,
+          };
         }
       }
       return null;
     }
 
+    // The input rows as createPsbtFromInputs wants them.
+    function gatherInputs() {
+      return Array.from(document.querySelectorAll('#utxoContainer [data-utxo]')).map(row => {
+        const inputs = row.querySelectorAll('input');
+        const [txidInput, voutInput, valueInput, scriptInput] = inputs;
+        const xfpInput = row.querySelector('.hw-xfp');
+        const pathInput = row.querySelector('.hw-path');
+        const pubkeyInput = row.querySelector('.hw-pubkey');
+        return {
+          txid: txidInput.value.trim(),
+          vout: parseInt(voutInput.value),
+          value: parseInt(valueInput.value),
+          scriptPubKey: scriptInput.value.trim(),
+          xfp: xfpInput ? xfpInput.value.trim() : '',
+          derivationPath: pathInput ? pathInput.value.trim().replace(/[hH]/g, "'") : '',
+          pubkey: pubkeyInput ? pubkeyInput.value.trim() : '',
+          // Needed so taproot inputs can resolve their internal key even when
+          // no explicit pubkey field was filled in (the WIF-sweep case).
+          wif: getRowWif(row),
+        };
+      });
+    }
+
     function gatherOutputs() {
-      // Map of known addresses -> genuine derivation (input HW fields + HD
-      // import registry). Never invent metadata for an address we cannot prove.
-      const known = new Map(knownOriginsByAddress);
+      // Genuine derivations from the input rows' HW fields, read fresh each
+      // time so an edited or cleared field takes effect. Other addresses go
+      // through the HD import registry. Never invent metadata for an address
+      // we cannot prove.
+      const fromRows = new Map();
       document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
         const xfp = row.querySelector('.hw-xfp');
         const path = row.querySelector('.hw-path');
@@ -2045,15 +2118,13 @@
             try { addr = decodeAddressFromScript(spk.value.trim(), getSelectedNetwork()) || ''; } catch { addr = ''; }
           }
         }
-        if (addr && xfp && path && pub && xfp.value.trim() && path.value.trim() && pub.value.trim()) {
-          const origin = {
+        if (addr && xfp && path && pub && isValidFingerprint(xfp.value.trim()) && path.value.trim() && pub.value.trim()) {
+          fromRows.set(addr, {
             xfp: xfp.value.trim(),
             derivationPath: path.value.trim().replace(/[hH]/g, "'"),
             pubkey: pub.value.trim(),
             xpub: xpub ? xpub.value.trim() : '',
-          };
-          known.set(addr, origin);
-          rememberAddressOrigin(addr, origin);
+          });
         }
       });
 
@@ -2061,14 +2132,7 @@
         const addr = r.querySelector('.output-address').value.trim();
         const val  = parseInt(r.querySelector('.output-value').value) || 0;
         const o = { address: addr, value: val };
-        let k = known.get(addr);
-        if (!k) {
-          k = resolveHdOriginForAddress(addr);
-          if (k) {
-            known.set(addr, k);
-            rememberAddressOrigin(addr, k);
-          }
-        }
+        const k = fromRows.get(addr) || knownOriginFor(addr);
         if (k) Object.assign(o, k);
         return o;
       }).filter(o => o.address && o.value > 0);
@@ -2267,7 +2331,7 @@
     // Native witness programs: P2WPKH (0014+20B), P2WSH (0020+32B), P2TR (5120+32B).
     // Consensus requires an EMPTY scriptSig when spending any of these.
     function hasKeyOrigin(u) {
-      return !!(u.xfp && u.derivationPath && u.pubkey);
+      return !!(isValidFingerprint(u.xfp) && u.derivationPath && u.pubkey);
     }
     function inputsMissingKeyOrigin(utxos) {
       return utxos.filter(u => !u.wif && !hasKeyOrigin(u));
@@ -2276,6 +2340,7 @@
       const list = noKey.map(u => {
         const parts = [];
         if (!u.xfp) parts.push('fingerprint');
+        else if (!isValidFingerprint(u.xfp)) parts.push('valid fingerprint, 8 hex characters');
         if (!u.derivationPath) parts.push('path');
         if (!u.pubkey) parts.push('public key');
         return `  ${u.txid}:${u.vout}  (missing: ${parts.join(', ')})`;
@@ -2374,6 +2439,267 @@
       return `${bad.join(', ')} spend${bad.length === 1 ? 's' : ''} a native segwit output but ` +
         `${bad.length === 1 ? 'carries' : 'carry'} a scriptSig instead of a witness. The network ` +
         `will reject this transaction.\n\n${LEGACY_SCRIPTSIG_HINT}`;
+    }
+
+    // ---------------- Sighash policy ----------------
+    // Dustpan never asks for a sighash type, so every signature must lock in
+    // the whole transaction: ECDSA with SIGHASH_ALL (0x01), Schnorr with
+    // SIGHASH_DEFAULT (64 bytes) or SIGHASH_ALL (65 bytes ending 0x01).
+    // Anything else (NONE, SINGLE, ANYONECANPAY, explicit 0x00) would let
+    // someone change outputs or inputs after signing. Hard reject, no override.
+    //
+    // PSBT signature fields are checked by name. For finalized inputs and raw
+    // transactions the signatures are located by the prevout type when known
+    // (page row first, then the PSBT's own UTXO data) and by structure
+    // otherwise. A known type must also match its hash, so a wrong prevout
+    // claim ends in a rejection, not in a skipped check.
+    //
+    // What stays undetectable in a finalized input / raw transaction:
+    //  - Taproot script path whose leaf script does more than check signatures
+    //    (hash locks, branches...): a 65-byte stack item may be plain data, so
+    //    it is not judged. (tapScriptSig in a PSBT is always judged.)
+    //  - Unknown prevout with a shape no standard spend has.
+    // Neither is something Dustpan builds; the P2WPKH, P2SH-P2WPKH, P2TR
+    // key-path and P2PKH shapes are always judged.
+    function sighashName(type) {
+      const hex = `0x${type.toString(16).padStart(2, '0')}`;
+      if (type === 0) return `SIGHASH_DEFAULT (${hex}, not valid here)`;
+      const base = type <= 0xff && { 1: 'SIGHASH_ALL', 2: 'SIGHASH_NONE', 3: 'SIGHASH_SINGLE' }[type & 0x7f];
+      return base ? `${base}${type & 0x80 ? '|ANYONECANPAY' : ''} (${hex})` : `unknown sighash type ${hex}`;
+    }
+
+    const NOT_WHOLE = 'which does not lock in the whole transaction';
+    const UNREADABLE_SIGNATURE = 'has a signature that cannot be read, so what it locks in is unknown';
+
+    // BIP 66 strict DER, with the trailing sighash byte (any value) included.
+    function isStrictDerSignature(b) {
+      if (b.length < 9 || b.length > 73 || b[0] !== 0x30 || b[1] !== b.length - 3) return false;
+      const lenR = b[3];
+      if (5 + lenR >= b.length) return false;
+      const lenS = b[5 + lenR];
+      if (lenR + lenS + 7 !== b.length) return false;
+      const intOk = (at, len) => b[at - 2] === 0x02 && len > 0 && !(b[at] & 0x80) &&
+        !(len > 1 && b[at] === 0 && !(b[at + 1] & 0x80));
+      return intOk(4, lenR) && intOk(6 + lenR, lenS);
+    }
+
+    // Each returns a problem description, or null when the signature is fine.
+    function ecdsaSigProblem(sig) {
+      if (!isStrictDerSignature(sig)) return UNREADABLE_SIGNATURE;
+      const type = sig[sig.length - 1];
+      return type === 0x01 ? null : `is signed with ${sighashName(type)}, ${NOT_WHOLE}`;
+    }
+    function schnorrSigProblem(sig) {
+      if (sig.length === 64) return null;  // SIGHASH_DEFAULT
+      if (sig.length !== 65) return UNREADABLE_SIGNATURE;
+      return sig[64] === 0x01 ? null : `is signed with ${sighashName(sig[64])}, ${NOT_WHOLE}`;
+    }
+
+    // Script -> [{op, data}] (data null for non-push opcodes), or null if truncated.
+    function parseScript(script) {
+      const out = [];
+      let i = 0;
+      while (i < script.length) {
+        const op = script[i++];
+        if (op > 0x4e) { out.push({ op, data: null }); continue; }
+        let len = op;
+        if (op >= 0x4c) {
+          const n = 1 << (op - 0x4c);  // PUSHDATA1/2/4
+          if (i + n > script.length) return null;
+          len = 0;
+          for (let k = n - 1; k >= 0; k--) len = len * 256 + script[i + k];
+          i += n;
+        }
+        if (i + len > script.length) return null;
+        out.push({ op, data: script.slice(i, i + len) });
+        i += len;
+      }
+      return out;
+    }
+
+    // Serialized witness (PSBT finalScriptWitness) -> stack items. Throws if malformed.
+    function parseWitnessStack(buf) {
+      let i = 0;
+      const varint = () => {
+        const first = buf[i++];
+        const n = first === 0xfd ? 2 : first === 0xfe ? 4 : first === 0xff ? 8 : 0;
+        if (first === undefined || i + n > buf.length) throw new Error('truncated witness');
+        if (!n) return first;
+        let v = 0;
+        for (let k = n - 1; k >= 0; k--) v = v * 256 + buf[i + k];
+        i += n;
+        return v;
+      };
+      const items = [];
+      for (let count = varint(); count > 0; count--) {
+        const len = varint();
+        if (i + len > buf.length) throw new Error('truncated witness');
+        items.push(buf.slice(i, i + len));
+        i += len;
+      }
+      if (i !== buf.length) throw new Error('trailing witness data');
+      return items;
+    }
+
+    // True for a tapscript made only of 32-byte keys, small numbers and
+    // signature opcodes (single key, multi_a): every argument is a signature.
+    function isSignatureOnlyTapscript(script) {
+      const ops = parseScript(script);
+      const SIG_OPS = [0xac, 0xad, 0xba];             // CHECKSIG, CHECKSIGVERIFY, CHECKSIGADD
+      const OTHER_OPS = [0x9c, 0x9d];                 // NUMEQUAL, NUMEQUALVERIFY
+      return !!ops && ops.some(o => SIG_OPS.includes(o.op)) && ops.every(o =>
+        (o.data ? o.data.length === 32 : (o.op >= 0x51 && o.op <= 0x60) || SIG_OPS.includes(o.op) || OTHER_OPS.includes(o.op)));
+    }
+
+    // Problems with the signatures of one finalized input. spk is the prevout
+    // script hex, or '' when unknown.
+    function finalInputSigProblems(scriptSig, witness, spk) {
+      const toHex = b => Buffer.from(b).toString('hex');
+      const hash160 = b => toHex(bitcoin.crypto.hash160(b));
+      const some = list => list.filter(Boolean);
+      const mismatch = ['has a signature part that does not match the kind of output it spends'];
+      // Scripts whose arguments are not all signatures: judge only the items
+      // that are unmistakably ECDSA signatures.
+      const derItems = items => some(items.filter(isStrictDerSignature).map(ecdsaSigProblem));
+      const pushes = () => (parseScript(scriptSig) || []).filter(o => o.data).map(o => o.data);
+
+      const taproot = (stack) => {
+        const items = stack.length > 1 && stack[stack.length - 1][0] === 0x50 ? stack.slice(0, -1) : stack;  // annex
+        if (items.length === 1) return some([schnorrSigProblem(items[0])]);
+        const control = items[items.length - 1];
+        if (!control || control.length < 33 || (control.length - 33) % 32 !== 0) return mismatch;
+        const args = items.slice(0, -2);  // drop leaf script and control block
+        const problems = derItems(items);  // ECDSA inside "taproot": wrong prevout claim
+        if (isSignatureOnlyTapscript(items[items.length - 2])) {
+          args.filter(a => a.length).forEach(a => problems.push(schnorrSigProblem(a)));
+        }
+        return some(problems);
+      };
+
+      if (spk.startsWith('0014') && spk.length === 44) {
+        if (witness.length !== 2 || hash160(witness[1]) !== spk.slice(4)) return mismatch;
+        return some([ecdsaSigProblem(witness[0])]);
+      }
+      if (spk.startsWith('0020') && spk.length === 68) {
+        const script = witness[witness.length - 1];
+        if (!script || toHex(bitcoin.crypto.sha256(script)) !== spk.slice(4)) return mismatch;
+        return derItems(witness.slice(0, -1));
+      }
+      if (spk.startsWith('5120') && spk.length === 68) return taproot(witness);
+      if (isP2shScript(spk)) {
+        const items = pushes();
+        const redeem = items[items.length - 1];
+        if (!redeem || hash160(redeem) !== spk.slice(4, 44)) return mismatch;
+        if (isWitnessProgramScript(toHex(redeem)) && redeem[0] === 0) {
+          return finalInputSigProblems(new Uint8Array(0), witness, toHex(redeem));
+        }
+        return derItems(items.slice(0, -1));
+      }
+      if (/^76a914[0-9a-f]{40}88ac$/.test(spk)) {
+        const items = pushes();
+        if (items.length !== 2 || hash160(items[1]) !== spk.slice(6, 46)) return mismatch;
+        return some([ecdsaSigProblem(items[0])]);
+      }
+
+      // Prevout unknown (or no standard type): go by structure. Nothing that
+      // looks like a signature means nothing to judge.
+      const sigItems = pushes();
+      if (!witness.length) return derItems(sigItems);
+      if (scriptSig.length) {
+        const program = sigItems.length === 1 ? toHex(sigItems[0]) : '';
+        if (/^00(14[0-9a-f]{40}|20[0-9a-f]{64})$/.test(program)) {
+          return finalInputSigProblems(new Uint8Array(0), witness, program);
+        }
+        return derItems([...sigItems, ...witness]);
+      }
+      const last = witness[witness.length - 1];
+      const stack = witness.length > 1 && last[0] === 0x50 ? witness.slice(0, -1) : witness;
+      if (stack.length === 1) {
+        return stack[0].length === 64 || stack[0].length === 65 ? some([schnorrSigProblem(stack[0])]) : [];
+      }
+      const end = stack[stack.length - 1];
+      if (stack.length === 2 && end.length === 33 && (end[0] === 0x02 || end[0] === 0x03)) {
+        return some([ecdsaSigProblem(stack[0])]);  // P2WPKH: [signature, public key]
+      }
+      if (end.length >= 33 && (end.length - 33) % 32 === 0 && end[0] >= 0xc0) return taproot(stack);
+      return derItems(stack);
+    }
+
+    // Prevout script hex per outpoint: a PSBT's own UTXO data, overridden by
+    // the page's rows.
+    function prevoutScripts(psbt) {
+      const map = new Map();
+      if (psbt) {
+        psbt.data.inputs.forEach((inp, i) => {
+          const txIn = psbt.txInputs[i];
+          const txid = Buffer.from(txIn.hash).reverse().toString('hex');
+          let script = inp.witnessUtxo ? inp.witnessUtxo.script : null;
+          if (inp.nonWitnessUtxo) {
+            try {
+              const prev = bitcoin.Transaction.fromBuffer(Buffer.from(inp.nonWitnessUtxo));
+              if (prev.getId() === txid && prev.outs[txIn.index]) script = prev.outs[txIn.index].script;
+            } catch (e) { /* unreadable: keep witnessUtxo */ }
+          }
+          if (script) map.set(`${txid}:${txIn.index}`, Buffer.from(script).toString('hex'));
+        });
+      }
+      rowScriptsByOutpoint().forEach((spk, outpoint) => map.set(outpoint, spk));
+      return map;
+    }
+
+    // Runs problemsOf(i, outpoint) for every input and renders one error
+    // string, or null. A checker crash is a rejection, never a pass.
+    function sighashReport(txInputs, problemsOf) {
+      const lines = [];
+      txInputs.forEach((txIn, i) => {
+        const outpoint = `${Buffer.from(txIn.hash).reverse().toString('hex')}:${txIn.index}`;
+        let problems;
+        try { problems = problemsOf(i, outpoint); }
+        catch (e) { problems = [`could not be checked (${e.message || e})`]; }
+        [...new Set(problems)].forEach(p => lines.push(`input ${i} (${outpoint}) ${p}`));
+      });
+      if (!lines.length) return null;
+      return `${lines.join('\n')}\n\nDustpan only accepts signatures that lock in every input and output. ` +
+        `Otherwise someone else could change where the money goes, or what is spent, after signing.\n\n` +
+        `Sign again with the default sighash (ALL).`;
+    }
+
+    // Sighash policy on a PSBT: declared type, partial and final signatures.
+    function checkPsbtSighashes(psbt) {
+      const prevouts = prevoutScripts(psbt);
+      return sighashReport(psbt.txInputs, (i, outpoint) => {
+        const inp = psbt.data.inputs[i];
+        const spk = prevouts.get(outpoint) || '';
+        const isTaproot = spk ? isTaprootScript(spk)
+          : !!(inp.tapInternalKey || inp.tapKeySig || (inp.tapBip32Derivation && inp.tapBip32Derivation.length));
+        const problems = [];
+        if (inp.sighashType !== undefined && inp.sighashType !== 0x01 && !(isTaproot && inp.sighashType === 0x00)) {
+          problems.push(`asks for ${sighashName(inp.sighashType)}, ${NOT_WHOLE}`);
+        }
+        (inp.partialSig || []).forEach(s => problems.push(ecdsaSigProblem(s.signature)));
+        if (inp.tapKeySig) problems.push(schnorrSigProblem(inp.tapKeySig));
+        (inp.tapScriptSig || []).forEach(s => problems.push(schnorrSigProblem(s.signature)));
+        if (inp.finalScriptSig || inp.finalScriptWitness) {
+          problems.push(...finalInputSigProblems(inp.finalScriptSig || new Uint8Array(0),
+            inp.finalScriptWitness ? parseWitnessStack(inp.finalScriptWitness) : [], spk));
+        }
+        return problems.filter(Boolean);
+      });
+    }
+
+    // Sighash policy on a raw transaction. Undecodable hex returns null: the
+    // callers' decode step rejects it with its own message.
+    function checkFinalTxSighashes(txHex, psbt = null) {
+      let tx;
+      try { tx = bitcoin.Transaction.fromHex(txHex); } catch (e) { return null; }
+      const prevouts = prevoutScripts(psbt);
+      return sighashReport(tx.ins, (i, outpoint) =>
+        finalInputSigProblems(tx.ins[i].script, tx.ins[i].witness || [], prevouts.get(outpoint) || ''));
+    }
+
+    // Everything a finalized transaction must pass before it is kept or sent.
+    function checkFinalTx(txHex, psbt = null) {
+      return checkFinalTxWitness(txHex) || checkFinalTxSighashes(txHex, psbt);
     }
 
     function isP2shScript(scriptPubKeyHex) {
@@ -2488,6 +2814,41 @@
       }
     }
 
+    // Key-origin fields for one output, or null to leave it completely bare.
+    // All or nothing: the fields are returned together, so a failure half-way
+    // cannot leave partial metadata on the output. A P2SH output must carry
+    // its redeemScript next to bip32Derivation -- a Coldcard rejects the whole
+    // PSBT otherwise ("Missing redeem script for output #1").
+    function outputOriginFields(o, network) {
+      if (!isValidFingerprint(o.xfp) || !o.pubkey || !o.derivationPath) return null;
+      // bip174 drops everything before the first "/", so a relative path
+      // ("0/5") would be written as a different, wrong path.
+      if (!/^m(\/\d+'?)+$/.test(o.derivationPath)) return null;
+      if (!pubkeyCorrespondsToAddress(o.pubkey, o.address, network)) return null;
+      try {
+        const spk = Buffer.from(bitcoin.address.toOutputScript(o.address, network)).toString('hex');
+        const pubkey = Buffer.from(o.pubkey.trim(), 'hex');
+        const masterFingerprint = Buffer.from(o.xfp, 'hex');
+        const path = o.derivationPath;
+        if (isTaprootScript(spk)) {
+          // Hardware wallets / decoder need tapInternalKey on Taproot outputs.
+          const internal = toXOnly(pubkey);
+          return {
+            tapInternalKey: internal,
+            tapBip32Derivation: [{ masterFingerprint, pubkey: internal, path, leafHashes: [] }],
+          };
+        }
+        const fields = { bip32Derivation: [{ masterFingerprint, pubkey, path }] };
+        if (isP2shScript(spk)) {
+          fields.redeemScript = p2shP2wpkhRedeemScript(pubkey, spk, network);
+          if (!fields.redeemScript) return null;
+        }
+        return fields;
+      } catch (e) {
+        return null;
+      }
+    }
+
     function createPsbtFromInputs(utxos, outputs, fee, changeAddress, locktime = 0) {
       const network = getSelectedNetwork();
       const psbt    = new bitcoin.Psbt({ network });
@@ -2541,6 +2902,9 @@
         // Key identification for HW wallets. Taproot uses tapBip32Derivation
         // with the x-only key; only pre-taproot inputs use bip32Derivation.
         if (u.xfp && u.pubkey && u.derivationPath) {
+          if (!isValidFingerprint(u.xfp)) {
+            throw new Error(`Input ${u.txid}:${u.vout}: the master fingerprint must be 8 hex characters.`);
+          }
           if (isTaproot) {
             inputData.tapBip32Derivation = [{
               masterFingerprint: Buffer.from(u.xfp, 'hex'),
@@ -2570,37 +2934,8 @@
           address: o.address,
           value:   BigInt(o.value),
         };
-        if (o.xfp && o.pubkey && o.derivationPath) {
-          try {
-            const net = network;
-            if (!/^[0-9a-f]{8}$/i.test(o.xfp) || !o.derivationPath) {
-              throw new Error('incomplete origin');
-            }
-            if (!pubkeyCorrespondsToAddress(o.pubkey, o.address, net)) {
-              throw new Error('pubkey does not correspond to output address');
-            }
-            const spk = Buffer.from(bitcoin.address.toOutputScript(o.address, net)).toString('hex');
-            if (isTaprootScript(spk)) {
-              const internal = toXOnly(Buffer.from(o.pubkey, 'hex'));
-              // Hardware wallets / decoder need tapInternalKey on Taproot outputs.
-              outData.tapInternalKey = internal;
-              outData.tapBip32Derivation = [{
-                masterFingerprint: Buffer.from(o.xfp, 'hex'),
-                pubkey: internal,
-                path: o.derivationPath,
-                leafHashes: [],
-              }];
-            } else {
-              outData.bip32Derivation = [{
-                masterFingerprint: Buffer.from(o.xfp, 'hex'),
-                pubkey: Buffer.from(o.pubkey, 'hex'),
-                path: o.derivationPath,
-              }];
-            }
-          } catch (e) {
-            // Incomplete or mismatched origin — leave the output bare.
-          }
-        }
+        const origin = outputOriginFields(o, network);
+        if (origin) Object.assign(outData, origin);
         psbt.addOutput(outData);
         totalOutput += o.value;
       }
@@ -2698,10 +3033,45 @@
 
     function freezeIntentFromPsbt(psbt) {
       intentSnapshot = intentFromPsbtOrTx(psbt);
+      createdForm = null;  // belongs to an earlier Create; the handler sets the new one
       return intentSnapshot;
     }
 
-    function clearIntent() { intentSnapshot = null; }
+    function clearIntent() { intentSnapshot = null; createdForm = null; }
+
+    // What the form says the transaction is: coins spent, destinations and
+    // amounts, lock time. Keys (WIF, fingerprint, path) are not part of it.
+    // The fee is implied: inputs minus outputs.
+    function formState(utxos, outputs, locktime) {
+      return {
+        content: JSON.stringify([
+          utxos.map(u => [u.txid.toLowerCase(), u.vout, u.value, u.scriptPubKey.toLowerCase()]),
+          outputs.map(o => [o.address, o.value]),
+        ]),
+        locktime: locktime.error ? 'invalid' : locktime.value,
+        // While the height field follows the chain tip, a new tip is not an edit.
+        autoHeight: getLocktimeMode() === 'block' && locktimeAuto,
+      };
+    }
+
+    function formChangedSinceCreate() {
+      if (!createdForm) return false;
+      recalcWipeOutput();  // as Create does before reading the outputs
+      const now = formState(gatherInputs(), gatherOutputs(), validateLocktime());
+      if (now.content !== createdForm.content) return true;
+      if (now.autoHeight && createdForm.autoHeight) return false;
+      return now.locktime !== createdForm.locktime;
+    }
+
+    // True to go on. outs: the outputs of the transaction actually being
+    // signed or sent, never the form's.
+    function confirmIfFormChanged(outs) {
+      if (!formChangedSinceCreate()) return true;
+      return confirm(
+        'The form changed after you clicked Create. Those changes are NOT in this transaction.\n\n' +
+        'It will actually send:\n' + formatIntentOuts(outs) + '\n\n' +
+        'To use the changed form, cancel and click Create again.\n\nContinue with the transaction above?');
+    }
 
     function formatIntentOuts(outs) {
       return outs.map((o, i) => {
@@ -2772,7 +3142,7 @@
 
     function acceptFinalTxHex(hex, opts = {}) {
       const clean = String(hex || '').trim().toLowerCase();
-      const witErr = checkFinalTxWitness(clean);
+      const witErr = checkFinalTx(clean);
       if (witErr) {
         alert('Transaction rejected:\n\n' + witErr);
         return false;
@@ -3007,25 +3377,7 @@
         }
 
         const utxoRows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
-        const utxos = utxoRows.map(row => {
-          const inputs = row.querySelectorAll('input');
-          const [txidInput, voutInput, valueInput, scriptInput] = inputs;
-          const xfpInput = row.querySelector('.hw-xfp');
-          const pathInput = row.querySelector('.hw-path');
-          const pubkeyInput = row.querySelector('.hw-pubkey');
-          return {
-            txid: txidInput.value.trim(),
-            vout: parseInt(voutInput.value),
-            value: parseInt(valueInput.value),
-            scriptPubKey: scriptInput.value.trim(),
-            xfp: xfpInput ? xfpInput.value.trim() : '',
-            derivationPath: pathInput ? pathInput.value.trim().replace(/[hH]/g, "'") : '',
-            pubkey: pubkeyInput ? pubkeyInput.value.trim() : '',
-            // Needed so taproot inputs can resolve their internal key even when
-            // no explicit pubkey field was filled in (the WIF-sweep case).
-            wif: getRowWif(row),
-          };
-        });
+        const utxos = gatherInputs();
         // The rule: every input needs either its private key (WIF) or complete
         // key origin (fingerprint + full path + pubkey, what an xpub fetch
         // gives). Without one of those a hardware wallet has nothing to
@@ -3081,6 +3433,9 @@
 
         lastPsbt = psbt;
         freezeIntentFromPsbt(psbt);
+        // From the values just built in, not the form: it may have been edited
+        // while the chain tip was being fetched.
+        createdForm = formState(utxos, outputs, lt);
 
         // WIF inline signing mode
         if (allUtxosHaveWif()) {
@@ -3102,12 +3457,15 @@
           }
 
           psbt.finalizeAllInputs();
-          finalPsbt = psbt;
-          finalTxHex = psbt.extractTransaction().toHex();
-          const intentCheck = assertMatchesIntent(finalTxHex);
+          const signedHex = psbt.extractTransaction().toHex();
+          const signedErr = checkFinalTx(signedHex, psbt);  // self-check
+          if (signedErr) throw new Error(signedErr);
+          const intentCheck = assertMatchesIntent(signedHex);
           if (!intentCheck.ok) {
             throw new Error(intentCheck.error);
           }
+          finalPsbt = psbt;
+          finalTxHex = signedHex;
           // Keep WIFs until broadcast/reset/row-remove so the user can adjust
           // fee and re-sign; UI checkmarks stay consistent via WeakMap.
 
@@ -3240,10 +3598,18 @@
       }
 
       try {
+        // Each upload is checked on its own first: combine() keeps only one of
+        // two conflicting signatures, which could hide a bad one.
+        for (const psbt of psbtArray) {
+          const uploadErr = checkPsbtFinalizedInputs(psbt) || checkPsbtSighashes(psbt);
+          if (uploadErr) throw new Error(uploadErr);
+        }
         const combined = psbtArray[0];
         for (let i = 1; i < psbtArray.length; i++) {
           combined.combine(psbtArray[i]);
         }
+        const combinedErr = checkPsbtSighashes(combined);
+        if (combinedErr) throw new Error(combinedErr);
 
         // H4: verify the combined PSBT against Create intent BEFORE any WIF
         // signing, so a substituted PSBT cannot trigger local key use.
@@ -3251,6 +3617,7 @@
           const intentCheck = assertMatchesIntent(combined);
           if (!intentCheck.ok) throw new Error(intentCheck.error);
         }
+        if (!confirmIfFormChanged(outsFromPsbtOrTx(combined))) return;
 
         // Sign any WIF inputs that were left unsigned for the HW wallet flow.
         // Match rows to PSBT inputs by txid:vout, NOT by position: a hardware
@@ -3319,7 +3686,7 @@
         if (preErr) throw new Error(preErr);
         combined.finalizeAllInputs();
         const extractedHex = combined.extractTransaction().toHex();
-        const postErr = checkFinalTxWitness(extractedHex);
+        const postErr = checkFinalTx(extractedHex, combined);
         if (postErr) throw new Error(postErr);
         // Re-check after finalize (signatures must not change structure).
         if (intentSnapshot) {
@@ -3346,7 +3713,7 @@
 
     document.getElementById('broadcastTx').onclick = async () => {
       if (!finalTxHex) return alert("No finalized transaction available");
-      const witErr = checkFinalTxWitness(finalTxHex);
+      const witErr = checkFinalTx(finalTxHex, finalPsbt);
       if (witErr) return alert('Not broadcasting:\n\n' + witErr);
       // Final H4 guard: never broadcast a substituted final tx.
       if (intentSnapshot) {
@@ -3354,6 +3721,7 @@
         if (!intentCheck.ok) {
           return alert('Not broadcasting:\n\n' + intentCheck.error);
         }
+        if (!confirmIfFormChanged(outsFromPsbtOrTx(finalTxHex))) return;
       } else {
         let outs = null;
         try { outs = outsFromPsbtOrTx(finalTxHex); } catch { outs = null; }
@@ -3824,6 +4192,7 @@
         resetAll();
       }
       previousNetwork = e.target.value;
+      clearHdOrigins();  // derived addresses belong to one network
       rawTxCache.clear();
       refreshAllScriptLabels();
       loadBackendForNetwork();
@@ -3966,6 +4335,12 @@
         isWif, fetchUtxosFromWif, allUtxosHaveWif, someUtxosHaveWif,
         getRowWif, setRowWif, clearRowWif, syncWifUi, bindWifControls,
         escapeHtml, validateUtxoShape, rememberAddressOrigin,
+        outputOriginFields, knownOriginFor, setHdFingerprint, clearHdOrigins, gatherInputs,
+        // Sighash policy
+        sighashName, isStrictDerSignature, checkPsbtSighashes, checkFinalTxSighashes, checkFinalTx,
+        // Form changed after Create
+        formChangedSinceCreate, confirmIfFormChanged,
+        get createdForm() { return createdForm; },
         wifMatchesTaprootScript, pubkeyCorrespondsToAddress,
         // Intent integrity (H4)
         freezeIntentFromPsbt, clearIntent, assertMatchesIntent, acceptFinalTxHex,
