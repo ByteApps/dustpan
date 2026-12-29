@@ -138,8 +138,7 @@ dist
 .yarn/install-state.gz
 .pnp.*
 
-# Private companion — internal dev docs live in join-psbts-private (symlinked via its install.sh)
-CLAUDE.md
+# Private companion: internal dev docs live in join-psbts-private (symlinked via its install.sh)
 .claude/
 
 # Test scratch
