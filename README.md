@@ -193,12 +193,12 @@ python3 tests/test_psbt_builder.py
 # needs an existing regtest node (CN_NODE_HOST/CN_NODE_PORT + RPC credentials via env)
 python3 tests/test_core_tx_comparison.py
 
-# E2E regtest tests -- 148 tests, requires bitcoind + bitcoin-cli (~120s)
+# E2E regtest tests -- requires bitcoind + bitcoin-cli (~120s)
 # Covers P2WPKH + P2TR (Taproot), parallel + serial signing,
 # WIF fetch + inline signing, and mixed WIF partial signing
 python3 tests/test_regtest_e2e.py
 
-# Connect-bridge tests -- 38 tests, requires bitcoind + bitcoin-cli (~30s)
+# Connect-bridge tests -- requires bitcoind + bitcoin-cli (~30s)
 # Bridges a regtest node server.py did NOT spawn (server/server.py --connect);
 # health/tip/UTXO/fee/broadcast endpoints, cache TTL, faucet/mine refusal,
 # and one browser pass proving network auto-select + UI fetch through it
