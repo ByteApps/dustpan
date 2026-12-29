@@ -60,6 +60,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -123,6 +124,8 @@ DECODER_BOOTSTRAP_JS = r"""(function () {
     };
   };
   window.addEventListener('message', function (e) {
+    // Only the embedding Dustpan page may drive this srcdoc frame.
+    if (e.source !== window.parent) return;
     var d = e.data;
     if (!d || d.type !== 'psbt-decoder:load') return;
     forcedNetwork = d.network || null;
@@ -304,16 +307,48 @@ def main() -> None:
     print(f"build-offline: wrote {OUT_FILE} ({size:,} bytes)")
     print("build-offline: self-check passed -- no local <script src=>/<link href=> left un-inlined")
 
+    # Always record the decoder commit that was actually inlined (L3).
+    pin = None
+    try:
+        pin = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD:psbt-decoder"],
+            text=True,
+        ).strip()
+    except Exception:
+        try:
+            pin = subprocess.check_output(
+                ["git", "-C", str(DECODER_DIR), "rev-parse", "HEAD"],
+                text=True,
+            ).strip()
+        except Exception as e:
+            die(f"could not resolve embedded decoder pin: {e}")
+    pin_note = DIST_DIR / "dustpan-offline.decoder-pin.txt"
+    pin_note.write_text(
+        f"psbt-decoder submodule commit embedded in {OUT_FILE.name}:\n{pin}\n"
+        "Verify: git -C <dustpan> rev-parse HEAD:psbt-decoder\n",
+        encoding="utf-8",
+    )
+    print(f"build-offline: wrote {pin_note} (decoder {pin[:12]}…)")
+
     if release:
         digest = hashlib.sha256(html.encode("utf-8")).hexdigest()
         sha_file = Path(str(OUT_FILE) + ".sha256")
         # `shasum -a 256` format: "<hex>  <filename>\n" (two spaces, bare filename).
         sha_file.write_text(f"{digest}  {OUT_FILE.name}\n", encoding="utf-8")
         print(f"build-offline: wrote {sha_file}")
+        pin_note.write_text(
+            f"psbt-decoder submodule commit embedded in {OUT_FILE.name}:\n{pin}\n"
+            f"sha256({OUT_FILE.name})={digest}\n"
+            "Verify: git -C <dustpan> rev-parse HEAD:psbt-decoder\n"
+            f"        shasum -a 256 -c {sha_file.name}\n"
+            f"        gpg --verify {OUT_FILE.name}.asc {OUT_FILE.name}\n",
+            encoding="utf-8",
+        )
         print()
         print("Release checklist for the human:")
         print(f"  1. Verify: shasum -a 256 -c {sha_file.name} (from inside {DIST_DIR})")
-        print("  2. Sign (not run automatically -- your key, your call):")
+        print("  2. Confirm decoder pin matches the reviewed submodule commit")
+        print("  3. Sign (not run automatically -- your key, your call):")
         print(f"       gpg --armor --detach-sign {OUT_FILE}")
 
 

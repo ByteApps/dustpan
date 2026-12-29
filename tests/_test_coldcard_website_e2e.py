@@ -297,7 +297,7 @@ def run_tests():
             const rows = document.querySelectorAll('#utxoContainer [data-utxo]');
             let hwCount = 0;
             for (const row of rows) {
-                if (row.getAttribute('data-wif')) continue;
+                if (window._fn.getRowWif(row) || row.getAttribute('data-has-wif')) continue;
                 const xfp = row.querySelector('.hw-xfp');
                 const path = row.querySelector('.hw-path');
                 const pubkey = row.querySelector('.hw-pubkey');
@@ -308,7 +308,7 @@ def run_tests():
         test("CC rows carry complete key origin (xfp + path + pubkey)", hw_set >= 1, f"hw_set={hw_set}")
         cc_pub_match = page.evaluate("""(pub) => {
             return Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'))
-                .some(r => !r.getAttribute('data-wif') && r.querySelector('.hw-pubkey') && r.querySelector('.hw-pubkey').value === pub);
+                .some(r => !(window._fn.getRowWif(r) || r.getAttribute('data-has-wif')) && r.querySelector('.hw-pubkey') && r.querySelector('.hw-pubkey').value === pub);
         }""", CC_PUBKEY)
         test("xpub-derived pubkey matches ckcc pubkey for the funded path", cc_pub_match)
         # This suite drives the real UI: leave the software-signer claim OFF

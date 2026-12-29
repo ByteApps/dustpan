@@ -123,19 +123,38 @@ def build_plan(args):
     decoder_dir = os.path.join(_ROOT, "psbt-decoder")
     decoder_skip = None if os.path.isfile(os.path.join(decoder_dir, "test", "test-psbt.js")) \
         else "psbt-decoder submodule not initialized (git submodule update --init)"
-    connect_skip = None if (shutil.which("bitcoind") and shutil.which("bitcoin-cli")) \
-        else "bitcoind/bitcoin-cli not found in PATH"
+    # bitcoind suites must NOT soft-skip: missing Core makes the suite exit
+    # non-zero so CI cannot be green without the prerequisite.
 
     suites = {
         "unit": Suite("unit", [py, t("test_psbt_builder.py")], timeout=900),
         "comparison": Suite("comparison", ["bash", NODE_ENV, "regtest", py, t("test_core_tx_comparison.py")],
                             skip_reason=comparison_skip, timeout=600),
+        # Prefer test/run-unit.js when the pin ships it (exits 1 if any file
+        # fails). Fall back to the for-loop so older pins still run. Either
+        # path must fail the suite on the first failing test file.
         "decoder": Suite("decoder", ["bash", "-c",
-                         "cd psbt-decoder && for f in test/test-*.js; do node $f || exit 1; done"],
+                         "cd psbt-decoder && if [ -f test/run-unit.js ]; then "
+                         "node test/run-unit.js; else "
+                         "for f in test/test-*.js; do node \"$f\" || exit 1; done; fi"],
                          skip_reason=decoder_skip, timeout=300, needs_results=False),
+        "vendor": Suite("vendor", ["bash", "-c",
+                        "python3 tools/audit-vendor.py && node tools/vendor-smoke.mjs"],
+                        timeout=300, needs_results=False),
+        "server": Suite("server", [py, t("test_server_hardening.py")], timeout=300),
+        "sign-cli": Suite("sign-cli", [py, t("test_sign_psbt_cli.py")], timeout=180),
+        "security": Suite("security", [py, t("test_security_hardening.py")], timeout=600),
+        "pages": Suite("pages", [py, t("test_pages_static.py")], timeout=600),
+        "decoder-int": Suite("decoder-int", [py, t("test_decoder_integration.py")],
+                             skip_reason=decoder_skip, timeout=600),
+        "offline": Suite("offline", ["bash", "-c",
+                         "python3 tools/build-offline.py"
+                         " && test -f dist/dustpan-offline.html"
+                         " && test -s dist/dustpan-offline.html"
+                         " && test -f dist/dustpan-offline.decoder-pin.txt"],
+                         timeout=300, needs_results=False),
         "e2e": Suite("e2e", [py, t("test_regtest_e2e.py")], timeout=900),
-        "connect": Suite("connect", [py, t("test_connect_mode.py")],
-                         skip_reason=connect_skip, timeout=600),
+        "connect": Suite("connect", [py, t("test_connect_mode.py")], timeout=600),
         "cc-sim": Suite("cc-sim", [py, t("test_coldcard_simulation.py")], timeout=900),
         "cc-regtest": Suite("cc-regtest", [py, t("_test_coldcard_regtest.py")],
                             skip_reason=cc_skip, timeout=900),
@@ -147,7 +166,9 @@ def build_plan(args):
     # (phase, [suite names]); suites inside a phase run in PARALLEL,
     # phases run in order. See the module docstring for why.
     phases = [
-        ("parallel: static server + Pi node + node", ["unit", "comparison", "decoder"]),
+        ("parallel: no bitcoind", ["vendor", "decoder", "server", "sign-cli"]),
+        ("parallel: Playwright static", ["unit", "comparison", "security", "pages", "decoder-int"]),
+        ("offline build", ["offline"]),
         ("local bitcoind (after the Pi comparison)", ["e2e"]),
         ("local bitcoind", ["connect"]),
         ("local bitcoind", ["cc-sim"]),

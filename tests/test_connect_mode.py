@@ -48,6 +48,8 @@ HEADED = "--headed" in sys.argv
 sys.path.insert(0, os.path.join(_PROJECT_ROOT, "server"))
 import server as server_module  # noqa: E402  (needs the sys.path insert above)
 
+from _suite_exit import finish as suite_finish, missing_prerequisite
+
 FUND_AMOUNT = "0.25"       # BTC
 FUND_SATS = 25_000_000     # sats
 
@@ -379,9 +381,7 @@ def run_tests(page, base_url, server_url, node):
 
 def main():
     if not shutil.which("bitcoind") or not shutil.which("bitcoin-cli"):
-        print("SKIP: bitcoind/bitcoin-cli not found in PATH.")
-        print("Install Bitcoin Core to run the connect-bridge tests.")
-        sys.exit(0)
+        missing_prerequisite("bitcoind/bitcoin-cli not found in PATH")
 
     bridge_port = find_free_port()
     server_url = f"http://127.0.0.1:{bridge_port}"
@@ -412,6 +412,9 @@ def main():
             browser.close()
     except Exception:
         traceback.print_exc()
+        global _fail_count
+        _fail_count += 1
+        _failures.append("uncaught exception")
     finally:
         if bridge_proc:
             print("\nStopping bridge...")
@@ -420,17 +423,7 @@ def main():
             print("Stopping directly-spawned regtest node...")
             node.stop()
 
-    # Summary
-    print(f"\n{'='*60}")
-    print(f"  RESULTS: {_pass_count} passed, {_fail_count} failed")
-    print(f"{'='*60}")
-    if _failures:
-        print("\n  Failed tests:")
-        for f in _failures:
-            print(f"    ✗ {f}")
-    print()
-
-    sys.exit(1 if _fail_count > 0 else 0)
+    suite_finish(_pass_count, _fail_count, _failures)
 
 
 if __name__ == "__main__":

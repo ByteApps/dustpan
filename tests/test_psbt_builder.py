@@ -26,6 +26,8 @@ import traceback
 
 from playwright.sync_api import sync_playwright
 
+from _suite_exit import finish as suite_finish
+
 # ============================================================
 # Configuration
 # ============================================================
@@ -1354,10 +1356,45 @@ def run_tests(page, base_url):
          "not a psbt" in feedback.lower(),
          f"got {feedback}")
 
-    # Raw transaction hex → sets finalTxHex and shows broadcast section
-    # Build a fake raw tx hex (version 2 + segwit marker + dummy data)
-    raw_tx_hex = "02000000" + "0001" + "aa" * 100  # 216 hex chars
-    page.evaluate('() => { window._fn.showCard("cardBroadcast"); }')
+    # Undecodable / truncated hex must be rejected (no blind confirm).
+    junk_tx_hex = "02000000" + "0001" + "aa" * 100
+    page.evaluate("""() => {
+        window._fn.clearIntent();
+        window._fn.finalTxHex = null;
+        window._fn.showCard("cardBroadcast");
+    }""")
+    _all_dialogs.clear()
+    page.evaluate(f'() => window._fn.handleScannedQR("{junk_tx_hex}")')
+    test("handleScannedQR: undecodable hex does not set finalTxHex",
+         page.evaluate("() => window._fn.finalTxHex") is None)
+    test("handleScannedQR: undecodable hex is rejected",
+         "rejected" in (page.text_content("#qrScanProgress") or "").lower()
+         or any("decode" in d.lower() or "could not decode" in d.lower() for d in _all_dialogs),
+         f"feedback={page.text_content('#qrScanProgress')!r} dialogs={_all_dialogs}")
+
+    # Valid raw tx without session intent → informed confirm of destinations.
+    raw_tx_hex = page.evaluate("""() => {
+        const net = window._fn.getSelectedNetwork();
+        const kp = window._ECPair.makeRandom({ network: net });
+        const other = window._ECPair.makeRandom({ network: net });
+        const spk = window._Buffer.from(
+          window._bitcoin.payments.p2wpkh({
+            pubkey: window._Buffer.from(kp.publicKey), network: net }).output).toString('hex');
+        const dest = window._bitcoin.payments.p2wpkh({
+          pubkey: window._Buffer.from(other.publicKey), network: net }).address;
+        const psbt = window._fn.createPsbtFromInputs(
+          [{ txid: 'ab'.repeat(32), vout: 0, value: 100000, scriptPubKey: spk, wif: kp.toWIF() }],
+          [{ address: dest, value: 90000 }], 0, '');
+        window._fn.signInputWithWif(psbt, 0, kp.toWIF(), net);
+        psbt.finalizeAllInputs();
+        return psbt.extractTransaction().toHex();
+    }""")
+    page.evaluate("""() => {
+        window._fn.clearIntent();
+        window._fn.finalTxHex = null;
+        window._fn.showCard("cardBroadcast");
+    }""")
+    _all_dialogs.clear()
     page.evaluate(f'() => window._fn.handleScannedQR("{raw_tx_hex}")')
     final_tx = page.evaluate("() => window._fn.finalTxHex")
     test("handleScannedQR: raw tx hex sets finalTxHex",
@@ -1371,13 +1408,19 @@ def run_tests(page, base_url):
     test("handleScannedQR: raw tx shows broadcast section",
          broadcast_visible,
          f"broadcastSection visible={broadcast_visible}")
+    test("handleScannedQR: raw tx without intent prompts confirm",
+         any("destination" in d.lower() or "amount" in d.lower() or "verify every address" in d.lower()
+             for d in _all_dialogs),
+         f"got {_all_dialogs}")
 
-    # Version 1 raw tx also detected
+    # Version 1 junk still rejected as undecodable
     raw_tx_v1 = "01000000" + "bb" * 50
+    _all_dialogs.clear()
+    page.evaluate("() => { window._fn.finalTxHex = null; }")
     page.evaluate(f'() => window._fn.handleScannedQR("{raw_tx_v1}")')
     final_tx_v1 = page.evaluate("() => window._fn.finalTxHex")
-    test("handleScannedQR: version 1 raw tx detected",
-         final_tx_v1 == raw_tx_v1.lower(),
+    test("handleScannedQR: undecodable version-1 hex rejected",
+         final_tx_v1 is None,
          f"got {final_tx_v1[:20] if final_tx_v1 else None}")
 
     # ========================================================
@@ -1514,9 +1557,11 @@ def run_tests(page, base_url):
     test("WIF toggle: shows checkmark when WIF present",
          '\u2714' in wif_toggle_text, f"got '{wif_toggle_text}'")
 
-    # Check data-wif attribute is set
+    # WIF must NOT be in a DOM attribute; use the WeakMap hook instead
     data_wif = page.evaluate("() => document.querySelector('[data-utxo]').getAttribute('data-wif')")
-    test("data-wif attribute: set on UTXO row", data_wif == 'cTestWif')
+    test("data-wif attribute: absent on UTXO row", data_wif in (None, ""))
+    via_api = page.evaluate("() => window._fn.getRowWif(document.querySelector('[data-utxo]'))")
+    test("getRowWif: returns accepted WIF", via_api == 'cTestWif')
 
     # Add another UTXO without WIF → false (mixed)
     page.evaluate("""() => {
@@ -1673,8 +1718,26 @@ def run_tests(page, base_url):
     page.select_option("#network", "mainnet")
     time.sleep(1)
     tip_addr = page.evaluate("() => document.getElementById('tipAddress').value")
-    test("mainnet tip address", tip_addr == "bc1qrfagrsfrm8erdsmrku3fgq5yc573zyp2q3uje8",
-         f"got '{tip_addr}'")
+    # ByteApps donation address (graffito); tip % stays 0.99% by default.
+    BYTEAPPS_MAINNET = "bc1qkmg7qek6vuuw6hqp9sm06krzcr7pwd5jhcr43f"
+    LEGACY_MAINNET = "bc1qrfagrsfrm8erdsmrku3fgq5yc573zyp2q3uje8"
+    test("mainnet tip address is ByteApps donation address",
+         tip_addr == BYTEAPPS_MAINNET, f"got '{tip_addr}'")
+    test("mainnet tip address is not the legacy address", tip_addr != LEGACY_MAINNET)
+    tip_map = page.evaluate("() => window._fn.TIP_ADDRESSES")
+    test("TIP_ADDRESSES.mainnet is ByteApps address",
+         tip_map.get("mainnet") == BYTEAPPS_MAINNET, f"got {tip_map}")
+    test("TIP_ADDRESSES.testnet unchanged",
+         tip_map.get("testnet") == "tb1q2ylq48ne37ng9clds23xjcrxp8hmn707j5vpyk")
+    test("TIP_ADDRESSES.regtest unchanged",
+         tip_map.get("regtest") == "bcrt1qrx4ree6dujheqmpd62cnws9zs0eak8v7vtuhv9")
+    # Default tip preset must stay on at 0.99% (address change must not touch %).
+    active_pct = page.evaluate("""() => {
+        const btn = document.querySelector('.tip-preset.active');
+        return btn ? btn.dataset.pct : null;
+    }""")
+    test("after network switch: default tip preset still 0.99%", active_pct == "0.99",
+         f"got {active_pct}")
 
     page.select_option("#network", "regtest")
     time.sleep(1)
@@ -1975,8 +2038,9 @@ def run_tests(page, base_url):
 
     # A WIF row whose outpoint is absent from the uploaded PSBT must be
     # reported by name, not left unsigned to fail as "Can not finalize".
+    # Clear leftover Create intent so H4 does not fire before the unmatched check.
     page.evaluate("() => document.getElementById('utxoContainer').innerHTML = ''")
-    page.evaluate("() => { window._fn.psbtAccumulator.length = 0; }")
+    page.evaluate("() => { window._fn.psbtAccumulator.length = 0; window._fn.clearIntent(); }")
     page.evaluate("""() => {
         const net = window._fn.getSelectedNetwork();
         const kp = window._ECPair.makeRandom({ network: net });
@@ -1985,7 +2049,7 @@ def run_tests(page, base_url):
         // Row on the Create step: outpoint 11..11:0 with a WIF
         window._fn.addInput(null, '11'.repeat(32), 0, 100000, spk);
         const row = document.querySelector('#utxoContainer [data-utxo]');
-        row.setAttribute('data-wif', kp.toWIF());
+        window._fn.setRowWif(row, kp.toWIF());
         // Uploaded PSBT spends a DIFFERENT outpoint (22..22:0)
         const psbt = window._fn.createPsbtFromInputs(
             [{ txid: '22'.repeat(32), vout: 0, value: 100000, scriptPubKey: spk }],
@@ -3512,20 +3576,13 @@ def main():
             browser.close()
     except Exception:
         traceback.print_exc()
+        global _fail_count
+        _fail_count += 1
+        _failures.append("uncaught exception")
     finally:
         httpd.shutdown()
 
-    # Summary
-    print(f"\n{'='*60}")
-    print(f"  RESULTS: {_pass_count} passed, {_fail_count} failed")
-    print(f"{'='*60}")
-    if _failures:
-        print("\n  Failed tests:")
-        for f in _failures:
-            print(f"    ✗ {f}")
-    print()
-
-    sys.exit(1 if _fail_count > 0 else 0)
+    suite_finish(_pass_count, _fail_count, _failures)
 
 
 if __name__ == "__main__":
