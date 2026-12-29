@@ -20,6 +20,8 @@ import time
 import urllib.error
 import urllib.request
 
+from _suite_exit import finish as suite_finish
+
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_TEST_DIR)
 _SERVER = os.path.join(_ROOT, "server", "server.py")
@@ -210,15 +212,7 @@ def main():
         "127.0.0.1" in help_out or "localhost" in help_out.lower(),
     )
 
-    print(f"\n{'='*60}")
-    print(f"  RESULTS: {_pass} passed, {_fail} failed")
-    print(f"{'='*60}")
-    if _failures:
-        print("\n  Failed tests:")
-        for f in _failures:
-            print(f"    ✗ {f}")
-    print()
-    sys.exit(1 if _fail else 0)
+    suite_finish(_pass, _fail, _failures)
 
 
 if __name__ == "__main__":

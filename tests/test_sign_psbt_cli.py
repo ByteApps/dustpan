@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 
+from _suite_exit import finish as suite_finish
+
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_TEST_DIR)
 _TOOL = os.path.join(_ROOT, "tools", "sign-psbt.py")
@@ -143,14 +145,7 @@ def main():
             f"rc={r3.returncode} err={r3.stderr!r}",
         )
 
-    print(f"\n{'='*60}")
-    print(f"  RESULTS: {_pass} passed, {_fail} failed")
-    print(f"{'='*60}")
-    if _failures:
-        for f in _failures:
-            print(f"    ✗ {f}")
-    print()
-    sys.exit(1 if _fail else 0)
+    suite_finish(_pass, _fail, _failures)
 
 
 if __name__ == "__main__":

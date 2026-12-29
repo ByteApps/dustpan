@@ -42,6 +42,8 @@ import traceback
 from urllib.request import urlopen, Request
 from urllib.error import URLError
 
+from _suite_exit import finish as suite_finish, missing_prerequisite
+
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.dirname(_TEST_DIR)
 SERVER_READY_TIMEOUT = 90
@@ -657,6 +659,9 @@ def run_tests():
     except Exception as e:
         print(f"\n  ❌ Error: {e}")
         traceback.print_exc()
+        global _fail_count
+        _fail_count += 1
+        _failures.append("uncaught exception")
 
     finally:
         if server_proc:
@@ -670,6 +675,9 @@ def run_tests():
 # ============================================================
 
 def main():
+    if not shutil.which("bitcoind") or not shutil.which("bitcoin-cli"):
+        missing_prerequisite("bitcoind/bitcoin-cli not found in PATH")
+
     print("=" * 60)
     print("  Coldcard Signing Simulation Test")
     print("  (No physical Coldcard needed)")
@@ -677,16 +685,7 @@ def main():
 
     run_tests()
 
-    print(f"\n{'='*60}")
-    print(f"  Results: {_pass_count} passed, {_fail_count} failed")
-    print(f"{'='*60}")
-    if _failures:
-        print(f"\n  Failed tests:")
-        for f in _failures:
-            print(f"    ✗ {f}")
-    print()
-
-    sys.exit(1 if _fail_count > 0 else 0)
+    suite_finish(_pass_count, _fail_count, _failures, label="Results")
 
 
 if __name__ == "__main__":

@@ -16,6 +16,8 @@ import traceback
 
 from playwright.sync_api import sync_playwright
 
+from _suite_exit import finish as suite_finish
+
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_TEST_DIR)
 
@@ -417,14 +419,7 @@ def main():
     finally:
         httpd.shutdown()
 
-    print(f"\n{'='*60}")
-    print(f"  RESULTS: {_pass} passed, {_fail} failed")
-    print(f"{'='*60}")
-    if _failures:
-        for f in _failures:
-            print(f"    ✗ {f}")
-    print()
-    sys.exit(1 if _fail else 0)
+    suite_finish(_pass, _fail, _failures)
 
 
 if __name__ == "__main__":

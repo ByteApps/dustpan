@@ -26,13 +26,14 @@ jobs:
     name: Vendor audit + smoke
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           submodules: recursive
-      - uses: actions/setup-node@v4.2.0
+          persist-credentials: false
+      - uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.2.0
         with:
           node-version: "22"
-      - uses: actions/setup-python@v5.4.0
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Audit + smoke
@@ -44,10 +45,11 @@ jobs:
     name: psbt-decoder tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           submodules: recursive
-      - uses: actions/setup-node@v4.2.0
+          persist-credentials: false
+      - uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.2.0
         with:
           node-version: "22"
       - name: Run decoder node tests
@@ -70,50 +72,45 @@ jobs:
     name: Server hardening + sign-psbt CLI
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           submodules: recursive
-      - uses: actions/setup-python@v5.4.0
+          persist-credentials: false
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install embit
         run: pip install embit==0.8.0
-      - name: Server hardening
-        run: python3 tests/test_server_hardening.py
-      - name: sign-psbt CLI
-        run: python3 tests/test_sign_psbt_cli.py
+      - name: Server + sign-cli via run_all (traceback/zero-tests fail)
+        run: python3 tests/run_all.py --only server,sign-cli
 
   playwright:
     name: Playwright (unit + security + pages)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           submodules: recursive
-      - uses: actions/setup-python@v5.4.0
+          persist-credentials: false
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install Playwright + Chromium
         run: |
           pip install playwright==1.66.1
           python3 -m playwright install --with-deps chromium
-      - name: Unit suite
-        run: python3 tests/test_psbt_builder.py
-      - name: Security hardening
-        run: python3 tests/test_security_hardening.py
-      - name: GitHub Pages static mode
-        run: python3 tests/test_pages_static.py
-      - name: Decoder integration (embed / signatures / offline load)
-        run: python3 tests/test_decoder_integration.py
+      - name: Unit + security + pages + decoder-int via run_all
+        run: python3 tests/run_all.py --only unit,security,pages,decoder-int
 
   offline:
     name: Offline build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           submodules: recursive
-      - uses: actions/setup-python@v5.4.0
+          persist-credentials: false
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Build offline HTML
@@ -121,7 +118,8 @@ jobs:
           python3 tools/build-offline.py
           test -f dist/dustpan-offline.html
           test -s dist/dustpan-offline.html
-      - name: Offline CSP self-check (unit section also covers file://)
+          test -f dist/dustpan-offline.decoder-pin.txt
+      - name: Offline CSP + tip address + decoder pin self-check
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -133,6 +131,9 @@ jobs:
           LEGACY = "bc1qrfagrsfrm8erdsmrku3fgq5yc573zyp2q3uje8"
           assert BYTEAPPS in html, "offline build missing ByteApps tip/donation address"
           assert LEGACY not in html, "offline build still contains legacy tip/donation address"
+          pin = Path("dist/dustpan-offline.decoder-pin.txt").read_text(encoding="utf-8")
+          assert "psbt-decoder submodule commit" in pin
+          assert len([ln for ln in pin.splitlines() if len(ln.strip()) == 40]) >= 1
           print("offline build checks ok")
           PY
 
@@ -140,36 +141,35 @@ jobs:
     name: Regtest E2E + connect + Coldcard sim
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           submodules: recursive
-      - uses: actions/setup-python@v5.4.0
+          persist-credentials: false
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install Playwright + Chromium
         run: |
           pip install playwright==1.66.1 embit==0.8.0
           python3 -m playwright install --with-deps chromium
-      - name: Download Bitcoin Core (sha256 verified)
+      - name: Download Bitcoin Core (sha256 pinned in-repo)
         run: |
           set -euo pipefail
           VER="${BITCOIN_VERSION}"
           ARCH="x86_64-linux-gnu"
           TARBALL="bitcoin-${VER}-${ARCH}.tar.gz"
           BASE="https://bitcoincore.org/bin/bitcoin-core-${VER}"
-          curl -fsSL -o SHA256SUMS "${BASE}/SHA256SUMS"
-          # Keep the SHA256SUMS basename so `sha256sum -c` can open the file.
+          PIN="ci/bitcoin-core-${VER}-${ARCH}.sha256"
+          test -f "${PIN}"
           curl -fsSL -o "${TARBALL}" "${BASE}/${TARBALL}"
-          grep "${TARBALL}$" SHA256SUMS | sha256sum -c -
+          # Verify against the in-repo pin only — never trust a checksum from
+          # the same host that served the tarball.
+          sha256sum -c "${PIN}"
           tar -xzf "${TARBALL}"
           sudo cp "bitcoin-${VER}/bin/bitcoind" "bitcoin-${VER}/bin/bitcoin-cli" /usr/local/bin/
           bitcoind --version | head -1
-      - name: Regtest E2E
-        run: python3 tests/test_regtest_e2e.py
-      - name: Connect-bridge mode
-        run: python3 tests/test_connect_mode.py
-      - name: Coldcard simulation (bitcoin-cli, no firmware)
-        run: python3 tests/test_coldcard_simulation.py
+      - name: E2E + connect + cc-sim via run_all
+        run: python3 tests/run_all.py --only e2e,connect,cc-sim
 
   # Stable merge gate: fails if any required job failed, was cancelled, or was skipped.
   all-checks-passed:

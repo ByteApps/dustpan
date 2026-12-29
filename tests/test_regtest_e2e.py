@@ -33,6 +33,8 @@ from urllib.error import URLError
 
 from playwright.sync_api import sync_playwright
 
+from _suite_exit import finish as suite_finish, missing_prerequisite
+
 # ============================================================
 # Configuration
 # ============================================================
@@ -1491,9 +1493,7 @@ def run_tests(page, base_url, cli, server_url):
 def main():
     # Check prerequisites
     if not shutil.which("bitcoind") or not shutil.which("bitcoin-cli"):
-        print("SKIP: bitcoind/bitcoin-cli not found in PATH.")
-        print("Install Bitcoin Core to run regtest E2E tests.")
-        sys.exit(0)
+        missing_prerequisite("bitcoind/bitcoin-cli not found in PATH")
 
     port = find_free_port()
     server_url = f"http://127.0.0.1:{port}"
@@ -1520,22 +1520,15 @@ def main():
             browser.close()
     except Exception:
         traceback.print_exc()
+        global _fail_count
+        _fail_count += 1
+        _failures.append("uncaught exception")
     finally:
         if server_proc:
             print("\nStopping server...")
             stop_server(server_proc)
 
-    # Summary
-    print(f"\n{'='*60}")
-    print(f"  RESULTS: {_pass_count} passed, {_fail_count} failed")
-    print(f"{'='*60}")
-    if _failures:
-        print("\n  Failed tests:")
-        for f in _failures:
-            print(f"    \u2717 {f}")
-    print()
-
-    sys.exit(1 if _fail_count > 0 else 0)
+    suite_finish(_pass_count, _fail_count, _failures)
 
 
 if __name__ == "__main__":

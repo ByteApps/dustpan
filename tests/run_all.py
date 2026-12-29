@@ -123,8 +123,8 @@ def build_plan(args):
     decoder_dir = os.path.join(_ROOT, "psbt-decoder")
     decoder_skip = None if os.path.isfile(os.path.join(decoder_dir, "test", "test-psbt.js")) \
         else "psbt-decoder submodule not initialized (git submodule update --init)"
-    connect_skip = None if (shutil.which("bitcoind") and shutil.which("bitcoin-cli")) \
-        else "bitcoind/bitcoin-cli not found in PATH"
+    # bitcoind suites must NOT soft-skip: missing Core makes the suite exit
+    # non-zero so CI cannot be green without the prerequisite.
 
     suites = {
         "unit": Suite("unit", [py, t("test_psbt_builder.py")], timeout=900),
@@ -148,11 +148,13 @@ def build_plan(args):
         "decoder-int": Suite("decoder-int", [py, t("test_decoder_integration.py")],
                              skip_reason=decoder_skip, timeout=600),
         "offline": Suite("offline", ["bash", "-c",
-                         "python3 tools/build-offline.py && test -f dist/dustpan-offline.html"],
+                         "python3 tools/build-offline.py"
+                         " && test -f dist/dustpan-offline.html"
+                         " && test -s dist/dustpan-offline.html"
+                         " && test -f dist/dustpan-offline.decoder-pin.txt"],
                          timeout=300, needs_results=False),
         "e2e": Suite("e2e", [py, t("test_regtest_e2e.py")], timeout=900),
-        "connect": Suite("connect", [py, t("test_connect_mode.py")],
-                         skip_reason=connect_skip, timeout=600),
+        "connect": Suite("connect", [py, t("test_connect_mode.py")], timeout=600),
         "cc-sim": Suite("cc-sim", [py, t("test_coldcard_simulation.py")], timeout=900),
         "cc-regtest": Suite("cc-regtest", [py, t("_test_coldcard_regtest.py")],
                             skip_reason=cc_skip, timeout=900),

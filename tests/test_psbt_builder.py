@@ -26,6 +26,8 @@ import traceback
 
 from playwright.sync_api import sync_playwright
 
+from _suite_exit import finish as suite_finish
+
 # ============================================================
 # Configuration
 # ============================================================
@@ -3545,20 +3547,13 @@ def main():
             browser.close()
     except Exception:
         traceback.print_exc()
+        global _fail_count
+        _fail_count += 1
+        _failures.append("uncaught exception")
     finally:
         httpd.shutdown()
 
-    # Summary
-    print(f"\n{'='*60}")
-    print(f"  RESULTS: {_pass_count} passed, {_fail_count} failed")
-    print(f"{'='*60}")
-    if _failures:
-        print("\n  Failed tests:")
-        for f in _failures:
-            print(f"    ✗ {f}")
-    print()
-
-    sys.exit(1 if _fail_count > 0 else 0)
+    suite_finish(_pass_count, _fail_count, _failures)
 
 
 if __name__ == "__main__":
