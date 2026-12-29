@@ -69,8 +69,8 @@ SERIAL_RETURN_SATS = FUND_C_SATS + FUND_D_SATS - RETURN_FEE_SATS    # 13,500
 TOTAL_FUND_SATS = FUND_A_SATS + FUND_B_SATS + FUND_C_SATS + FUND_D_SATS
 MIN_BALANCE_SATS = TOTAL_FUND_SATS + 2_000  # extra for funding tx fee
 
-# ECPair CDN import (used in page.evaluate for signing)
-ECPAIR_IMPORT = "const { ECPairFactory } = await import('https://esm.sh/ecpair@3.0.0');"
+# The page's own vendored ECPair; its CSP blocks loading one from a CDN.
+ECPAIR = "const ECPair = window._ECPair;"
 
 
 # ============================================================
@@ -189,26 +189,10 @@ def preflight_balance_check(address):
 # Browser helpers — keypair generation and PSBT signing
 # ============================================================
 
-def preload_ecpair(page):
-    """Preload ECPair from CDN; fail fast if unavailable."""
-    ok = page.evaluate(f"""async () => {{
-        try {{
-            {ECPAIR_IMPORT}
-            return true;
-        }} catch (e) {{
-            return false;
-        }}
-    }}""")
-    if not ok:
-        print("ERROR: Could not load ECPair library from CDN (esm.sh)")
-        sys.exit(1)
-
-
 def generate_keypair(page):
     """Generate a random P2WPKH keypair on testnet via the browser."""
     return page.evaluate(f"""async () => {{
-        {ECPAIR_IMPORT}
-        const ECPair = ECPairFactory(window._ecc);
+        {ECPAIR}
         const network = window._fn.getSelectedNetwork();
         const bitcoin = window._bitcoin;
 
@@ -225,8 +209,7 @@ def verify_wif_matches_address(page, wif, expected_address):
     """Verify a WIF decodes to the expected P2WPKH address."""
     return page.evaluate(f"""async (args) => {{
         const {{ wif, expectedAddr }} = args;
-        {ECPAIR_IMPORT}
-        const ECPair = ECPairFactory(window._ecc);
+        {ECPAIR}
         const network = window._fn.getSelectedNetwork();
         const bitcoin = window._bitcoin;
 
@@ -248,8 +231,7 @@ def sign_psbt_in_browser(page, psbt_base64, wif):
     result = page.evaluate(f"""async (args) => {{
         const {{ psbtB64, wif }} = args;
         try {{
-            {ECPAIR_IMPORT}
-            const ECPair = ECPairFactory(window._ecc);
+            {ECPAIR}
             const network = window._fn.getSelectedNetwork();
             const bitcoin = window._bitcoin;
 
@@ -285,7 +267,14 @@ def setup_page(page, base_url):
     """Navigate to Dustpan, wait for test hooks, set network to testnet."""
     page.goto(base_url)
     page.wait_for_function("() => window._fn !== undefined", timeout=15000)
+    page.wait_for_function("() => window._fn.networkDetected", timeout=15000)
     page.select_option("#network", "testnet")
+    # No tip: these sweeps assert exact amounts
+    page.evaluate("""() => {
+        document.querySelectorAll('.tip-preset').forEach(p => p.classList.remove('active'));
+        document.getElementById('tipSats').value = '0';
+        window._fn.updateTipSummary();
+    }""")
     # Clear default empty rows
     page.evaluate("() => document.getElementById('utxoContainer').innerHTML = ''")
     page.evaluate("() => document.getElementById('outputContainer').innerHTML = ''")
@@ -326,6 +315,7 @@ def create_and_download_psbt(page, all_dialogs):
 def upload_combine_finalize(page, signed_paths, all_dialogs):
     """Upload signed PSBT file(s), combine & finalize. Returns hex string."""
     all_dialogs.clear()
+    page.evaluate("() => window._fn.showCard('cardBroadcast')")
     page.set_input_files("#psbtFiles", signed_paths)
     page.click("#combinePsbt")
     page.wait_for_timeout(3000)
@@ -413,7 +403,6 @@ def recover_funds():
 
                 # Load page, fetch UTXOs, create PSBT, sign, finalize, broadcast
                 setup_page(page, base_url)
-                preload_ecpair(page)
 
                 fetch_utxos_for_address(page, addr)
                 page.fill("#feeRate", "2")
@@ -470,9 +459,9 @@ def run_tests(page, base_url, main_wif, main_address):
 
     setup_page(page, base_url)
 
-    # Preload ECPair from CDN
-    preload_ecpair(page)
-    test("ECPair loaded from CDN", True)
+    if not page.evaluate("() => typeof window._ECPair?.fromWIF === 'function'"):
+        sys.exit("ERROR: the page does not expose its ECPair library")
+    test("the page exposes its vendored ECPair", True)
 
     # Verify WIF matches the provided address
     verify = verify_wif_matches_address(page, main_wif, main_address)

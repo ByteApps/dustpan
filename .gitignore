@@ -145,6 +145,8 @@ dist
 tests/__pycache__/
 tests/_tmp_cc/
 tests/_logs/
+# temporary keys, kept only while a failed testnet4 run can still be recovered
+tests/testnet4_recovery.json
 
 # vendor-deps.py build scratch (the actual build always happens in a system temp dir, but
 # guard against __pycache__ from running the tools/ scripts directly)
