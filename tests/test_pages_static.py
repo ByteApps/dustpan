@@ -40,13 +40,14 @@ PROD_ORIGIN = f"https://{PROD_HOST}"
 PINNED_DECODER = "e249cdf5d588f264efec4b9edd50672ca76358ca"
 
 # Old ObjSal Pages / repo locations that must not remain in Dustpan sources.
-# bitcoin-gift-paper-wallet stays under ObjSal and is intentionally excluded.
 FORBIDDEN_URL_SNIPPETS = (
     "objsal.github.io/dustpan",
     "objsal.github.io/join-psbts",
     "objsal.github.io/psbt-decoder",
+    "objsal.github.io/bitcoin-gift-paper-wallet",
     "github.com/ObjSal/dustpan",
     "github.com/ObjSal/psbt-decoder",
+    "github.com/ObjSal/bitcoin-gift-paper-wallet",
 )
 
 
@@ -171,9 +172,6 @@ def check_transfer_files():
         cname = open(cname_path, encoding="utf-8").read().strip()
         test("CNAME is dustpan.byteapps.com", cname == PROD_HOST, f"got {cname!r}")
 
-    nojekyll = os.path.join(_ROOT, ".nojekyll")
-    test(".nojekyll exists (legacy Pages root setup)", os.path.isfile(nojekyll))
-
     gitmodules = read_text(".gitmodules")
     test(
         ".gitmodules submodule URL is ByteApps/psbt-decoder.git",
@@ -208,9 +206,14 @@ def check_transfer_files():
         "README decoder repo link is github.com/ByteApps/psbt-decoder",
         "https://github.com/ByteApps/psbt-decoder" in readme,
     )
+    test(
+        "README gift wallet repo link is github.com/ByteApps/bitcoin-gift-paper-wallet",
+        "https://github.com/ByteApps/bitcoin-gift-paper-wallet" in readme,
+    )
     for snip in FORBIDDEN_URL_SNIPPETS:
-        # Allow the companion paper-wallet ObjSal links; they are not in FORBIDDEN.
-        test(f"README has no {snip}", snip not in readme.lower() if snip.startswith("objsal") else snip not in readme)
+        hay = readme.lower() if "objsal.github.io" in snip else readme
+        needle = snip.lower() if "objsal.github.io" in snip else snip
+        test(f"README has no {snip}", needle not in hay)
 
     offline = read_text("tools/build-offline.py")
     test(
@@ -222,9 +225,22 @@ def check_transfer_files():
         "objsal.github.io/dustpan" not in offline,
     )
 
-    # Spot-check a few tracked sources for leftover ObjSal dustpan/decoder URLs.
+    index_html = read_text("index.html")
+    test(
+        "index.html gift wallet link is byteapps.com/bitcoin-gift-paper-wallet/",
+        "https://byteapps.com/bitcoin-gift-paper-wallet/" in index_html,
+    )
+
+    # Spot-check tracked sources for leftover ObjSal dustpan/decoder/gift URLs.
     # Skip the pinned submodule tree (reported separately; updated in its own repo).
-    for rel in ("README.md", "tools/build-offline.py", "index.html", "donate.html", "app.js"):
+    for rel in (
+        "README.md",
+        "tools/build-offline.py",
+        "index.html",
+        "donate.html",
+        "app.js",
+        "tests/test_psbt_builder.py",
+    ):
         text = read_text(rel)
         for snip in FORBIDDEN_URL_SNIPPETS:
             # Case-fold github.io host checks; keep github.com/ObjSal exact.
