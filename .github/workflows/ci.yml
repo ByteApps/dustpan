@@ -155,11 +155,13 @@ jobs:
           set -euo pipefail
           VER="${BITCOIN_VERSION}"
           ARCH="x86_64-linux-gnu"
+          TARBALL="bitcoin-${VER}-${ARCH}.tar.gz"
           BASE="https://bitcoincore.org/bin/bitcoin-core-${VER}"
           curl -fsSL -o SHA256SUMS "${BASE}/SHA256SUMS"
-          curl -fsSL -o bitcoin.tar.gz "${BASE}/bitcoin-${VER}-${ARCH}.tar.gz"
-          grep "bitcoin-${VER}-${ARCH}.tar.gz$" SHA256SUMS | sha256sum -c -
-          tar -xzf bitcoin.tar.gz
+          # Keep the SHA256SUMS basename so `sha256sum -c` can open the file.
+          curl -fsSL -o "${TARBALL}" "${BASE}/${TARBALL}"
+          grep "${TARBALL}$" SHA256SUMS | sha256sum -c -
+          tar -xzf "${TARBALL}"
           sudo cp "bitcoin-${VER}/bin/bitcoind" "bitcoin-${VER}/bin/bitcoin-cli" /usr/local/bin/
           bitcoind --version | head -1
       - name: Regtest E2E
