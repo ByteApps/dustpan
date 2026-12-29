@@ -162,11 +162,15 @@ python3 server/server.py 8000 --connect --chain testnet4 \
   --rpccookie ~/.bitcoin/testnet4/.cookie
 ```
 
+Instead of the flags, credentials can come from `DUSTPAN_RPCUSER` / `DUSTPAN_RPCPASSWORD` (or `BITCOIN_RPC_USER` / `BITCOIN_RPC_PASSWORD`), which keeps the password out of the process list. Both a user and a password are required, and a flag beats the variable. These variables are read only with `--connect`, and are ignored when `--rpccookie` is given.
+
+The server listens on `127.0.0.1` only. Adding `--lan` (with or without `--connect` / `--regtest`) listens on all interfaces, with no authentication, so use it only on a network you trust. Open the page by the machine's IP address (e.g. `http://192.168.1.20:8000/`) or `localhost`: other host names, including `.local` ones, are refused to block DNS rebinding.
+
 Then open `http://localhost:8000/index.html` -- the frontend detects the bridge via `/api/health` (`mode: "connect"`) and auto-selects the bridged chain's network, same as `--regtest` auto-selects regtest.
 
 **How it differs from `--regtest`:** nothing is spawned, owned, faucet-funded, or auto-mined -- this mode only ever runs read-only-ish RPCs (`getblockchaininfo`, `getblockcount`, `getrawtransaction`, `estimatesmartfee`, `scantxoutset`) plus `sendrawtransaction` for the one broadcast you ask for. `/api/faucet` and `/api/mine` are refused with a clear error, exactly as they are on a plain static server.
 
-**UTXO lookups are slow -- read this before pointing it at mainnet.** Without an address index, `/address/:addr/utxo` runs `scantxoutset`, which walks the **entire UTXO set** on every call. On regtest/testnet4 this is fast; on mainnet the *first* lookup for an address can take several **minutes**. The frontend raises its fetch timeout to 10 minutes in this mode and shows a "scanning the node's UTXO set" status line while it waits, and the bridge caches each address's result for 60 seconds so retries and page reloads don't repeat the scan. There's no history either -- `scantxoutset` only sees the current UTXO set, so already-spent outputs never show up (irrelevant for sweeping, since you only care about what's spendable now).
+**UTXO lookups are slow -- read this before pointing it at mainnet.** Without an address index, `/address/:addr/utxo` runs `scantxoutset`, which walks the **entire UTXO set** on every call. On regtest/testnet4 this is fast; on mainnet the *first* lookup for an address can take several **minutes**. The frontend raises its fetch timeout to 10 minutes in this mode and shows a "scanning the node's UTXO set" status line while it waits, and the bridge caches each address's result for 60 seconds so retries and page reloads don't repeat the scan. The node runs one scan at a time, so lookups for several addresses queue behind each other; if another client of your node is scanning, the bridge retries for a minute and then returns an error. There's no history either -- `scantxoutset` only sees the current UTXO set, so already-spent outputs never show up (irrelevant for sweeping, since you only care about what's spendable now).
 
 **mainnet/testnet4 `/tx/:txid/hex` needs `txindex=1`.** Without it, `getrawtransaction` only finds your own wallet's transactions and anything currently in the mempool -- an arbitrary confirmed txid from someone else's transaction will 404. `nonWitnessUtxo` lookups for non-segwit inputs need this; native segwit and taproot inputs don't need it.
 
@@ -249,13 +253,22 @@ Fund the wallet at the [testnet4 faucet](https://mempool.space/testnet4/faucet).
 ### CLI Signing Tool
 
 For hot wallet signing without Bitcoin Core. The WIF is never taken from argv
-(process lists / shell history) — use the environment, a file, or a prompt:
+(process lists / shell history) — use a prompt, a file, or the environment:
 
 ```bash
 pip install embit
-DUSTPAN_WIF='c...' python3 tools/sign-psbt.py unsigned.psbt
-# or:
+
+# Prompts for the WIF with hidden input (preferred)
+python3 tools/sign-psbt.py unsigned.psbt
+
+# Reads the WIF from a file
 python3 tools/sign-psbt.py unsigned.psbt --wif-file ./key.wif
+
+# Env var, e.g. to sign several files: type the key at a hidden prompt
+# (bash and zsh), never on the command line
+printf 'WIF: '; read -rs DUSTPAN_WIF; export DUSTPAN_WIF; echo
+python3 tools/sign-psbt.py unsigned.psbt
+unset DUSTPAN_WIF
 # Outputs: unsigned-signed.psbt
 ```
 

@@ -27,6 +27,8 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import traceback
 from urllib.error import HTTPError, URLError
@@ -97,13 +99,15 @@ def start_bridge(port, rpc_port):
     """Start server.py <port> --connect 127.0.0.1:<rpc_port> as a subprocess
     (never as a Python import -- this exercises the real CLI path), wait for
     /api/health to report mode=connect."""
+    # stderr goes to a file: it logs every request and nothing drains a pipe.
+    log = tempfile.TemporaryFile()
     proc = subprocess.Popen(
         [sys.executable, os.path.join(_PROJECT_ROOT, "server", "server.py"),
          str(port), "--connect", f"127.0.0.1:{rpc_port}",
          "--rpcuser", "test", "--rpcpassword", "test"],
         cwd=_PROJECT_ROOT,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stderr=log,
         start_new_session=True,
     )
     for i in range(30):
@@ -115,7 +119,8 @@ def start_bridge(port, rpc_port):
         except (URLError, ConnectionRefusedError, OSError):
             pass
         if proc.poll() is not None:
-            stderr = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+            log.seek(0)
+            stderr = log.read().decode(errors="replace")
             raise RuntimeError(
                 f"Bridge exited prematurely (rc={proc.returncode})\n{stderr}")
         time.sleep(1)
@@ -376,6 +381,151 @@ def run_tests(page, base_url, server_url, node):
 
 
 # ============================================================
+# Concurrent scans (bitcoind allows one scantxoutset at a time)
+# ============================================================
+
+def in_parallel(fn, args):
+    """Call fn(arg) for every arg at once; each result is (ok, value)."""
+    results = [None] * len(args)
+    barrier = threading.Barrier(len(args))
+
+    def work(i):
+        barrier.wait()
+        try:
+            results[i] = (True, fn(args[i]))
+        except Exception as e:
+            results[i] = (False, f"{type(e).__name__}: {e}")
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(len(args))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    return results
+
+
+def run_parallel_lookup_tests(server_url, node, rounds=10, width=5):
+    section("Parallel UTXO lookups through the bridge")
+    failures = []
+    for r in range(rounds):
+        # Fresh addresses each round: the 60s cache would hide the scans.
+        # Distinct amounts, so a result handed to the wrong address shows.
+        addrs = [node._cli("getnewaddress", "", "bech32", wallet=node.wallet_name)
+                 for _ in range(width)]
+        sats = [1_000_000 + r * 1000 + i for i in range(width)]
+        txid = node._cli("sendmany", "", json.dumps(
+            {a: f"{v / 1e8:.8f}" for a, v in zip(addrs, sats)}),
+            wallet=node.wallet_name)
+        node.mine(1)
+        if r == 0:
+            test("setup: parallel-lookup funding tx confirmed",
+                 json.loads(node._cli("gettransaction", txid,
+                                      wallet=node.wallet_name))["confirmations"] >= 1)
+        results = in_parallel(
+            lambda a: api_get_json(server_url, f"/api/address/{a}/utxo"), addrs)
+        for (ok, got), v in zip(results, sats):
+            if not ok or [(u["txid"], u["value"]) for u in got] != [(txid, v)]:
+                failures.append((r, got))
+    test(f"{rounds} rounds of {width} parallel lookups all return the right UTXO",
+         not failures,
+         f"{len(failures)}/{rounds * width} wrong; first: {failures[:1]}")
+
+
+class StubNode:
+    """Stands in for a node: records scantxoutset calls and their overlap,
+    and reports "busy" for the first `busy` of them (another client's scan)."""
+
+    def __init__(self, busy=0, delay=0.05):
+        self.busy, self.delay = busy, delay
+        self.calls, self.kwargs = 0, []
+        self.running = self.max_running = 0
+        self.finished_at = 0.0
+        self._lock = threading.Lock()
+
+    def _cli_json(self, *args, **kwargs):
+        with self._lock:
+            self.calls += 1
+            self.kwargs.append(kwargs)
+            if self.calls <= self.busy:
+                raise RuntimeError('bitcoin-cli scantxoutset failed (rc=-8): '
+                                   'Scan already in progress, use action "abort"')
+            self.running += 1
+            self.max_running = max(self.max_running, self.running)
+        time.sleep(self.delay)
+        with self._lock:
+            self.running -= 1
+            self.finished_at = time.time()
+        return {"unspents": [{"txid": "ab" * 32, "vout": 0,
+                              "amount": 0.5, "height": 7}]}
+
+
+def run_scan_lock_tests():
+    section("Scan serialization and busy retry (stubbed node)")
+    sm = server_module
+    names = ("_connect_node", "_regtest_node", "SCAN_BUSY_TIMEOUT",
+             "SCAN_BUSY_RETRY_INTERVAL")
+    saved = {n: getattr(sm, n) for n in names if hasattr(sm, n)}
+    sm.SCAN_BUSY_TIMEOUT = 1.0
+    sm.SCAN_BUSY_RETRY_INTERVAL = 0.05
+
+    def use(stub):
+        sm._connect_node = sm._regtest_node = stub
+        sm._utxo_cache.clear()
+        return stub
+
+    def attempt(fn):
+        try:
+            return True, fn("addr")
+        except Exception as e:
+            return False, str(e)
+
+    try:
+        for label, fetch in (("connect", sm._fetch_utxos_connect),
+                             ("regtest", sm._fetch_utxos_regtest)):
+            stub = use(StubNode())
+            results = in_parallel(fetch, [f"a{i}" for i in range(5)])
+            test(f"{label}: every queued lookup succeeds",
+                 all(ok for ok, _ in results), results)
+            test(f"{label}: at most one scan runs at a time",
+                 stub.calls == 5 and stub.max_running == 1,
+                 f"calls={stub.calls} max={stub.max_running}")
+
+            stub = use(StubNode(busy=1))
+            ok, got = attempt(fetch)
+            test(f"{label}: another client's scan is retried",
+                 ok and got[0]["value"] == 50_000_000 and stub.calls == 2,
+                 f"{got} calls={stub.calls}")
+
+            stub = use(StubNode(busy=10 ** 6))
+            started = time.time()
+            ok, got = attempt(fetch)
+            test(f"{label}: retrying is bounded and ends in a clear error",
+                 not ok and "another client" in got and stub.calls > 1
+                 and time.time() - started < 10, f"{got} calls={stub.calls}")
+            stub.busy = 0
+            test(f"{label}: the lock is released after giving up",
+                 attempt(fetch)[0])
+
+        stub = use(StubNode(delay=0.3))
+        results = in_parallel(sm._fetch_utxos_connect, ["same"] * 5)
+        test("connect: duplicate requests share one scan",
+             all(ok for ok, _ in results) and stub.calls == 1,
+             f"calls={stub.calls}")
+        test("connect: cache is stamped when the scan finishes",
+             sm._utxo_cache.get("same", (0,))[0] >= stub.finished_at > 0)
+
+        stub = use(StubNode(delay=0.3))
+        in_parallel(sm._fetch_utxos_connect, ["x", "y", "z"])
+        test("connect: every scan gets the full timeout, however long it queued",
+             [k.get("timeout") for k in stub.kwargs] == [sm.CONNECT_SCAN_TIMEOUT] * 3,
+             stub.kwargs)
+    finally:
+        for n, v in saved.items():
+            setattr(sm, n, v)
+        sm._utxo_cache.clear()
+
+
+# ============================================================
 # Main
 # ============================================================
 
@@ -408,6 +558,8 @@ def main():
             page.add_init_script("window.__TEST_MODE__ = true;")
 
             run_tests(page, base_url, server_url, node)
+            run_parallel_lookup_tests(server_url, node)
+            run_scan_lock_tests()
 
             browser.close()
     except Exception:

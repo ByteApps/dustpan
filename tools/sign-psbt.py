@@ -7,8 +7,11 @@ Usage (interactive — preferred for people):
 
 Automation:
     python3 tools/sign-psbt.py <psbt-file> --wif-file /path/to/key.wif
-    # or export DUSTPAN_WIF in the environment of a trusted runner
-    # (do NOT put DUSTPAN_WIF='…' on the shell command line — that lands in history)
+    # or DUSTPAN_WIF, set by a trusted runner's secret store or typed at a
+    # hidden prompt (bash and zsh):
+    #     printf 'WIF: '; read -rs DUSTPAN_WIF; export DUSTPAN_WIF; echo
+    #     ...then unset DUSTPAN_WIF
+    # Never type the key itself on a command line: that lands in history.
 
 The WIF is never taken from argv (process lists / shell history).
 
@@ -61,8 +64,9 @@ def main():
                "      # interactive: hidden WIF prompt (preferred for people)\n"
                "  python3 tools/sign-psbt.py unsigned.psbt --wif-file ./key.wif\n"
                "      # automation: WIF from a file\n"
-               "  export DUSTPAN_WIF=...   # then: python3 tools/sign-psbt.py unsigned.psbt\n"
-               "      # automation: env var already set (not on the same argv line)\n",
+               "  printf 'WIF: '; read -rs DUSTPAN_WIF; export DUSTPAN_WIF; echo\n"
+               "  python3 tools/sign-psbt.py unsigned.psbt; unset DUSTPAN_WIF\n"
+               "      # env var, typed at a hidden prompt (never on a command line)\n",
     )
     parser.add_argument("psbt_file", help="Path to the unsigned PSBT file")
     parser.add_argument(
