@@ -516,6 +516,65 @@
       return { txid, vout, value };
     }
 
+    // The ONE way an address's UTXOs are read from a backend. Returns normalized
+    // {txid, vout, value} rows, all validated, or throws with a readable reason
+    // -- so callers never add anything from a partially valid response. Errors
+    // carry `malformed` when the backend answered with bad data (a retry would
+    // not help).
+    async function fetchAddressUtxos(base, address) {
+      const bad = (why) => Object.assign(new Error(`Malformed response: ${why}`), { malformed: true });
+      const resp = await fetch(`${base}/address/${address}/utxo`, { signal: AbortSignal.timeout(utxoFetchTimeoutMs()) });
+      if (!resp.ok) throw new Error(`API error: ${resp.status}`);
+      let body;
+      try {
+        body = await resp.json();
+      } catch (e) {
+        if (e instanceof SyntaxError) throw bad('not valid JSON');
+        throw e;
+      }
+      if (!Array.isArray(body)) throw bad('UTXO list is not an array');
+      const seen = new Set();
+      return body.map(raw => {
+        let utxo;
+        try {
+          utxo = validateUtxoShape(raw, address);
+        } catch (e) {
+          throw bad(e.message);
+        }
+        // validateUtxoShape coerces with Number(), which turns null into 0.
+        if (typeof raw.vout !== 'number') throw bad(`UTXO ${utxo.txid} has invalid vout`);
+        if (typeof raw.value !== 'number') throw bad(`UTXO ${utxo.txid}:${utxo.vout} has invalid value`);
+        const key = `${utxo.txid}:${utxo.vout}`;
+        if (seen.has(key)) throw bad(`duplicate UTXO ${key}`);
+        seen.add(key);
+        return utxo;
+      });
+    }
+
+    // Outpoints of the input rows already on the page.
+    function outpointsOnPage() {
+      const keys = new Set();
+      document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
+        const inputs = row.querySelectorAll('input');
+        const txid = inputs[0].value.trim().toLowerCase();
+        if (txid) keys.add(`${txid}:${parseInt(inputs[1].value)}`);
+      });
+      return keys;
+    }
+
+    function skippedUtxoNote(count) {
+      return count
+        ? ` Skipped ${count} UTXO(s) already on this page — remove the existing row first to replace it.`
+        : '';
+    }
+
+    function removeEmptyInputRows() {
+      document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
+        const txid = row.querySelector('input').value.trim();
+        if (!txid) row.remove();
+      });
+    }
+
     async function fetchAllNonWitnessUtxos() {
       const txids = new Set();
       document.querySelectorAll('[data-utxo]').forEach(row => {
@@ -785,25 +844,28 @@
 
       try {
         const base = getMempoolBaseUrl();
-        const resp = await fetch(`${base}/address/${address}/utxo`, { signal: AbortSignal.timeout(utxoFetchTimeoutMs()) });
-        if (!resp.ok) throw new Error(`API error: ${resp.status}`);
-        const utxos = await resp.json();
+        const fetched = await fetchAddressUtxos(base, address);
 
-        if (utxos.length === 0) {
+        if (fetched.length === 0) {
           statusEl.textContent = 'No UTXOs found for this address.';
           return;
         }
 
-        // Remove empty input rows before adding fetched UTXOs
-        document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
-          const txid = row.querySelector('input').value.trim();
-          if (!txid) row.remove();
-        });
+        const onPage = outpointsOnPage();
+        const utxos = fetched.filter(u => !onPage.has(`${u.txid}:${u.vout}`));
+        const skipNote = skippedUtxoNote(fetched.length - utxos.length);
+        if (utxos.length === 0) {
+          statusEl.textContent = 'No new UTXOs added.' + skipNote;
+          return;
+        }
 
         // Derive scriptPubKey from the address
         const scriptPubKey = Buffer.from(
           bitcoin.address.toOutputScript(address, net)
         ).toString('hex');
+
+        // Remove empty input rows before adding fetched UTXOs
+        removeEmptyInputRows();
 
         // Add source label with total
         const totalSats = utxos.reduce((sum, u) => sum + u.value, 0);
@@ -817,20 +879,18 @@
         label.appendChild(span);
         document.getElementById('utxoContainer').appendChild(label);
 
-        if (!Array.isArray(utxos)) throw new Error('Backend UTXO response is not an array');
         // Add each UTXO as a compact fetched row
-        for (const raw of utxos) {
-          const utxo = validateUtxoShape(raw, address);
+        for (const utxo of utxos) {
           addFetchedInput(utxo.txid, utxo.vout, utxo.value, scriptPubKey, address);
         }
 
-        statusEl.textContent = `Added ${utxos.length} UTXO(s). Fetching full transactions...`;
+        statusEl.textContent = `Added ${utxos.length} UTXO(s). Fetching full transactions...` + skipNote;
 
         // Fetch raw txs for nonWitnessUtxo
         const txids = new Set(utxos.map(u => u.txid));
         await Promise.allSettled(Array.from(txids).map(txid => fetchRawTx(txid)));
 
-        statusEl.textContent = `Added ${utxos.length} UTXO(s) with full transaction data.`;
+        statusEl.textContent = `Added ${utxos.length} UTXO(s) with full transaction data.` + skipNote;
         clearFetchInputIfStill(address);
         updateFeeCalc();
         updateOutputPercentages();
@@ -893,6 +953,7 @@
       hd.types = addressTypes.map(t => t.type);
       hd.type = null; hd.chain = 0; hd.shown = HD_PAGE; hd.selected = new Set(); hd.busy = false;
       statusEl.textContent = '';
+      hdShowStatus('');
       document.getElementById('hdImportXpubShort').textContent = xpubStr.slice(0, 10) + '…' + xpubStr.slice(-6);
       document.getElementById('hdImportOverlay').style.display = 'flex';
       if (hd.types.length === 1) { hdPickType(hd.types[0]); return; }
@@ -978,6 +1039,29 @@
       }
     }
 
+    // #fetchStatus sits behind the dialog's overlay, so anything the user must
+    // read while the dialog stays open is repeated inside it.
+    function hdShowStatus(text) {
+      const el = document.getElementById('hdImportStatus');
+      el.textContent = text;
+      el.style.display = text ? 'block' : 'none';
+    }
+
+    const HD_RETRIES = 2;
+    const HD_RETRY_DELAY = 400;
+    async function lookupWithRetry(base, address) {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await fetchAddressUtxos(base, address);
+        } catch (err) {
+          // A timed-out node scan already took minutes; do not repeat it unasked.
+          const slowScan = serverConnectMode && err.name === 'TimeoutError';
+          if (err.malformed || slowScan || attempt >= HD_RETRIES) throw err;
+          await new Promise(r => setTimeout(r, HD_RETRY_DELAY));
+        }
+      }
+    }
+
     function hdCloseDialog() {
       document.getElementById('hdImportOverlay').style.display = 'none';
       hd.busy = false;
@@ -1048,31 +1132,61 @@
       const base = getMempoolBaseUrl();
       const go = document.getElementById('hdImportGo');
       hd.busy = true; go.disabled = true;
+      hdShowStatus('');
+      // openHdImport() makes a new Set, so this tells whether the dialog was
+      // reopened (for another key, say) while this import was in flight.
+      const session = hd.selected;
       const entries = [...hd.selected]
         .map(k => { const [c, i] = k.split('/').map(Number); return hdDerive(hd.type, c, i); })
         .sort((a, b) => a.chain - b.chain || a.index - b.index);
       try {
-        // Remove empty input rows before adding fetched UTXOs
-        document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
-          const txid = row.querySelector('input').value.trim();
-          if (!txid) row.remove();
-        });
-        const BATCH = 5, DELAY = 200;
-        const found = [], empty = [];
+        // The local bridge looks UTXOs up with bitcoind's scantxoutset, which
+        // allows only one scan at a time.
+        const BATCH = (serverMode || serverConnectMode) ? 1 : 5, DELAY = 200;
+        const found = [], empty = [], failed = [];
+        const seen = new Set();
         for (let i = 0; i < entries.length; i += BATCH) {
           go.textContent = `Checking ${Math.min(i + BATCH, entries.length)}/${entries.length}…`
             + (serverConnectMode ? CONNECT_SCAN_STATUS_HINT : '');
           const batch = entries.slice(i, i + BATCH);
-          const responses = await Promise.allSettled(batch.map(e =>
-            fetch(`${base}/address/${e.address}/utxo`, { signal: AbortSignal.timeout(utxoFetchTimeoutMs()) })
-              .then(r => r.ok ? r.json() : Promise.reject(new Error(`API error: ${r.status}`)))));
+          const responses = await Promise.allSettled(batch.map(e => lookupWithRetry(base, e.address)));
           responses.forEach((r, j) => {
             const e = batch[j];
-            if (r.status === 'fulfilled' && r.value.length > 0) found.push({ ...e, utxos: r.value });
-            else empty.push(`${e.chain}/${e.index}`);
+            const path = `${e.chain}/${e.index}`;
+            if (r.status === 'rejected') {
+              failed.push({ path, reason: r.reason.message });
+              return;
+            }
+            const keys = r.value.map(u => `${u.txid}:${u.vout}`);
+            const repeated = keys.find(k => seen.has(k));
+            if (repeated) {
+              failed.push({ path, reason: `Malformed response: duplicate UTXO ${repeated}` });
+              return;
+            }
+            keys.forEach(k => seen.add(k));
+            if (r.value.length > 0) found.push({ ...e, utxos: r.value });
+            else empty.push(path);
           });
           if (i + BATCH < entries.length) await new Promise(r => setTimeout(r, DELAY));
         }
+        // Rows are labelled from `hd` (key, type, path) and the selected
+        // network. If either changed during the lookups, these results belong
+        // to another wallet: adding them would attach the wrong key origin.
+        if (hd.selected !== session || getSelectedNetwork() !== net) {
+          statusEl.textContent = 'Import cancelled: the wallet key or network changed while it was running. Nothing was added.';
+          if (hd.selected === session) hdCloseDialog();
+          return;
+        }
+        // Drop rows already on the page; totals cover only what gets added.
+        const onPage = outpointsOnPage();
+        let skipped = 0;
+        const adding = [];
+        for (const f of found) {
+          const utxos = f.utxos.filter(u => !onPage.has(`${u.txid}:${u.vout}`));
+          skipped += f.utxos.length - utxos.length;
+          if (utxos.length) adding.push({ ...f, utxos });
+        }
+        if (adding.length) removeEmptyInputRows();
         let totalUtxoCount = 0, totalSats = 0;
         const allTxids = new Set();
         // Remember every selected HD address's origin (even empty) so a later
@@ -1086,7 +1200,7 @@
           });
         }
         for (const chain of [0, 1]) {
-          const group = found.filter(f => f.chain === chain);
+          const group = adding.filter(f => f.chain === chain);
           if (!group.length) continue;
           const groupSats = group.reduce((s, f) => s + f.utxos.reduce((ss, u) => ss + u.value, 0), 0);
           const groupCount = group.reduce((s, f) => s + f.utxos.length, 0);
@@ -1095,8 +1209,7 @@
             const scriptPubKey = Buffer.from(bitcoin.address.toOutputScript(entry.address, net)).toString('hex');
             const fullPath = hdFullPath(entry.chain, entry.index);
             const pubHex = Buffer.from(entry.pubkey).toString('hex');
-            for (const raw of entry.utxos) {
-              const utxo = validateUtxoShape(raw, entry.address);
+            for (const utxo of entry.utxos) {
               addFetchedInput(utxo.txid, utxo.vout, utxo.value, scriptPubKey, entry.address,
                 { xpub: hd.xpub, path: fullPath, pubkey: pubHex });
               allTxids.add(utxo.txid);
@@ -1109,21 +1222,42 @@
         const emptyNote = empty.length
           ? ` No UTXOs on: ${empty.slice(0, 8).join(', ')}${empty.length > 8 ? ` +${empty.length - 8} more` : ''}.`
           : '';
+        const skipNote = skippedUtxoNote(skipped);
+        const failNote = failed.length
+          ? `⚠ Could not check: ${failed.map(f => `${f.path} (${f.reason})`).join(', ')}. ` +
+            'These may hold funds. Press Import to retry them. '
+          : '';
         if (totalUtxoCount === 0) {
-          statusEl.textContent = `No UTXOs found on the ${entries.length} selected address(es).` + emptyNote;
+          let summary;
+          if (skipped) summary = 'No new UTXOs added.' + skipNote;
+          else if (failed.length) summary = 'Nothing was imported.';
+          else summary = `No UTXOs found on the ${entries.length} selected address(es).`;
+          statusEl.textContent = failNote + summary + emptyNote;
         } else {
           await Promise.allSettled(Array.from(allTxids).map(txid => fetchRawTx(txid)));
           const totalBtc = (totalSats / 1e8).toFixed(8).replace(/\.?0+$/, '');
-          statusEl.textContent = `Imported ${totalUtxoCount} UTXO(s) (${totalBtc} BTC) from ` +
-            `${found.length} of ${entries.length} selected address(es).` + emptyNote;
-          clearFetchInputIfStill(hd.xpub);
+          statusEl.textContent = failNote + `Imported ${totalUtxoCount} UTXO(s) (${totalBtc} BTC) from ` +
+            `${adding.length} of ${entries.length} selected address(es).` + skipNote + emptyNote;
+          if (!failed.length) clearFetchInputIfStill(hd.xpub);
         }
         updateFeeCalc();
         updateOutputPercentages();
         updateStepLayout();
-        hdCloseDialog();
+        if (hd.selected !== session) return;
+        if (!failed.length) { hdCloseDialog(); return; }
+        // Keep the dialog open with only the failed addresses ticked, so the
+        // next Import retries those and nothing else.
+        hd.busy = false;
+        hd.selected = new Set(failed.map(f => f.path));
+        if (![...hd.selected].some(k => k.startsWith(`${hd.chain}/`))) {
+          hd.chain = Number(failed[0].path.split('/')[0]);
+        }
+        hdRenderList();
+        hdShowStatus(statusEl.textContent);
       } catch (err) {
         statusEl.textContent = 'Error: ' + err.message;
+        if (hd.selected !== session) return;
+        hdShowStatus(statusEl.textContent);
         hd.busy = false; hdCounts();
       }
     }
@@ -1172,22 +1306,39 @@
       statusEl.textContent = 'Fetching UTXOs from WIF...';
 
       try {
-        // Remove empty input rows
-        document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
-          const txid = row.querySelector('input').value.trim();
-          if (!txid) row.remove();
-        });
+        // Look up and validate BOTH address types before adding anything.
+        const results = [];
+        const seen = new Set();
+        for (const { addr, type } of addresses) {
+          statusEl.textContent = `Fetching ${type} UTXOs...` + (serverConnectMode ? CONNECT_SCAN_STATUS_HINT : '');
+          try {
+            const utxos = await fetchAddressUtxos(base, addr);
+            for (const u of utxos) {
+              const key = `${u.txid}:${u.vout}`;
+              if (seen.has(key)) throw new Error(`Malformed response: duplicate UTXO ${key}`);
+              seen.add(key);
+            }
+            results.push({ addr, type, utxos });
+          } catch (e) {
+            throw new Error(`${type} lookup failed: ${e.message}. Nothing was added.`);
+          }
+        }
+
+        const onPage = outpointsOnPage();
+        let skipped = 0;
+        for (const r of results) {
+          const fresh = r.utxos.filter(u => !onPage.has(`${u.txid}:${u.vout}`));
+          skipped += r.utxos.length - fresh.length;
+          r.utxos = fresh;
+        }
+        const skipNote = skippedUtxoNote(skipped);
+        if (results.some(r => r.utxos.length > 0)) removeEmptyInputRows();
 
         let totalUtxoCount = 0;
         let totalSatsFound = 0;
         const allTxids = new Set();
 
-        for (const { addr, type } of addresses) {
-          statusEl.textContent = `Fetching ${type} UTXOs...` + (serverConnectMode ? CONNECT_SCAN_STATUS_HINT : '');
-          const resp = await fetch(`${base}/address/${addr}/utxo`, { signal: AbortSignal.timeout(utxoFetchTimeoutMs()) });
-          if (!resp.ok) throw new Error(`API error: ${resp.status}`);
-          const utxos = await resp.json();
-
+        for (const { addr, type, utxos } of results) {
           if (utxos.length > 0) {
             const scriptPubKey = Buffer.from(
               bitcoin.address.toOutputScript(addr, net)
@@ -1214,15 +1365,15 @@
         }
 
         if (totalUtxoCount === 0) {
-          statusEl.textContent = 'No UTXOs found for this WIF.';
+          statusEl.textContent = skipped ? 'No new UTXOs added.' + skipNote : 'No UTXOs found for this WIF.';
           return;
         }
 
-        statusEl.textContent = `Found ${totalUtxoCount} UTXO(s). Fetching full transactions...`;
+        statusEl.textContent = `Found ${totalUtxoCount} UTXO(s). Fetching full transactions...` + skipNote;
         await Promise.allSettled(Array.from(allTxids).map(txid => fetchRawTx(txid)));
 
         const totalBtc = (totalSatsFound / 1e8).toFixed(8).replace(/\.?0+$/, '');
-        statusEl.textContent = `Added ${totalUtxoCount} UTXO(s) (${totalBtc} BTC) from WIF.`;
+        statusEl.textContent = `Added ${totalUtxoCount} UTXO(s) (${totalBtc} BTC) from WIF.` + skipNote;
         updateFeeCalc();
         updateOutputPercentages();
         updateStepLayout();
