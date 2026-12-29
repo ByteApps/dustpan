@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Production GitHub Pages mode: static hosting under /dustpan/ with no server.py.
+"""Production GitHub Pages mode: static hosting at domain root with no server.py.
 
-Runs without window.__TEST_MODE__ (so window._fn is absent) and under a
-non-localhost hostname, matching what users get on GitHub Pages.
+Mirrors dustpan.byteapps.com (repo-root Pages + CNAME), not the legacy
+objsal.github.io/dustpan/ subpath. Runs without window.__TEST_MODE__ (so
+window._fn is absent) and under a non-localhost hostname.
 Mocks blockchain API responses so the SPA can fetch UTXOs without a real backend.
 """
 
@@ -12,6 +13,7 @@ import http.server
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -31,6 +33,22 @@ _failures: list[str] = []
 # Well-known testnet WIF / derived P2WPKH from vendor-smoke.
 TESTNET_WIF = "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN8rFTv2sfUK"
 TESTNET_P2WPKH = "tb1qczxmfezt4ucp6lwyyh2cu7e63cj20z3mja9lka"
+
+# ByteApps custom-domain Pages (same layout as riff.byteapps.com).
+PROD_HOST = "dustpan.byteapps.com"
+PROD_ORIGIN = f"https://{PROD_HOST}"
+PINNED_DECODER = "e249cdf5d588f264efec4b9edd50672ca76358ca"
+
+# Old ObjSal Pages / repo locations that must not remain in Dustpan sources.
+FORBIDDEN_URL_SNIPPETS = (
+    "objsal.github.io/dustpan",
+    "objsal.github.io/join-psbts",
+    "objsal.github.io/psbt-decoder",
+    "objsal.github.io/bitcoin-gift-paper-wallet",
+    "github.com/ObjSal/dustpan",
+    "github.com/ObjSal/psbt-decoder",
+    "github.com/ObjSal/bitcoin-gift-paper-wallet",
+)
 
 
 def test(name, cond, detail=""):
@@ -54,6 +72,10 @@ def free_port():
         return s.getsockname()[1]
 
 
+def read_text(rel):
+    return open(os.path.join(_ROOT, rel), encoding="utf-8").read()
+
+
 class QuietHTTPServer(http.server.HTTPServer):
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
@@ -63,7 +85,7 @@ class QuietHTTPServer(http.server.HTTPServer):
 
 
 class PagesStaticHandler(http.server.SimpleHTTPRequestHandler):
-    """Serve the repo under /dustpan/ and mock mempool.space-shaped APIs."""
+    """Serve the repo at domain root (dustpan.byteapps.com) like GitHub Pages."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=_ROOT, **kwargs)
@@ -74,20 +96,17 @@ class PagesStaticHandler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-
-        if path.startswith("/dustpan/"):
-            rel = path[len("/dustpan/") :] or "index.html"
-            self.path = "/" + rel
+        # Domain-root Pages: / serves index.html; everything else is a repo path.
+        if path in ("/", ""):
+            self.path = "/index.html"
             return super().do_GET()
-        if path in ("/", "/index.html"):
-            self.send_response(302)
-            self.send_header("Location", "/dustpan/")
-            self.end_headers()
+        if path.startswith("/api/"):
+            self.send_error(404, "No API - production is static")
             return
-        self.send_error(404, "Pages mode serves only under /dustpan/")
+        return super().do_GET()
 
     def do_POST(self):
-        self.send_error(404, "No API — production is static")
+        self.send_error(404, "No API - production is static")
 
 
 def start_server(port):
@@ -143,14 +162,103 @@ def wait_app_ready(page, timeout=20000):
     )
 
 
+def check_transfer_files():
+    """Assert CNAME, submodule URL, and rewritten production URLs before browser work."""
+    section("ByteApps transfer: CNAME + production URLs")
+
+    cname_path = os.path.join(_ROOT, "CNAME")
+    test("CNAME file exists at repo root", os.path.isfile(cname_path))
+    if os.path.isfile(cname_path):
+        cname = open(cname_path, encoding="utf-8").read().strip()
+        test("CNAME is dustpan.byteapps.com", cname == PROD_HOST, f"got {cname!r}")
+
+    gitmodules = read_text(".gitmodules")
+    test(
+        ".gitmodules submodule URL is ByteApps/psbt-decoder.git",
+        "url = https://github.com/ByteApps/psbt-decoder.git" in gitmodules,
+        gitmodules.strip()[:200],
+    )
+    test(
+        ".gitmodules has no ObjSal/psbt-decoder URL",
+        "ObjSal/psbt-decoder" not in gitmodules,
+    )
+
+    pin = subprocess.check_output(
+        ["git", "-C", _ROOT, "rev-parse", "HEAD:psbt-decoder"],
+        text=True,
+    ).strip()
+    test(
+        f"psbt-decoder pin remains {PINNED_DECODER[:12]}…",
+        pin == PINNED_DECODER,
+        f"got {pin}",
+    )
+
+    readme = read_text("README.md")
+    test(
+        "README live demo points at dustpan.byteapps.com",
+        "https://dustpan.byteapps.com/" in readme,
+    )
+    test(
+        "README releases link is github.com/ByteApps/dustpan",
+        "https://github.com/ByteApps/dustpan/releases" in readme,
+    )
+    test(
+        "README decoder repo link is github.com/ByteApps/psbt-decoder",
+        "https://github.com/ByteApps/psbt-decoder" in readme,
+    )
+    test(
+        "README gift wallet repo link is github.com/ByteApps/bitcoin-gift-paper-wallet",
+        "https://github.com/ByteApps/bitcoin-gift-paper-wallet" in readme,
+    )
+    for snip in FORBIDDEN_URL_SNIPPETS:
+        hay = readme.lower() if "objsal.github.io" in snip else readme
+        needle = snip.lower() if "objsal.github.io" in snip else snip
+        test(f"README has no {snip}", needle not in hay)
+
+    offline = read_text("tools/build-offline.py")
+    test(
+        "offline DONATE_URL is dustpan.byteapps.com/donate.html",
+        'DONATE_URL = "https://dustpan.byteapps.com/donate.html"' in offline,
+    )
+    test(
+        "offline build has no objsal.github.io/dustpan",
+        "objsal.github.io/dustpan" not in offline,
+    )
+
+    index_html = read_text("index.html")
+    test(
+        "index.html gift wallet link is byteapps.com/bitcoin-gift-paper-wallet/",
+        "https://byteapps.com/bitcoin-gift-paper-wallet/" in index_html,
+    )
+
+    # Spot-check tracked sources for leftover ObjSal dustpan/decoder/gift URLs.
+    # Skip the pinned submodule tree (reported separately; updated in its own repo).
+    for rel in (
+        "README.md",
+        "tools/build-offline.py",
+        "index.html",
+        "donate.html",
+        "app.js",
+        "tests/test_psbt_builder.py",
+    ):
+        text = read_text(rel)
+        for snip in FORBIDDEN_URL_SNIPPETS:
+            # Case-fold github.io host checks; keep github.com/ObjSal exact.
+            hay = text.lower() if "objsal.github.io" in snip else text
+            needle = snip.lower() if "objsal.github.io" in snip else snip
+            test(f"{rel} has no {snip}", needle not in hay)
+
+
 def main():
     global _fail
+    check_transfer_files()
+
     port = free_port()
     os.chdir(_ROOT)
     httpd = start_server(port)
     # Production-like hostname (not localhost) via Chromium host resolver rules.
-    host = "dustpan.pages.test"
-    base = f"http://{host}:{port}/dustpan/"
+    host = PROD_HOST
+    base = f"http://{host}:{port}/"
     print(f"Pages-static server at {base} (mapped to 127.0.0.1)")
 
     page_errors = []
@@ -176,14 +284,20 @@ def main():
             page.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
             install_api_mocks(page)
 
-            section("GitHub Pages production-like /dustpan/ (non-localhost, no __TEST_MODE__)")
-            page.goto(base + "index.html", wait_until="domcontentloaded")
+            section("GitHub Pages production-like domain root (non-localhost, no __TEST_MODE__)")
+            page.goto(base, wait_until="domcontentloaded")
             wait_app_ready(page)
 
             test(
-                "page title loads under /dustpan/",
+                "page title loads at domain root",
                 "Dustpan" in (page.title() or ""),
                 f"title={page.title()!r}",
+            )
+            path = page.evaluate("() => location.pathname")
+            test(
+                "served at domain root (not /dustpan/ subpath)",
+                path in ("/", "/index.html"),
+                f"got {path!r}",
             )
             test(
                 "__TEST_MODE__ is not set (production path)",
@@ -195,16 +309,52 @@ def main():
             )
             hostname = page.evaluate("() => location.hostname")
             test(
-                "page hostname is non-localhost",
-                hostname not in ("127.0.0.1", "localhost"),
+                "page hostname is dustpan.byteapps.com",
+                hostname == PROD_HOST,
                 f"got {hostname!r}",
             )
             vendor_ok = page.evaluate(
                 "() => !!(window.__vendor && window.__vendor.bitcoin && window.__vendor.Buffer)"
             )
-            test("vendor/deps.js loaded under subpath", vendor_ok is True)
+            test("vendor/deps.js loaded from relative path at root", vendor_ok is True)
             create_btn = page.evaluate("() => !!document.getElementById('createPsbt')")
             test("app UI wired (create button present)", create_btn is True)
+
+            meta = page.evaluate(
+                """() => {
+                  const canon = document.querySelector('link[rel="canonical"]');
+                  const og = document.querySelector('meta[property="og:url"]');
+                  return {
+                    canonical: canon ? canon.getAttribute('href') : null,
+                    ogUrl: og ? og.getAttribute('content') : null,
+                  };
+                }"""
+            )
+            test(
+                "canonical URL is https://dustpan.byteapps.com/",
+                meta.get("canonical") == f"{PROD_ORIGIN}/",
+                f"got {meta.get('canonical')!r}",
+            )
+            test(
+                "og:url is https://dustpan.byteapps.com/",
+                meta.get("ogUrl") == f"{PROD_ORIGIN}/",
+                f"got {meta.get('ogUrl')!r}",
+            )
+            csp = page.evaluate(
+                """() => {
+                  const m = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
+                  return m ? m.getAttribute('content') : '';
+                }"""
+            )
+            test(
+                "CSP keeps frame-src 'self' for relative psbt-decoder/",
+                "frame-src 'self'" in (csp or ""),
+                f"csp={csp[:80]!r}…",
+            )
+            test(
+                "CSP connect-src still allows mempool.space + localhost",
+                "https://mempool.space" in (csp or "") and "localhost" in (csp or ""),
+            )
 
             # Production defaults to mainnet off localhost; force testnet for WIF fixture.
             page.select_option("#network", "testnet")
@@ -397,7 +547,14 @@ def main():
                 f"len={len(combined)} head={combined[:24]!r} dialogs={dialogs[:2]!r}",
             )
 
-            section("No CSP violations / page errors; no server.py API")
+            section("Relative decoder embed + no CSP / page errors")
+            # Embedded decoder must stay a relative submodule path (not an absolute
+            # objsal/byteapps Pages URL) so domain-root hosting keeps working.
+            app_js = read_text("app.js")
+            test(
+                "app.js keeps relative PSBT_DECODER_URL = 'psbt-decoder/'",
+                "window.PSBT_DECODER_URL || 'psbt-decoder/'" in app_js,
+            )
             # Probe while still on the main app (donate.html uses connect-src 'none').
             st = page.evaluate(
                 """async () => {
@@ -432,7 +589,17 @@ def main():
                 donate_addr == "bc1qkmg7qek6vuuw6hqp9sm06krzcr7pwd5jhcr43f",
                 f"got {donate_addr!r}",
             )
-            donate_errs = [e for e in page_errors if "donate" in e.lower()]
+            donate_meta = page.evaluate(
+                """() => {
+                  const canon = document.querySelector('link[rel="canonical"]');
+                  return canon ? canon.getAttribute('href') : null;
+                }"""
+            )
+            test(
+                "donate canonical is https://dustpan.byteapps.com/donate.html",
+                donate_meta == f"{PROD_ORIGIN}/donate.html",
+                f"got {donate_meta!r}",
+            )
             test("donation page has no pageerror events", len(page_errors) == 0, f"{page_errors[:3]}")
 
             browser.close()

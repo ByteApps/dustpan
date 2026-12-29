@@ -1817,7 +1817,7 @@ def run_tests(page, base_url):
     time.sleep(0.5)
 
     # Gift wallet sweep URL
-    sweep_url = f"https://ObjSal.github.io/bitcoin-gift-paper-wallet/sweep.html?wif={test_wif}&network=regtest&type=taproot"
+    sweep_url = f"https://byteapps.com/bitcoin-gift-paper-wallet/sweep.html?wif={test_wif}&network=regtest&type=taproot"
     result = page.evaluate(f'() => window._fn.parseFetchQrData("{sweep_url}")')
     test("parseFetchQrData: gift wallet sweep URL extracts WIF",
          result and result["value"] == test_wif and result["autoFetch"] == True,

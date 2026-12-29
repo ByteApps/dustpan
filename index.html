@@ -13,6 +13,12 @@
        not a bug; move the code to app.js instead. -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://mempool.space http://localhost:* http://127.0.0.1:* https://localhost:* https://127.0.0.1:*; frame-src 'self'; media-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Dustpan — Bitcoin Address Sweeper</title>
+  <meta name="description" content="Sweep Bitcoin from addresses, hardware wallets, and paper wallets into a single PSBT. Runs entirely in your browser.">
+  <link rel="canonical" href="https://dustpan.byteapps.com/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://dustpan.byteapps.com/">
+  <meta property="og:title" content="Dustpan — Bitcoin Address Sweeper">
+  <meta property="og:description" content="Sweep Bitcoin from addresses, hardware wallets, and paper wallets into a single PSBT. Runs entirely in your browser.">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
   <style>
     :root {
@@ -355,7 +361,7 @@
 
     <div style="margin-top:1rem;">
       <h3>Outputs</h3>
-      <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0;">Gifting Bitcoin? Create an awesome <a href="https://objsal.github.io/bitcoin-gift-paper-wallet/" target="_blank">Paper Wallet!</a></p>
+      <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0;">Gifting Bitcoin? Create an awesome <a href="https://byteapps.com/bitcoin-gift-paper-wallet/" target="_blank">Paper Wallet!</a></p>
       <div id="outputContainer"></div>
       <button type="button" id="addOutputButton" class="btn-secondary">+ Add Output</button>
     </div>

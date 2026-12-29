@@ -4,7 +4,7 @@
 
 Dustpan — sweep Bitcoin from addresses, hardware wallets, and paper wallets into a single transaction (PSBT). Built on PSBTs ([BIP 174](https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki)).
 
-**[Live Demo](https://objsal.github.io/join-psbts/)**
+**[Live Demo](https://dustpan.byteapps.com/)**
 
 ## What It Does
 
@@ -31,7 +31,7 @@ Both approaches work through the same Combine & Finalize step.
 - **Fetch UTXOs** by address, extended public key (xpub/zpub/vpub/tpub/ypub/upub), or WIF private key from mempool.space (or local regtest server) -- pasting an extended key opens an **Import HD Wallet** dialog that derives receive/change addresses locally (free, unlimited paging) and fetches UTXOs for exactly the addresses you tick; WIF input derives both P2WPKH and P2TR addresses and fetches UTXOs from both
 - **Inline signing** for hot/paper wallets -- when all UTXOs have WIF private keys, signs and finalizes the transaction in-browser without needing external signing tools, going straight from Create to Broadcast
 - **Fee rate presets** pulled live from the network (fast/medium/slow), with estimated fee and available sats display
-- **Transaction preview** on both steps -- verdict, stats, and money-flow diagram rendered by a sandboxed [PSBT Decoder](https://github.com/ObjSal/psbt-decoder) iframe, with a link to the full decoder
+- **Transaction preview** on both steps -- verdict, stats, and money-flow diagram rendered by a sandboxed [PSBT Decoder](https://github.com/ByteApps/psbt-decoder) iframe, with a link to the full decoder
 - **Anti-fee-sniping lock time** (None / Block / Date presets) defaulting to the current block height, matching Bitcoin Core, Electrum, and Sparrow
 - **Key-origin enforcement** -- every input must carry either its WIF or a complete key origin (fingerprint + path + pubkey, supplied automatically by xpub fetches), plus guards that catch the Coldcard Q legacy-scriptSig finalize bug before broadcast
 - **Optional tip** with preset percentages (0.99%, 0.5%, 0.1%) and per-network donation addresses -- included as a PSBT output only when sats > 0
@@ -55,7 +55,7 @@ Both approaches work through the same Combine & Finalize step.
 
 ### GitHub Pages (Mainnet / Testnet)
 
-Visit the [live demo](https://objsal.github.io/join-psbts/) -- no installation needed.
+Visit the [live demo](https://dustpan.byteapps.com/) -- no installation needed.
 
 ### Local Development (Regtest)
 
@@ -75,7 +75,7 @@ The server provides a faucet and auto-mining, and exposes mempool.space-compatib
 
 Tor Browser on [Tails](https://tails.net/) can't reach `localhost` (no dev server) and can't install a PWA, so the offline deliverable is **one self-contained HTML file** opened straight from disk (`file://`) -- no server, no install. UTXOs and PSBTs move by manual entry, file upload, or QR code only; everything that needs a network call (fetching UTXOs by address/xpub, fee-rate/tip-height lookups, broadcasting) is disabled or replaced with a manual hand-off.
 
-**Download it (recommended):** every tagged release on the [Releases page](https://github.com/ObjSal/dustpan/releases) ships `dustpan-offline.html` with a `.sha256` checksum and a GPG detached signature (`.asc`) -- grab the latest, then jump to *Verify before trusting it* below. Building it yourself from a reviewed checkout is the more paranoid alternative:
+**Download it (recommended):** every tagged release on the [Releases page](https://github.com/ByteApps/dustpan/releases) ships `dustpan-offline.html` with a `.sha256` checksum and a GPG detached signature (`.asc`) -- grab the latest, then jump to *Verify before trusting it* below. Building it yourself from a reviewed checkout is the more paranoid alternative:
 
 **Build it:**
 
@@ -204,7 +204,7 @@ python3 tests/test_connect_mode.py
 python3 tests/test_server_hardening.py
 python3 tests/test_sign_psbt_cli.py
 python3 tests/test_security_hardening.py
-python3 tests/test_pages_static.py          # /dustpan/ subpath, mocked APIs, no server.py
+python3 tests/test_pages_static.py          # dustpan.byteapps.com domain root, mocked APIs, no server.py
 python3 tools/build-offline.py             # offline single-file build
 
 # Coldcard simulation tests -- 43 tests, requires bitcoind + embit (~120s)
@@ -282,7 +282,7 @@ Every pull request and push to `main` runs GitHub Actions (`.github/workflows/ci
 | Vendor audit + smoke | `tools/audit-vendor.py` + `tools/vendor-smoke.mjs` |
 | psbt-decoder tests | Pinned submodule’s `node test/test-*.js` |
 | Server hardening + sign-psbt CLI | Localhost bind/CORS/allowlist; WIF via env/`--wif-file` |
-| Playwright (unit + security + pages) | Browser unit suite, security hardening, `/dustpan/` static hosting with mocked APIs, decoder embed/signature integration |
+| Playwright (unit + security + pages) | Browser unit suite, security hardening, domain-root static hosting (`dustpan.byteapps.com`) with mocked APIs, decoder embed/signature integration |
 | Offline build | `tools/build-offline.py` + CSP/`__OFFLINE_BUILD__` checks |
 | Regtest E2E + connect + Coldcard sim | Bitcoin Core (sha256-verified download), `server.py --regtest` / `--connect`, bitcoin-cli Coldcard simulation |
 
@@ -328,7 +328,7 @@ the reasoning behind each one.
 
 - **Frontend**: `index.html` + `app.js` (sweeper) + `donate.html` + `donate.js`, no build step. A strict `Content-Security-Policy` meta tag on every page (`script-src 'self'`, no inline scripts) is why the app logic lives in `app.js` rather than inline — see "Content Security Policy" above.
 - **JS Libraries** (vendored locally into `vendor/deps.js`/`vendor/jsqr.js`, built from hash-pinned npm tarballs — see `vendor/pins.json`): [bitcoinjs-lib](https://github.com/bitcoinjs/bitcoinjs-lib) v7.0.1, [bip32](https://github.com/bitcoinjs/bip32) v5.0.1, [bs58check](https://github.com/bitcoinjs/bs58check) v3.0.1, [ecpair](https://github.com/bitcoinjs/ecpair) v3.0.0, [bbqr](https://github.com/coinkite/BBQr), [jsQR](https://github.com/cozmo/jsQR)
-- **QR Generator**: Custom `qr_generator.js` (shared with [bitcoin-gift-paper-wallet](https://github.com/ObjSal/bitcoin-gift-paper-wallet))
+- **QR Generator**: Custom `qr_generator.js` (shared with [bitcoin-gift-paper-wallet](https://github.com/ByteApps/bitcoin-gift-paper-wallet))
 - **Dev Server**: Python stdlib (`http.server`) + Bitcoin Core RPC
 - **Tests**: [Playwright](https://playwright.dev/python/) (Python sync API)
 
