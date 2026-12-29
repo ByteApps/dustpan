@@ -2943,6 +2943,253 @@ def run_tests(page, base_url):
     page.evaluate("() => window._fn.resetAll()")
 
     # ========================================================
+    section("45b. UTXO lookups: validate before adding, failed is not empty")
+    # ========================================================
+    page.select_option("#network", "mainnet")
+    page.evaluate("() => window._fn.resetAll()")
+
+    def utxo_row(tag, value=1000, vout=0):
+        return {"txid": tag * 32, "vout": vout, "value": value, "status": {"confirmed": True}}
+
+    lookup = {"reply": lambda addr: (200, "[]"), "hits": []}
+
+    def lookup_route(route, request):
+        addr = request.url.split("/address/")[1].split("/")[0]
+        lookup["hits"].append(addr)
+        status, body = lookup["reply"](addr)
+        route.fulfill(status=status, content_type="application/json", body=body)
+    page.route("**/address/*/utxo", lookup_route)
+
+    def set_reply(reply):
+        lookup["reply"] = reply
+        lookup["hits"] = []
+
+    def fetch_state():
+        return page.evaluate("""() => {
+            const text = id => (document.getElementById(id) || {}).textContent || '';
+            const dlg = document.getElementById('hdImportStatus');
+            let dlgOnTop = false;
+            if (dlg && dlg.offsetParent !== null) {
+                const b = dlg.getBoundingClientRect();
+                dlgOnTop = dlg.contains(document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2));
+            }
+            return { rows: document.querySelectorAll('#utxoContainer [data-utxo]').length,
+                labels: document.querySelectorAll('#utxoContainer .utxo-source-label').length,
+                txids: [...document.querySelectorAll('#utxoContainer [data-utxo]')].map(r => r.querySelector('input').value),
+                status: text('fetchStatus'), dialogStatus: text('hdImportStatus'), dialogStatusOnTop: dlgOnTop,
+                page: text('utxoContainer') + text('fetchStatus') + text('hdImportStatus'),
+                open: document.getElementById('hdImportOverlay').style.display !== 'none',
+                selected: [...window._fn.hdState.selected].sort(),
+                ticked: [...document.querySelectorAll('#hdAddrList .hd-addr-row')]
+                    .filter(r => r.querySelector('input').checked).map(r => r.children[1].textContent) }; }""")
+
+    def open_hd(keys):
+        page.evaluate("""([k, keys]) => { window._fn.openHdImport(k);
+            keys.forEach(x => window._fn.hdState.selected.add(x)); window._fn.hdRenderList(); }""", [ZPUB84, keys])
+
+    def run_import():
+        page.evaluate("() => window._fn.importHdAddresses()")
+
+    def reset_fetch():
+        page.evaluate("() => { document.getElementById('hdImportOverlay').style.display = 'none'; window._fn.resetAll(); }")
+
+    def fetch_value(value):
+        page.fill("#fetchAddress", value)
+        page.evaluate("() => window._fn.fetchUtxos()")
+
+    hd_addr = page.evaluate("""(k) => { window._fn.openHdImport(k);
+        const a = [0,1,2,3,4,5,6].map(i => window._fn.hdDerive('p2wpkh', 0, i).address);
+        document.getElementById('hdImportOverlay').style.display = 'none'; return a; }""", ZPUB84)
+
+    # --- one 500 + one funded in the same import ---
+    reset_fetch()
+    set_reply(lambda a: (200, json.dumps([utxo_row("a1", 5000)])) if a == hd_addr[0] else (500, "boom"))
+    open_hd(["0/0", "0/3"])
+    s = fetch_state()
+    test("partial: setup is an open dialog, 2 ticked, no rows",
+         s["open"] and s["selected"] == ["0/0", "0/3"] and s["rows"] == 0, f"{s}")
+    run_import()
+    s = fetch_state()
+    test("partial: funded address imported", s["rows"] == 1 and s["labels"] == 1, f"{s}")
+    test("partial: failed path named with its reason and a funds warning",
+         "Could not check: 0/3 (API error: 500). These may hold funds." in s["status"], s["status"])
+    test("partial: a failed lookup is never worded as empty", "No UTXOs" not in s["status"], s["status"])
+    test("partial: status is visible inside the open dialog",
+         s["open"] and s["dialogStatusOnTop"] and "Could not check: 0/3" in s["dialogStatus"], f"{s}")
+    test("partial: only the failed address stays ticked", s["selected"] == ["0/3"] and s["ticked"] == ["0/3"], f"{s}")
+    test("partial: failed lookup tried 3 times, the good one once",
+         lookup["hits"].count(hd_addr[3]) == 3 and lookup["hits"].count(hd_addr[0]) == 1, f"{lookup['hits']}")
+
+    set_reply(lambda a: (200, json.dumps([utxo_row("a2", 7000)])))
+    run_import()
+    s = fetch_state()
+    test("retry: only the failed address is queried", lookup["hits"] == [hd_addr[3]], f"{lookup['hits']}")
+    test("retry: second row added without duplicating the first",
+         sorted(s["txids"]) == ["a1" * 32, "a2" * 32], f"{s['txids']}")
+    test("retry: success closes the dialog and drops the warning",
+         not s["open"] and "Could not check" not in s["status"], f"{s}")
+
+    # --- transient failure recovered by the automatic retry ---
+    reset_fetch()
+    tries = []
+    def flaky(a):
+        tries.append(a)
+        return (500, "Scan already in progress") if len(tries) < 3 else (200, json.dumps([utxo_row("a3")]))
+    set_reply(flaky)
+    open_hd(["0/3"])
+    run_import()
+    s = fetch_state()
+    test("transient: recovered on the third attempt", len(tries) == 3 and s["rows"] == 1, f"{len(tries)} {s}")
+    test("transient: no warning, dialog closed", not s["open"] and "Could not check" not in s["status"], s["status"])
+
+    # --- every lookup fails ---
+    reset_fetch()
+    set_reply(lambda a: (503, "down"))
+    open_hd(["0/0", "0/1"])
+    run_import()
+    s = fetch_state()
+    test("all fail: nothing added", s["rows"] == 0 and s["labels"] == 0, f"{s}")
+    test("all fail: says both could not be checked and nothing was imported",
+         "0/0 (API error: 503), 0/1 (API error: 503)" in s["status"] and "Nothing was imported." in s["status"]
+         and "No UTXOs" not in s["status"], s["status"])
+    test("all fail: dialog stays open with both ticked", s["open"] and s["selected"] == ["0/0", "0/1"], f"{s}")
+
+    # --- truly empty addresses: wording unchanged ---
+    reset_fetch()
+    set_reply(lambda a: (200, "[]"))
+    open_hd(["0/1", "0/2"])
+    run_import()
+    s = fetch_state()
+    test("empty: wording unchanged and dialog closes",
+         s["status"] == "No UTXOs found on the 2 selected address(es). No UTXOs on: 0/1, 0/2." and not s["open"], f"{s}")
+
+    # --- malformed responses add nothing, in all three paths ---
+    good = utxo_row("b1")
+    def bad_row(**kw):
+        row = utxo_row("b2")
+        row.update(kw)
+        return json.dumps([good, row])
+    no_txid = utxo_row("b2")
+    del no_txid["txid"]
+    malformed = {
+        "missing txid": json.dumps([good, no_txid]),
+        "NaN value": bad_row(value=float("nan")),
+        "negative value": bad_row(value=-1),
+        "string value": bad_row(value="abc"),
+        "numeric string value": bad_row(value="1000"),
+        "null value": bad_row(value=None),
+        "null vout": bad_row(vout=None),
+        "null row": json.dumps([good, None]),
+        "object body": '{"error":"x"}',
+        "null body": "null",
+        "duplicate outpoint": json.dumps([good, good]),
+    }
+    wif = page.evaluate("""() => window._ECPair.fromPrivateKey(new window._Buffer(32).fill(1),
+        { network: window._bitcoin.networks.bitcoin }).toWIF()""")
+    for name, body in malformed.items():
+        for path in ("address", "HD", "WIF"):
+            reset_fetch()
+            if path == "address":
+                set_reply(lambda a: (200, body))
+                fetch_value(hd_addr[0])
+            elif path == "HD":
+                set_reply(lambda a: (200, body))
+                open_hd(["0/0"])
+                run_import()
+            else:
+                # P2WPKH is fine and funded; only the P2TR answer is bad.
+                set_reply(lambda a: (200, json.dumps([utxo_row("b9")]) if a.startswith("bc1q") else body))
+                fetch_value(wif)
+            s = fetch_state()
+            test(f"malformed {name} ({path}): no rows, no labels, no NaN, reason shown",
+                 len(lookup["hits"]) > 0 and s["rows"] == 0 and s["labels"] == 0
+                 and "Malformed response" in s["status"] and "NaN" not in s["page"],
+                 f"rows={s['rows']} labels={s['labels']} status={s['status']!r}")
+            if path == "HD":
+                test(f"malformed {name} (HD): not retried", len(lookup["hits"]) == 1, f"{len(lookup['hits'])}")
+
+    # --- WIF with the P2TR lookup failing ---
+    reset_fetch()
+    set_reply(lambda a: (200, json.dumps([utxo_row("c1")])) if a.startswith("bc1q") else (500, "boom"))
+    fetch_value(wif)
+    s = fetch_state()
+    test("WIF P2TR failure: both types were looked up",
+         [h[:4] for h in lookup["hits"]] == ["bc1q", "bc1p"], f"{lookup['hits']}")
+    test("WIF P2TR failure: nothing added, failing type named",
+         s["rows"] == 0 and s["labels"] == 0
+         and s["status"] == "Error: P2TR lookup failed: API error: 500. Nothing was added.", f"{s}")
+
+    # --- an outpoint already on the page is not added twice ---
+    reset_fetch()
+    set_reply(lambda a: (200, json.dumps([utxo_row("d1", 4000)])))
+    fetch_value(hd_addr[0])
+    s = fetch_state()
+    test("skip existing: setup row fetched by address", s["rows"] == 1, f"{s}")
+    open_hd(["0/0"])
+    run_import()
+    s = fetch_state()
+    test("skip existing (HD): row and label not duplicated, user told how to replace",
+         s["rows"] == 1 and s["labels"] == 1 and "Skipped 1 UTXO(s) already on this page" in s["status"]
+         and "remove the existing row first" in s["status"], f"{s}")
+    fetch_value(hd_addr[0])
+    s = fetch_state()
+    test("skip existing (address): re-fetch adds nothing",
+         s["rows"] == 1 and s["labels"] == 1 and s["status"].startswith("No new UTXOs added."), f"{s}")
+    set_reply(lambda a: (200, json.dumps([utxo_row("d1", 4000)]) if a.startswith("bc1q") else "[]"))
+    fetch_value(wif)
+    s = fetch_state()
+    test("skip existing (WIF): re-fetch adds nothing",
+         s["rows"] == 1 and s["labels"] == 1 and s["status"].startswith("No new UTXOs added."), f"{s}")
+
+    # --- the key or network changing mid-import must not mislabel rows ---
+    reset_fetch()
+    set_reply(lambda a: (200, json.dumps([utxo_row("e1")])))
+    open_hd(["0/0"])
+    page.evaluate("""([k]) => { const p = window._fn.importHdAddresses();
+        window._fn.openHdImport(k); return p; }""", [ZPUB84])
+    s = fetch_state()
+    test("reopened mid-import: lookup ran but nothing was added",
+         lookup["hits"] == [hd_addr[0]] and s["rows"] == 0 and s["labels"] == 0
+         and s["status"].startswith("Import cancelled"), f"{s}")
+    test("reopened mid-import: the new dialog is left alone", s["open"] and s["selected"] == [], f"{s}")
+    reset_fetch()
+    set_reply(lambda a: (200, json.dumps([utxo_row("e1")])))
+    open_hd(["0/0"])
+    page.evaluate("""() => { const p = window._fn.importHdAddresses();
+        document.getElementById('network').value = 'testnet'; return p; }""")
+    s = fetch_state()
+    page.select_option("#network", "mainnet")
+    test("network changed mid-import: nothing added, dialog closed",
+         lookup["hits"] == [hd_addr[0]] and s["rows"] == 0 and not s["open"]
+         and s["status"].startswith("Import cancelled"), f"{s}")
+
+    # --- concurrency: the local bridge gets one lookup at a time ---
+    page.unroute("**/address/*/utxo", lookup_route)
+    page.evaluate("""() => { window.__realFetch = window.fetch;
+        window.fetch = async (url, opts) => {
+            if (!String(url).endsWith('/utxo')) return window.__realFetch(url, opts);
+            window.__inFlight++; window.__lookups++;
+            window.__maxInFlight = Math.max(window.__maxInFlight, window.__inFlight);
+            await new Promise(r => setTimeout(r, 30));
+            window.__inFlight--;
+            return new Response('[]', { status: 200 });
+        }; }""")
+    seven = [f"0/{i}" for i in range(7)]
+    for label, server, connect, expected in (("public backend", False, False, 5),
+                                             ("regtest server", True, False, 1),
+                                             ("connect bridge", True, True, 1)):
+        reset_fetch()
+        page.evaluate("""([s, c]) => { window._fn.serverMode = s; window._fn.serverConnectMode = c;
+            window.__inFlight = 0; window.__lookups = 0; window.__maxInFlight = 0; }""", [server, connect])
+        open_hd(seven)
+        run_import()
+        got = page.evaluate("() => [window.__maxInFlight, window.__lookups]")
+        test(f"concurrency ({label}): max {expected} in flight for 7 addresses", got == [expected, 7], f"{got}")
+    page.evaluate("""() => { window.fetch = window.__realFetch;
+        window._fn.serverMode = false; window._fn.serverConnectMode = false; }""")
+    reset_fetch()
+
+    # ========================================================
     section("46. Vendored Dependencies (no CDN)")
     # ========================================================
     # index.html was switched from 8 pinned CDN (esm.sh/jsdelivr) ES module
