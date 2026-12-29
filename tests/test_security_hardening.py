@@ -18,6 +18,7 @@ import traceback
 from playwright.sync_api import sync_playwright
 
 from _suite_exit import finish as suite_finish
+from _txid import txid_of
 
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_TEST_DIR)
@@ -169,7 +170,7 @@ def signing_sections(browser, base):
             if state["hold_post"]:
                 state["held_post"].append(rt)
                 return None
-            return rt.fulfill(status=200, content_type="text/plain", body="ab" * 32)
+            return rt.fulfill(status=200, content_type="text/plain", body=txid_of(req.post_data))
         if url.endswith("/blocks/tip/height"):
             if state["hold_tip"]:
                 state["held_tip"].append(rt)
@@ -1082,7 +1083,8 @@ def signing_sections(browser, base):
         for override in (False, True):
             got = manual_row(kind, key="other", override=override)
             test(f"{kind}: another key is refused at Create, override {override}",
-                 got is None and "public key does not match this input's script" in text() and ":0" in text(), f"{got} {text()}")
+                 got is None and "public key does not match this input's script" in text() and ":0" in text()
+                 and ("only P2SH-P2WPKH" in text() and "clear the key" in text()) is (kind == "p2sh-p2wpkh"), f"{got} {text()}")
     page.set_checked("#softwareSignerOverride", True)
 
     page.evaluate("() => window._fn.resetAll()")
@@ -1201,18 +1203,103 @@ def signing_sections(browser, base):
     test("Accept: asked only once, WIF signs once, finalized",
          ready and len(dialogs) == 1 and calls == 1 and bool(final_hex()), f"calls={calls} {dialogs}")
 
-    ready = foreign("p.data.inputs[1].witnessUtxo.value = 195000n;")
-    calls = combine(False)
-    test("the page's amount wins over the PSBT's claim", ready and calls == 0 and "Total in: 200000 sats" in text(), text())
+    def refused(name, ready, *says):
+        """The real Combine, accepting everything it asks: it must refuse before asking or signing."""
+        calls = combine(True)
+        test(name, ready and calls == 0 and confirms() == [] and len(dialogs) == 1 and final_hex() is None
+             and all(x in text() for x in says), f"ready={ready} calls={calls} {dialogs}")
+
+    def outpoint(key):
+        return page.evaluate("(k) => window[k].txid + ':0'", key)
+
+    for i, key in ((0, "K"), (1, "K2")):
+        ready = foreign(f"p.data.inputs[{i}].witnessUtxo.value = 195000n;")
+        refused(f"input {i}: the PSBT's amount disagrees with the page's: refused, nothing signed", ready,
+                f"input {i} ({outpoint(key)})", "100000 sats", "195000 sats")
+        ready = foreign(f"p.data.inputs[{i}].nonWitnessUtxo = [k, k2][{i}].prev.toBuffer();"
+                        f" p.data.inputs[{i}].witnessUtxo.value = 195000n;")
+        refused(f"input {i}: a previous transaction agreeing with the page does not excuse the claim", ready,
+                f"input {i} ({outpoint(key)})", "100000 sats", "195000 sats")
+    ready = foreign("p.data.inputs[0].nonWitnessUtxo = k.prev.toBuffer(); delete p.data.inputs[0].witnessUtxo;"
+                    " document.querySelectorAll('#utxoContainer [data-utxo] input')[2].value = '195000';")
+    refused("a previous transaction disagrees with the page's amount: refused", ready,
+            f"input 0 ({outpoint('K')})", "100000 sats", "195000 sats")
+    ready = foreign("p.data.inputs[0].witnessUtxo.script = T.key('p2wpkh').pay.output;")
+    refused("the PSBT's script disagrees with the page's: refused", ready, f"input 0 ({outpoint('K')})", "script",
+            page.evaluate("() => K.spk"))
+
+    # The disagreement may sit in the second upload only, or between two uploads
+    second = ("const q = F.createPsbtFromInputs(F.gatherInputs(), [{ address: T.dest, value: 190000 }], 0, '');"
+              " q.data.inputs[0].witnessUtxo.value = 195000n; T.upload(q); ")
+    ready = foreign()
+    page.evaluate("() => { const F = window._fn; T.stopCounting(); " + second + " T.countSigning(); }")
+    ready = ready and page.evaluate("() => window._fn.psbtAccumulator.length") == 2
+    refused("only the second upload disagrees with the page: refused", ready, "100000 sats", "195000 sats")
+    drop_k2 = "document.querySelectorAll('#utxoContainer .remove')[1].click(); T.addRow(T.key('p2wpkh'), false);"
+    for name, change in (("witnessUtxo", "q.data.inputs[1].witnessUtxo.value = 195000n;"),
+                         ("previous transaction", "q.data.inputs[1].nonWitnessUtxo = K2.prev.toBuffer();"
+                                                  " delete q.data.inputs[1].witnessUtxo;")):
+        first = "" if name == "witnessUtxo" else "p.data.inputs[1].witnessUtxo.value = 195000n;"
+        ready = foreign("window.Q = p.clone(); " + first + drop_k2)
+        page.evaluate("() => { const q = Q; " + change + " T.upload(q); }")
+        ready = ready and page.evaluate("() => window._fn.psbtAccumulator.length") == 2
+        refused(f"no row, two uploads disagree ({name}): refused", ready, f"input 1 ({outpoint('K2')})",
+                "100000 sats", "195000 sats")
+
+    # The same after a real Create, on the input the page's key would sign
+    def after_create(change):
+        page.evaluate("() => { window.K = T.key('p2sh-p2wpkh'); window.K2 = T.key('p2wpkh');"
+                      " T.form([[K, true], [K2, false]], 190000); }")
+        create()
+        ready = page.evaluate("(c) => { const p = T.created(); T.sign(p, 1, K2, 1); new Function('p', c)(p);"
+                              " T.upload(p); T.countSigning(); return !!window._fn.intentSnapshot; }", change)
+        page.click("#nextToSign")
+        return ready
+
+    ready = after_create("p.data.inputs[0].witnessUtxo.value = 195000n;")
+    refused("after Create: a returned PSBT with another amount is refused", ready,
+            f"input 0 ({outpoint('K')})", "100000 sats", "195000 sats")
+
+    # Agreeing or missing amounts are no disagreement
+    both = "p.data.inputs[0].nonWitnessUtxo = K.prev.toBuffer();"
+    ready = after_create(both)
+    calls = combine(True)
+    test("control, after Create: agreeing witnessUtxo and previous transaction: signed and finalized",
+         ready and calls == 1 and bool(final_hex()) and not dialogs, f"{calls} {dialogs}")
+    for name, change in (
+            ("both amounts present and equal", "p.data.inputs[0].nonWitnessUtxo = k.prev.toBuffer();"),
+            ("previous transaction only", "p.data.inputs[0].nonWitnessUtxo = k.prev.toBuffer(); delete p.data.inputs[0].witnessUtxo;"),
+            ("no amount on the page", "document.querySelectorAll('#utxoContainer [data-utxo] input')[2].value = '';")):
+        ready = foreign(change)
+        calls = combine(True)
+        test(f"control: {name}: accepted", ready and calls == 1 and bool(final_hex()) and len(dialogs) == 1,
+             f"ready={ready} {calls} {dialogs}")
+
+    # Create: a wrong typed amount next to the real previous transaction
+    page.evaluate("""() => { const k = window.K = T.key('p2sh-p2wpkh'); T.form([[k, true]], 90000);
+      window._fn.rawTxCache.set(k.txid, k.prev.toHex());
+      document.querySelectorAll('#utxoContainer [data-utxo] input')[2].value = '195000'; T.countSigning(); }""")
+    create()
+    calls = page.evaluate("() => { T.stopCounting(); return T.signCalls; }")
+    test("Create: the row's amount disagrees with the previous transaction: refused, not signed",
+         calls == 0 and final_hex() is None and "100000 sats" in text() and "195000 sats" in text(), f"{calls} {dialogs}")
+
     # K2's row goes; an unrelated keyless row keeps the page in Combine mode
     drop_row = "document.querySelectorAll('#utxoContainer .remove')[1].click(); T.addRow(T.key('p2wpkh'), false);"
     foreign(drop_row)
     calls = combine(False)
     test("an amount known only from the PSBT is marked as such",
          calls == 0 and "Fee: 10000 sats" in text() and "only what the uploaded PSBT says" in text(), text())
-    foreign(drop_row + "p.data.inputs[1].nonWitnessUtxo = k2.prev.toBuffer(); p.data.inputs[1].witnessUtxo.value = 1n;")
-    calls = combine(False)
+    # A claim that contradicts the previous transaction is refused; the totals never use it either way
+    ready = foreign(drop_row + "p.data.inputs[1].nonWitnessUtxo = k2.prev.toBuffer(); p.data.inputs[1].witnessUtxo.value = 1n;")
+    totals = page.evaluate("() => window._fn.foreignPsbtTotals ? window._fn.foreignPsbtTotals(P) : ''")
     test("a previous transaction in the PSBT gives the amount, not its claim",
+         "Fee: 10000 sats" in totals and "only what" not in totals, totals)
+    refused("no row: a claim that contradicts the previous transaction is refused", ready,
+            f"input 1 ({outpoint('K2')})", "100000 sats", " 1 sats")
+    foreign(drop_row + "p.data.inputs[1].nonWitnessUtxo = k2.prev.toBuffer(); delete p.data.inputs[1].witnessUtxo;")
+    calls = combine(False)
+    test("a previous transaction alone gives the amount in the question",
          calls == 0 and "Fee: 10000 sats" in text() and "only what" not in text(), text())
     foreign(drop_row + "delete p.data.inputs[1].witnessUtxo;")
     calls = combine(False)
@@ -1434,7 +1521,8 @@ def signing_sections(browser, base):
     # ----------------------------------------------------------
     section("Signing L. A late broadcast answer leaves the new page alone")
     # ----------------------------------------------------------
-    TXID = "cd" * 32
+    OTHER = "cd" * 32  # some other transaction's id
+    LONG = "x" * 5000
 
     def start_broadcast():
         """Create, sign and broadcast a WIF sweep; stop at the POST. Returns (ready, txid)."""
@@ -1461,7 +1549,7 @@ def signing_sections(browser, base):
         if how is None:
             rt.abort()
         else:
-            rt.fulfill(status=how[0], content_type="text/plain", body=how[1],
+            rt.fulfill(status=how[0], content_type="text/plain", body=how[1] or txid_of(state["posts"][-1]),
                        headers={"Access-Control-Allow-Origin": "*"})
         page.wait_for_timeout(400)
 
@@ -1477,7 +1565,10 @@ def signing_sections(browser, base):
         }, (k, v) => typeof v === 'bigint' ? String(v) : v); }""")
 
     ANSWERS = (
-        ("success", (200, TXID), ("was broadcast", TXID), ("REJECTED", "unknown")),
+        ("success", (200, None), ("was broadcast",), ("REJECTED", "unknown")),
+        ("a 200 with another TXID", (200, OTHER), ("unknown", OTHER), ("was broadcast", "REJECTED")),
+        ("a long HTTP 400", (400, "reason " + LONG), ("REJECTED", "reason xxx"), ("was broadcast", "x" * 301)),
+        ("a long 200", (200, "reason " + LONG), ("unknown", "reason xxx"), ("was broadcast", "x" * 301)),
         ("HTTP 400", (400, "min relay fee not met"), ("REJECTED", "HTTP 400", "min relay fee not met"),
          ("was broadcast", "unknown")),
         ("a 200 without a TXID", (200, "queued"), ("unknown", "queued"), ("was broadcast", "REJECTED")),
@@ -1509,15 +1600,22 @@ def signing_sections(browser, base):
             test(f"{what} after a {name}: the outcome is told once",
                  [t for t, _ in dialogs] == ["alert"] and "before the page was reset" in text()
                  and all(x in text() for x in says) and not any(x in text() for x in never), f"{dialogs}")
-            if what != "success":
-                test(f"{what} after a {name}: names the transaction to look up", txid and txid in text(), f"{dialogs}")
+            test(f"{what} after a {name}: starts with our transaction's id",
+                 txid and text().startswith(f"TXID:\n{txid}\n"), f"{dialogs}")
 
     # Controls: the same held answers without leaving the page
-    ready, _ = start_broadcast()
-    answer_post((200, TXID))
-    test("control: success without a reset shows the TXID and clears keys and intent",
-         ready and TXID in result() and rows() == 1 and wifs() == 0 and not dialogs
-         and not page.evaluate("() => window._fn.intentSnapshot"), f"{result()} {wifs()} {dialogs}")
+    for case in (str.lower, str.upper):
+        ready, txid = start_broadcast()
+        answer_post((200, case(txid)))
+        test(f"control: success without a reset ({case.__name__}case answer) shows our TXID and clears keys and intent",
+             ready and result() == "Broadcasted TXID:" + txid and rows() == 1 and wifs() == 0 and not dialogs
+             and not page.evaluate("() => window._fn.intentSnapshot"), f"{result()} {wifs()} {dialogs}")
+    ready, txid = start_broadcast()
+    answer_post((200, OTHER))
+    test("a 200 with another TXID, no reset: outcome unknown, keys and intent kept",
+         ready and "Broadcasted" not in result() and "unknown" in result() and txid in result() and wifs() == 1
+         and len(dialogs) == 1 and "unknown" in text() and txid in text()
+         and page.evaluate("() => !!window._fn.intentSnapshot && !!window._fn.finalTxHex"), f"{result()} {dialogs}")
     ready, _ = start_broadcast()
     answer_post((400, "min relay fee not met"))
     test("control: HTTP 400 without a reset keeps the keys and shows the reason",
@@ -1527,7 +1625,116 @@ def signing_sections(browser, base):
     answer_post(None)
     test("control: network failure without a reset keeps the keys",
          ready and result() == "" and wifs() == 1 and text().startswith("Broadcast failed: "), f"{result()} {dialogs}")
+
+    # ----------------------------------------------------------
+    section("Signing M. Create uses the form as it is when its waits are over")
+    # ----------------------------------------------------------
+    for kind in ("tx", "tip"):
+        for wif in (True, False):
+            page.select_option("#network", "testnet")
+            page.evaluate("(wif) => { T.stopCounting(); T.signCalls = 0; window.K = T.key('p2wpkh'); T.form([[K, wif], [T.key('p2wpkh'), wif]], 190000); }", wif)
+            page.wait_for_timeout(200)
+            if kind == "tip":
+                page.evaluate("() => { window._fn.tipHeight = null; }")
+            state["held_" + kind].clear()
+            state["hold_" + kind] = True
+            click("#createPsbt")
+            ready = waiting(kind, 1 if kind == "tip" else 2) and rows() == 2 and nothing_made() == []
+            page.click("#utxoContainer .remove >> nth=1")
+            out_value.fill("80000")
+            answer(kind)
+            made = page.evaluate("""() => { const F = window._fn; if (!F.intentSnapshot) return null;
+              const i = F.intentSnapshot;
+              return [i.inputs.map(x => x.hash), i.outs.map(o => o.value), F.formChangedSinceCreate(), !!F.finalTxHex]; }""")
+            test(f"row removed and amount changed while waiting for {WHERE[kind]} (WIF: {wif}): the new form is created",
+                 ready and made == [[page.evaluate("() => K.txid")], [80000], False, wif] and not dialogs,
+                 f"ready={ready} {made} {dialogs}")
+
+    # A Create that fails leaves nothing behind, not even an earlier transaction
+    wrong_key = """() => { T.stopCounting(); T.signCalls = 0; const k = T.key('p2wpkh');
+      window._fn.addFetchedInput(k.txid, 0, 100000, k.spk, k.address, null, T.key('p2wpkh').kp.toWIF()); }"""
+    page.evaluate("() => T.form([])")
+    page.evaluate(wrong_key)
+    create()
+    test("Create that cannot sign keeps no PSBT, intent or form",
+         "Could not sign" in text() and nothing_made() == [], f"{nothing_made()} {dialogs}")
+    page.evaluate("() => T.form([[T.key('p2wpkh'), true]])")
+    create()
+    ready = bool(final_hex())
+    page.click("#backToCreate")
+    page.evaluate(wrong_key)
+    create()
+    test("a failed Create after a good one: the old transaction cannot be sent without its intent",
+         ready and "Could not sign" in text() and nothing_made() == [], f"{ready} {nothing_made()} {dialogs}")
+
+    # ----------------------------------------------------------
+    section("Signing N. A network event without a change cancels nothing")
+    # ----------------------------------------------------------
+    same = "() => document.getElementById('network').dispatchEvent(new Event('change'))"
+    ready = start_lookup("address")
+    page.evaluate(same)
+    release()
+    state["hold"] = False
+    test("same network announced again: the lookup completes", ready and rows() == 1 and "Added" in status(), status())
+    dialogs.clear()
+    page.evaluate(same)
+    test("same network announced again with rows: not asked, not cleared", rows() == 1 and not dialogs, f"{rows()} {dialogs}")
+    ready = start_create("tip", True)
+    page.evaluate(same)
+    answer("tip")
+    test("same network announced again: a running Create completes",
+         ready and bool(final_hex()) and not dialogs, f"{nothing_made()} {dialogs}")
+    dialogs.clear()
+    state["accept"] = False
+    if page.is_visible("#backToCreate"):
+        page.click("#backToCreate")
+    page.select_option("#network", "mainnet")
+    state["accept"] = True
+    test("declined switch: asked, network and rows kept", len(confirms()) == 1 and rows() == 1
+         and page.input_value("#network") == "testnet" and bool(final_hex()), f"{dialogs}")
     page.context.close()
+
+    # The real page load: detectServer() announces its network after the user has begun
+    for early in (True, False):
+        ctx = browser.new_context()
+        load = ctx.new_page()
+        load.add_init_script("window.__TEST_MODE__ = true;")
+        health, lookups, asked = [], [], []
+        load.on("dialog", lambda d: (asked.append(d.message), d.accept()))
+
+        def load_route(rt, req):
+            if req.url.endswith("/api/health"):
+                health.append(rt)
+            elif req.url.endswith("/utxo"):
+                lookups.append(rt)
+            elif req.url.startswith(base.rsplit("/", 1)[0]):
+                rt.continue_()
+            else:
+                rt.abort()
+
+        load.route("**/*", load_route)
+        load.goto(base)
+        load.wait_for_function("() => window._fn")
+        if early:
+            load.select_option("#network", "testnet")
+        load.evaluate(SIGNING_HELPERS_JS)
+        load.fill("#fetchAddress", load.evaluate("() => T.key('p2wpkh').address"))
+        load.click("#fetchUtxosBtn")
+        load.wait_for_timeout(200)
+        ready = len(health) == 1 and len(lookups) == 1 and not load.evaluate("() => window._fn.networkDetected")
+        health[0].fulfill(status=404, body="")
+        load.wait_for_function("() => window._fn.networkDetected")
+        lookups[0].fulfill(status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"},
+                           body=json.dumps([{"txid": "e2" * 32, "vout": 0, "value": 100000}]))
+        load.wait_for_timeout(400)
+        n, said = load.locator("#utxoContainer [data-utxo]").count(), load.text_content("#fetchStatus")
+        ready = ready and load.input_value("#network") == "testnet" and not asked
+        if early:
+            test("detection confirms the network already chosen: the early lookup completes", ready and n == 1, f"{ready} {n} {said}")
+        else:
+            test("detection switches the network: the early lookup is cancelled",
+                 ready and n == 0 and "cancelled" in said, f"{ready} {n} {said}")
+        ctx.close()
 
 
 def main():

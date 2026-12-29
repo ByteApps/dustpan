@@ -3160,7 +3160,9 @@
         // key) would point the signer at the wrong key.
         if (u.pubkey && isSingleKeyScript(spk) && !pubkeyMatchesScript(u.pubkey, spk, network)) {
           throw new Error(`Input ${u.txid}:${u.vout}: the public key does not match this input's script. ` +
-            'Correct the public key (or the xpub and path it comes from) under "HW wallet info", or clear it.');
+            'Correct the public key (or the xpub and path it comes from) under "HW wallet info", or clear it.' +
+            (isP2shScript(spk) ? ' For P2SH inputs only P2SH-P2WPKH (nested SegWit) is supported: ' +
+              'if this coin is any other kind of P2SH, clear the key.' : ''));
         }
         if (isTaproot) {
           const internalKey = taprootInternalKey(u, network);
@@ -3407,6 +3409,55 @@
         }
       }
       return { ok: true };
+    }
+
+    // Every amount and script known for one coin must agree: the page's rows,
+    // each PSBT's witnessUtxo, and its previous transaction when that has the
+    // right txid. A key signs over the PSBT's amount while the user sees the
+    // page's, so a disagreement must stop everything before any signing.
+    // An amount or script that is missing or unreadable is no disagreement.
+    function checkPrevoutsAgree(...psbts) {
+      const known = new Map();  // outpoint -> [{ from, value, script }]
+      const add = (outpoint, from, value, script) => {
+        if (!known.has(outpoint)) known.set(outpoint, []);
+        known.get(outpoint).push({ from, value, script });
+      };
+      gatherInputs().forEach(u => add(`${u.txid.toLowerCase()}:${u.vout}`, 'this page',
+        u.value >= 0 ? BigInt(u.value) : null, u.scriptPubKey.toLowerCase() || null));
+      const names = new Map();  // outpoint -> "input N (outpoint)"
+      for (const psbt of psbts) {
+        psbt.txInputs.forEach((txIn, i) => {
+          const inp = psbt.data.inputs[i];
+          const txid = Buffer.from(txIn.hash).reverse().toString('hex');
+          const outpoint = `${txid}:${txIn.index}`;
+          if (!names.has(outpoint)) names.set(outpoint, `input ${i} (${outpoint})`);
+          const addOut = (from, o) =>
+            add(outpoint, from, BigInt(o.value), Buffer.from(o.script).toString('hex'));
+          if (inp.witnessUtxo) addOut('the PSBT (witnessUtxo)', inp.witnessUtxo);
+          if (inp.nonWitnessUtxo) {
+            let out = null;
+            try {
+              const prev = bitcoin.Transaction.fromBuffer(Buffer.from(inp.nonWitnessUtxo));
+              if (prev.getId() === txid) out = prev.outs[txIn.index];
+            } catch (e) { /* unreadable: nothing known from it */ }
+            if (out) addOut('the previous transaction in the PSBT', out);
+          }
+        });
+      }
+      const lines = [];
+      names.forEach((name, outpoint) => {
+        for (const [field, what, unit] of [['value', 'amount', ' sats'], ['script', 'script', '']]) {
+          const have = (known.get(outpoint) || []).filter(k => k[field] !== null);
+          const other = have.find(k => k[field] !== have[0][field]);
+          if (other) {
+            lines.push(`${name}: the ${what} is ${have[0][field]}${unit} according to ${have[0].from}, ` +
+              `but ${other[field]}${unit} according to ${other.from}`);
+          }
+        }
+      });
+      if (!lines.length) return null;
+      return `${lines.join('\n')}\n\nNothing was signed. A wrong amount can hide a much larger fee. ` +
+        'Check these coins in a block explorer or your wallet, then create the PSBT again.';
     }
 
     // "Total in / total out / fee" of a PSBT not built here. Each input amount
@@ -3685,7 +3736,10 @@
       // the form now belongs to a new page. Stop without a word; going on would
       // create, or even sign, a transaction nobody asked for.
       const session = pageSession;
+      let kept = false;  // this click has replaced lastPsbt
       try {
+        // Both waits come before the form is read. Everything after them is
+        // synchronous, so the form cannot change under a Create in progress.
         // Attempt to fetch any missing raw transactions for nonWitnessUtxo.
         // Offline build: no network to fetch from -- legacy (P2PKH/nested)
         // inputs that need nonWitnessUtxo must already carry it (e.g. a PSBT
@@ -3694,6 +3748,8 @@
           await fetchAllNonWitnessUtxos().catch(() => {});
           if (pageSession !== session) return;
         }
+        await refreshTipHeightIfStale();
+        if (pageSession !== session) return;
 
         const utxoRows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
         const utxos = gatherInputs();
@@ -3746,8 +3802,6 @@
         const fee = totalIn - totalOut;
         if (fee < 0) return alert('Outputs exceed inputs! Reduce output amounts.');
 
-        await refreshTipHeightIfStale();
-        if (pageSession !== session) return;
         const lt = validateLocktime();
         if (lt.error) return alert(lt.error);
         if (locktimeIsFuture(lt.value)) {
@@ -3758,12 +3812,14 @@
         }
 
         const psbt = createPsbtFromInputs(utxos, outputs, 0, '', lt.value);
+        // A typed amount can contradict the previous transaction just fetched.
+        const prevoutErr = checkPrevoutsAgree(psbt);
+        if (prevoutErr) throw new Error(prevoutErr);
         document.getElementById('feeCalc').textContent = `Transaction fee: ${fee} sats`;
 
+        kept = true;
         lastPsbt = psbt;
         freezeIntentFromPsbt(psbt);
-        // From the values just built in, not the form: it may have been edited
-        // while the chain tip was being fetched.
         createdForm = formState(utxos, outputs, lt);
 
         // WIF inline signing mode
@@ -3842,6 +3898,17 @@
           }
         }
       } catch (e) {
+        if (kept) {
+          // Drop the failed PSBT and its intent. An earlier finalized
+          // transaction goes too: its own intent is already gone, so Broadcast
+          // could no longer check it.
+          lastPsbt = null;
+          finalPsbt = null;
+          finalTxHex = null;
+          clearIntent();
+          hidePsbtResult();
+          document.getElementById('wifSignResult').style.display = 'none';
+        }
         alert('Error creating PSBT: ' + e.message);
       }
     };
@@ -3935,11 +4002,14 @@
           const uploadErr = checkPsbtFinalizedInputs(psbt) || checkPsbtSighashes(psbt);
           if (uploadErr) throw new Error(uploadErr);
         }
+        // All uploads together: combine() also keeps only one of two amounts.
+        const uploadsErr = checkPrevoutsAgree(...psbtArray);
+        if (uploadsErr) throw new Error(uploadsErr);
         const combined = psbtArray[0];
         for (let i = 1; i < psbtArray.length; i++) {
           combined.combine(psbtArray[i]);
         }
-        const combinedErr = checkPsbtSighashes(combined);
+        const combinedErr = checkPsbtSighashes(combined) || checkPrevoutsAgree(combined);
         if (combinedErr) throw new Error(combinedErr);
 
         // H4: verify the combined PSBT against Create intent BEFORE any WIF
@@ -4077,10 +4147,10 @@
       const session = pageSession;
       const sentTxid = bitcoin.Transaction.fromHex(finalTxHex).getId();
       const tellLate = (outcome) =>
-        alert('The transaction sent before the page was reset or the network changed ' + outcome);
+        alert(`TXID:\n${sentTxid}\n\nThe transaction sent before the page was reset or the network changed ${outcome}`);
       const unknownOutcome = (reason) =>
-        `may or may not have been broadcast: its outcome is unknown.\n\n${reason}\n\n` +
-        `Look up this TXID before spending the same coins again:\n${sentTxid}`;
+        'may or may not have been broadcast: its outcome is unknown. ' +
+        `Look up its TXID before spending the same coins again.\n\n${reason}`;
 
       try {
         const response = await fetch(broadcastUrl, {
@@ -4091,14 +4161,18 @@
 
         const body = (await response.text()).trim();
 
+        const isTxid = /^[0-9a-fA-F]{64}$/.test(body);
+        // The id is fixed by what was sent. Another one means the answer is
+        // not about our transaction, whatever the status says.
+        const otherTxid = isTxid && body.toLowerCase() !== sentTxid
+          ? `The node answered with the TXID of another transaction: ${body}` : '';
+
         if (pageSession !== session) {
-          if (!response.ok) {
-            return tellLate(`was REJECTED (HTTP ${response.status}):\n\n${body}\n\nTXID:\n${sentTxid}`);
-          }
-          if (!/^[0-9a-fA-F]{64}$/.test(body)) {
-            return tellLate(unknownOutcome(`The node did not return a TXID. It said: ${body}`));
-          }
-          return tellLate(`was broadcast.\n\nTXID:\n${body}`);
+          const said = body.length > 300 ? body.slice(0, 300) + '…' : body;
+          if (!response.ok) return tellLate(`was REJECTED (HTTP ${response.status}):\n\n${said}`);
+          if (!isTxid) return tellLate(unknownOutcome(`The node did not return a TXID. It said: ${said}`));
+          if (otherTxid) return tellLate(unknownOutcome(otherTxid));
+          return tellLate('was broadcast.');
         }
 
         // A rejected broadcast still returns a body -- mempool.space answers
@@ -4112,13 +4186,19 @@
           return alert(`Broadcast rejected by the node (HTTP ${response.status}):\n\n${body}`);
         }
 
-        if (!/^[0-9a-fA-F]{64}$/.test(body)) {
+        if (!isTxid) {
           document.getElementById('broadcastResult').innerText =
             `Broadcast returned an unexpected response:\n${body}`;
           return alert(`Broadcast did not return a TXID. The node said:\n\n${body}`);
         }
 
-        document.getElementById('broadcastResult').innerText = "Broadcasted TXID:\n" + body;
+        if (otherTxid) {  // the keys and the intent stay
+          const msg = `TXID:\n${sentTxid}\n\nThis transaction ${unknownOutcome(otherTxid)}`;
+          document.getElementById('broadcastResult').innerText = msg;
+          return alert(msg);
+        }
+
+        document.getElementById('broadcastResult').innerText = "Broadcasted TXID:\n" + sentTxid;
         // Drop keys only after a successful broadcast.
         document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
           clearRowWif(row);
@@ -4536,19 +4616,25 @@
     });
 
     document.getElementById('network').addEventListener('change', (e) => {
+      // detectServer() always announces its network after load, also when it is
+      // the one already selected. That cancels and clears nothing; it only
+      // (re)loads the fees and height below.
+      const changed = e.target.value !== previousNetwork;
       const hasUtxos = document.querySelectorAll('#utxoContainer [data-utxo]').length > 0;
       const hasPsbt = !!lastPsbt || !!finalPsbt || !!finalTxHex;
-      if (hasUtxos || hasPsbt) {
+      if (changed && (hasUtxos || hasPsbt)) {
         if (!confirm('Switching networks will clear all inputs, outputs, and PSBTs. Continue?')) {
           e.target.value = previousNetwork;
           return;
         }
         resetAll();
       }
-      previousNetwork = e.target.value;
-      pageSession++;  // running lookups belong to the old network
-      clearHdOrigins();  // derived addresses belong to one network
-      rawTxCache.clear();
+      if (changed) {
+        previousNetwork = e.target.value;
+        pageSession++;  // running lookups belong to the old network
+        clearHdOrigins();  // derived addresses belong to one network
+        rawTxCache.clear();
+      }
       refreshAllScriptLabels();
       loadBackendForNetwork();
       fetchFeeRates().catch(() => {});
@@ -4693,6 +4779,7 @@
         outputOriginFields, knownOriginFor, setHdFingerprint, clearHdOrigins, gatherInputs,
         // Sighash policy
         sighashName, isStrictDerSignature, checkPsbtSighashes, checkFinalTxSighashes, checkFinalTx,
+        checkPrevoutsAgree, foreignPsbtTotals,
         // Form changed after Create
         formChangedSinceCreate, confirmIfFormChanged,
         get createdForm() { return createdForm; },

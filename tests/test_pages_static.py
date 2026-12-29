@@ -23,6 +23,7 @@ import urllib.parse
 from playwright.sync_api import sync_playwright
 
 from _suite_exit import finish as suite_finish
+from _txid import txid_of
 
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_TEST_DIR)
@@ -148,7 +149,7 @@ def install_api_mocks(page):
             route.fulfill(status=404, body="not found")
             return
         if url.rstrip("/").endswith("/tx") and route.request.method == "POST":
-            route.fulfill(status=200, content_type="text/plain", body="bb" * 32)
+            route.fulfill(status=200, content_type="text/plain", body=txid_of(route.request.post_data))
             return
         route.continue_()
 
@@ -436,7 +437,7 @@ def main():
             )
             test(
                 "mocked broadcast reports a TXID",
-                "Broadcasted TXID" in broadcast_txt or len(broadcast_txt) >= 64,
+                broadcast_txt.startswith("Broadcasted TXID"),
                 f"got {broadcast_txt[:120]!r}",
             )
 
