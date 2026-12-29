@@ -138,6 +138,81 @@ def main():
             )
             test("manual WIF entry does not set data-wif", r2["attr"] in (None, ""))
             test("manual WIF entry stored in getRowWif", r2["matches"] is True, f"{r2}")
+            cleared = page.evaluate(
+                """() => {
+                  const row = document.querySelector('#utxoContainer [data-utxo]');
+                  const clearBtn = row.querySelector('.wif-clear');
+                  const input = row.querySelector('.wif-key');
+                  return {
+                    hasClear: !!clearBtn,
+                    inputType: input ? input.type : null,
+                    before: window._fn.getRowWif(row),
+                  };
+                }"""
+            )
+            test("manual WIF field is type=password", cleared.get("inputType") == "password", f"{cleared}")
+            test("Clear key control exists after accept", cleared.get("hasClear") is True, f"{cleared}")
+            page.evaluate(
+                """() => {
+                  const row = document.querySelector('#utxoContainer [data-utxo]');
+                  row.querySelector('.wif-clear').click();
+                }"""
+            )
+            after = page.evaluate(
+                """() => {
+                  const row = document.querySelector('#utxoContainer [data-utxo]');
+                  return {
+                    wif: window._fn.getRowWif(row),
+                    hasMarker: row.hasAttribute('data-has-wif'),
+                    toggle: (row.querySelector('.wif-toggle') || {}).textContent || '',
+                  };
+                }"""
+            )
+            test("Clear key removes WeakMap WIF", after.get("wif") in ("", None), f"{after}")
+            test("Clear key removes data-has-wif marker", after.get("hasMarker") is False, f"{after}")
+            test(
+                "Clear key drops accepted checkmark in toggle",
+                "\u2714" not in after.get("toggle", ""),
+                f"{after}",
+            )
+            app_src_h2 = open(os.path.join(_ROOT, "app.js"), encoding="utf-8").read()
+            test(
+                "create path keeps WIFs until broadcast (re-sign friendly)",
+                "Keep WIFs until broadcast" in app_src_h2 or "adjust fee and re-sign" in app_src_h2,
+            )
+            refuse = page.evaluate(
+                """() => {
+                  const net = window._fn.getSelectedNetwork();
+                  const good = window._ECPair.makeRandom({ network: net });
+                  const bad = window._ECPair.makeRandom({ network: net });
+                  const xonly = window._fn.toXOnly(window._Buffer.from(good.publicKey));
+                  const p2tr = window._bitcoin.payments.p2tr({ internalPubkey: xonly, network: net });
+                  const spk = window._Buffer.from(p2tr.output).toString('hex');
+                  const utxos = [{
+                    txid: 'cd'.repeat(32), vout: 0, value: 100000, scriptPubKey: spk,
+                  }];
+                  const dest = window._bitcoin.payments.p2wpkh({
+                    pubkey: window._Buffer.from(window._ECPair.makeRandom({network:net}).publicKey),
+                    network: net }).address;
+                  const psbt = window._fn.createPsbtFromInputs(
+                    utxos, [{ address: dest, value: 90000 }], 0, '');
+                  let threw = false, msg = '';
+                  try {
+                    window._fn.signInputWithWif(psbt, 0, bad.toWIF(), net);
+                  } catch (e) {
+                    threw = true; msg = String(e.message || e);
+                  }
+                  return {
+                    missingInternal: !psbt.data.inputs[0].tapInternalKey,
+                    threw, msg,
+                  };
+                }"""
+            )
+            test(
+                "signing without tapInternalKey refuses WIF that does not match script",
+                refuse.get("threw") is True and "correspond" in refuse.get("msg", "").lower(),
+                f"{refuse}",
+            )
 
             # ----------------------------------------------------------
             section("M7. HTML escaping / no raw interpolation XSS sink")
@@ -156,6 +231,25 @@ def main():
                 "() => document.querySelector('#utxoContainer img[src=\"x\"]') !== null"
             )
             test("addFetchedInput does not inject HTML from address", xss == 0 and img is False)
+            xss2 = page.evaluate(
+                """() => {
+                  window.__xss2 = 0;
+                  document.getElementById('utxoContainer').innerHTML = '';
+                  window._fn.addInput(null, '"><img src=x onerror=window.__xss2=1>', 0, 1,
+                    '0014' + 'aa'.repeat(20));
+                  return {
+                    xssFired: !!window.__xss2,
+                    hasImg: !!document.querySelector('#utxoContainer img'),
+                    escapeFn: typeof window._fn.escapeHtml === 'function',
+                  };
+                }"""
+            )
+            test("escapeHtml helper is available", xss2.get("escapeFn") is True)
+            test(
+                "addInput does not inject HTML from txid",
+                xss2.get("hasImg") is False and xss2.get("xssFired") is False,
+                f"{xss2}",
+            )
 
             # ----------------------------------------------------------
             section("H4. Intent integrity on combine / foreign raw tx")
@@ -228,6 +322,67 @@ def main():
                 "raw tx without session intent prompts confirmation of destinations",
                 any(k in joined.lower() for k in ("confirm", "destination", "output", "amount", "verify")),
                 f"dialogs={dialogs!r}",
+            )
+
+            # Undecodable hex must be rejected (no blind confirmation).
+            dialogs.clear()
+            rejected = page.evaluate(
+                """() => window._fn.acceptFinalTxHex('deadbeef', { fromScan: true })"""
+            )
+            page.wait_for_timeout(200)
+            joined = "\n".join(dialogs).lower()
+            test("undecodable hex is rejected", rejected is False)
+            test(
+                "undecodable hex alert mentions decode (no blind continue)",
+                "decode" in joined or "could not" in joined,
+                f"dialogs={dialogs!r}",
+            )
+            test(
+                "undecodable hex does not offer blind continue",
+                "trust this qr" not in joined and "hex prefix" not in joined,
+                f"dialogs={dialogs!r}",
+            )
+
+            # Full intent: input substitution (same outs, different inputs) must fail.
+            page.evaluate(
+                """() => {
+                  const net = window._fn.getSelectedNetwork();
+                  const kp = window._ECPair.fromWIF(
+                    'cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN8rFTv2sfUK', net);
+                  const other = window._ECPair.makeRandom({ network: net });
+                  const p2w = window._bitcoin.payments.p2wpkh({
+                    pubkey: window._Buffer.from(kp.publicKey), network: net });
+                  const dest = window._bitcoin.payments.p2wpkh({
+                    pubkey: window._Buffer.from(other.publicKey), network: net }).address;
+                  const spk = window._Buffer.from(p2w.output).toString('hex');
+                  const utxos = [{ txid: 'aa'.repeat(32), vout: 0, value: 100000, scriptPubKey: spk, wif: kp.toWIF() }];
+                  const psbt = window._fn.createPsbtFromInputs(utxos, [{ address: dest, value: 90000 }], 0, '');
+                  window._fn.freezeIntentFromPsbt(psbt);
+                  // Same outputs, different input outpoint → fee/input theft vector
+                  const alt = window._fn.createPsbtFromInputs(
+                    [{ txid: 'bb'.repeat(32), vout: 1, value: 100000, scriptPubKey: spk, wif: kp.toWIF() }],
+                    [{ address: dest, value: 90000 }], 0, '');
+                  window.__altPsbtHex = alt.toHex();
+                  window.__snap = window._fn.intentSnapshot;
+                }"""
+            )
+            inp_mismatch = page.evaluate(
+                "() => window._fn.assertMatchesIntent(window.__altPsbtHex)"
+            )
+            test(
+                "assertMatchesIntent rejects input outpoint substitution",
+                inp_mismatch and inp_mismatch.get("ok") is False,
+                f"got {inp_mismatch!r}",
+            )
+            snap = page.evaluate("() => window.__snap")
+            test(
+                "intent snapshot includes inputs, version, locktime",
+                isinstance(snap, dict)
+                and "inputs" in snap
+                and "version" in snap
+                and "locktime" in snap
+                and "outs" in snap,
+                f"got {snap!r}",
             )
 
             # ----------------------------------------------------------
@@ -318,19 +473,70 @@ def main():
                   const b0 = bare.data.outputs[0];
                   const bareClean = !(b0.tapBip32Derivation && b0.tapBip32Derivation.length)
                     && !(b0.bip32Derivation && b0.bip32Derivation.length);
+                  const outInternal = o0.tapInternalKey
+                    ? window._Buffer.from(o0.tapInternalKey).toString('hex') : null;
+                  const expectedInternal = window._Buffer.from(xonly).toString('hex');
+                  // Wrong pubkey must not attach anything
+                  const wrong = window._fn.createPsbtFromInputs(utxos, [{
+                    address: p2tr.address, value: 90000,
+                    xfp: 'aabbccdd', derivationPath: changePath,
+                    pubkey: window._Buffer.from(window._ECPair.makeRandom({network:net}).publicKey).toString('hex'),
+                  }], 0, '');
+                  const w0 = wrong.data.outputs[0];
+                  const wrongBare = !(w0.tapBip32Derivation && w0.tapBip32Derivation.length)
+                    && !w0.tapInternalKey;
                   return {
                     hasTap, hasLegacy, bareClean,
                     path: hasTap ? o0.tapBip32Derivation[0].path : null,
+                    hasOutInternal: !!outInternal,
+                    outInternalMatches: outInternal === expectedInternal,
+                    wrongBare,
                   };
                 }"""
             )
             test("known output derivation attached as tapBip32Derivation", out["hasTap"] is True, f"{out}")
+            test("taproot output also carries tapInternalKey", out["hasOutInternal"] is True, f"{out}")
+            test("output tapInternalKey is untweaked internal", out["outInternalMatches"] is True, f"{out}")
             test("output path matches provided change path", out["path"] == "m/86'/1'/0'/1/3", f"{out}")
             test("output without known derivation stays bare (no fabrication)", out["bareClean"] is True)
+            test("mismatched output pubkey attaches nothing", out["wrongBare"] is True, f"{out}")
 
             # ----------------------------------------------------------
-            section("M6. Backend trust documentation present")
+            section("M6. Prev-tx hash check + UTXO shape validation + trust docs")
             # ----------------------------------------------------------
+            m6 = page.evaluate(
+                """() => {
+                  const v = window._fn.validateUtxoShape;
+                  let bad = null;
+                  try { v({ txid: 'zz', vout: 0, value: 1 }); } catch (e) { bad = String(e.message||e); }
+                  let good = null;
+                  try {
+                    good = v({ txid: 'ab'.repeat(32), vout: 1, value: 12345 });
+                  } catch (e) { good = { err: String(e.message||e) }; }
+                  const src = String(window._fn.fetchRawTx);
+                  return {
+                    badMsg: bad,
+                    goodOk: good && good.txid === 'ab'.repeat(32) && good.vout === 1 && good.value === 12345,
+                    fetchChecksHash: src.includes('hash mismatch') || src.includes('getId'),
+                  };
+                }"""
+            )
+            test(
+                "validateUtxoShape rejects invalid txid",
+                m6.get("badMsg") and "txid" in m6["badMsg"].lower(),
+                f"{m6}",
+            )
+            test("validateUtxoShape accepts well-formed UTXO", m6.get("goodOk") is True, f"{m6}")
+            test(
+                "fetchRawTx verifies previous-tx hash against requested txid",
+                m6.get("fetchChecksHash") is True,
+                f"{m6}",
+            )
+            app_m6 = open(os.path.join(_ROOT, "app.js"), encoding="utf-8").read()
+            test(
+                "fetchRawTx compares parsed.getId() to requested txid",
+                "parsed.getId()" in app_m6 and "Previous-tx hash mismatch" in app_m6,
+            )
             readme = open(os.path.join(_ROOT, "README.md"), encoding="utf-8").read().lower()
             test(
                 "README documents explorer/backend trust / privacy threat model",

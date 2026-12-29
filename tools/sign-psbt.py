@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Sign a PSBT file with a WIF private key.
 
-Usage:
-    DUSTPAN_WIF='c...' python3 tools/sign-psbt.py <psbt-file>
-    python3 tools/sign-psbt.py <psbt-file> --wif-file /path/to/key.wif
+Usage (interactive — preferred for people):
+    python3 tools/sign-psbt.py <psbt-file>
+    # prompts for WIF with hidden input (not stored in shell history)
 
-The WIF is never taken from argv (process lists / shell history). Prefer the
-DUSTPAN_WIF environment variable, or --wif-file, or an interactive prompt.
+Automation:
+    python3 tools/sign-psbt.py <psbt-file> --wif-file /path/to/key.wif
+    # or export DUSTPAN_WIF in the environment of a trusted runner
+    # (do NOT put DUSTPAN_WIF='…' on the shell command line — that lands in history)
+
+The WIF is never taken from argv (process lists / shell history).
 
 Outputs: <psbt-file>-signed.psbt in the same directory.
 Requires: pip install embit
@@ -53,14 +57,18 @@ def main():
                     "(WIF from DUSTPAN_WIF, --wif-file, or prompt — never argv).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Examples:\n"
-               "  DUSTPAN_WIF='c...' python3 tools/sign-psbt.py unsigned.psbt\n"
-               "  python3 tools/sign-psbt.py unsigned.psbt --wif-file ./key.wif\n",
+               "  python3 tools/sign-psbt.py unsigned.psbt\n"
+               "      # interactive: hidden WIF prompt (preferred for people)\n"
+               "  python3 tools/sign-psbt.py unsigned.psbt --wif-file ./key.wif\n"
+               "      # automation: WIF from a file\n"
+               "  export DUSTPAN_WIF=...   # then: python3 tools/sign-psbt.py unsigned.psbt\n"
+               "      # automation: env var already set (not on the same argv line)\n",
     )
     parser.add_argument("psbt_file", help="Path to the unsigned PSBT file")
     parser.add_argument(
         "--wif-file",
         metavar="PATH",
-        help="Read the WIF from this file (single line). Preferred over a prompt.",
+        help="Read the WIF from this file (single line). Prefer for automation; people should use the hidden prompt.",
     )
     args = parser.parse_args()
 

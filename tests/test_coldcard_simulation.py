@@ -39,6 +39,7 @@ import sys
 import tempfile
 import time
 import traceback
+import shutil
 from urllib.request import urlopen, Request
 from urllib.error import URLError
 

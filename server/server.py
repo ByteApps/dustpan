@@ -100,6 +100,27 @@ def _cors_origin_for_request(handler):
     return f"http://{_bind_host}:{_listen_port}"
 
 
+def _origin_is_local(origin: str) -> bool:
+    if not origin:
+        return True  # same-origin / non-browser clients omit Origin
+    try:
+        u = urlparse(origin)
+    except Exception:
+        return False
+    return bool(u.scheme in ("http", "https") and u.hostname in ("127.0.0.1", "localhost"))
+
+
+def _host_header_ok(handler) -> bool:
+    """When bound to loopback, reject unexpected Host headers."""
+    if _bind_host not in ("127.0.0.1", "localhost", "::1"):
+        return True
+    host = (handler.headers.get("Host") or "").strip().lower()
+    if not host:
+        return False
+    hostname = host.split(":")[0]
+    return hostname in ("127.0.0.1", "localhost", "[::1]", "::1")
+
+
 def _static_path_allowed(url_path):
     """Allowlist check for static GETs. url_path is the URL path (no query)."""
     raw = unquote(url_path.split("?", 1)[0])
@@ -588,6 +609,13 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
 
     def do_OPTIONS(self):
         # Preflight for browser tools hitting the API from another loopback port.
+        if not _host_header_ok(self):
+            self.send_error(400, "Invalid Host")
+            return
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and not _origin_is_local(origin):
+            self.send_error(403, "Foreign origin")
+            return
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", _cors_origin_for_request(self))
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -596,7 +624,30 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def do_HEAD(self):
+        # SimpleHTTPRequestHandler.do_HEAD bypasses do_GET; enforce the same
+        # allowlist / Host checks as GET for static paths.
+        if not _host_header_ok(self):
+            self.send_error(400, "Invalid Host")
+            return
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path.startswith("/api/"):
+            # No body for HEAD on API; still require Host.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if not _static_path_allowed(path):
+            self.send_error(404, "Not found")
+            return
+        super().do_HEAD()
+
     def do_GET(self):
+        if not _host_header_ok(self):
+            self._send_json({"error": "Invalid Host"}, 400)
+            return
         parsed = urlparse(self.path)
         path = parsed.path
 
@@ -619,6 +670,13 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
             super().do_GET()
 
     def do_POST(self):
+        if not _host_header_ok(self):
+            self._send_json({"error": "Invalid Host"}, 400)
+            return
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and not _origin_is_local(origin):
+            self._send_json({"error": "Foreign origin"}, 403)
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         content_length = int(self.headers.get("Content-Length", 0))
@@ -917,19 +975,34 @@ if __name__ == "__main__":
                              "path (macOS: ~/Library/Application Support/Bitcoin, "
                              "Linux: ~/.bitcoin; regtest/testnet4 subdirs)")
     parser.add_argument("--rpcuser", default=None, help="--connect only")
-    parser.add_argument("--rpcpassword", default=None, help="--connect only")
+    parser.add_argument("--rpcpassword", default=None,
+                        help="--connect only; prefer --rpccookie or env "
+                             "DUSTPAN_RPCPASSWORD / BITCOIN_RPC_PASSWORD so the "
+                             "secret is not on argv")
     parser.add_argument("--lan", action="store_true",
                         help="bind 0.0.0.0 instead of 127.0.0.1 (exposes the "
                              "server on all interfaces; default is localhost-only)")
     args = parser.parse_args()
 
+    # Prefer env over argv for the RPC password (process-list hygiene).
+    rpcpassword = args.rpcpassword
+    if not rpcpassword:
+        rpcpassword = (os.environ.get("DUSTPAN_RPCPASSWORD")
+                       or os.environ.get("BITCOIN_RPC_PASSWORD")
+                       or None)
+    rpcuser = args.rpcuser or os.environ.get("DUSTPAN_RPCUSER") or os.environ.get("BITCOIN_RPC_USER")
+
     if args.regtest and args.connect is not None:
         parser.error("--regtest and --connect are mutually exclusive")
-    if args.connect is None and (args.chain or args.rpccookie or args.rpcuser or args.rpcpassword):
+    if args.connect is None and (args.chain or args.rpccookie or args.rpcuser or args.rpcpassword
+                                 or os.environ.get("DUSTPAN_RPCPASSWORD")
+                                 or os.environ.get("BITCOIN_RPC_PASSWORD")):
         parser.error("--chain/--rpccookie/--rpcuser/--rpcpassword require --connect")
-    if bool(args.rpcuser) != bool(args.rpcpassword):
-        parser.error("--rpcuser and --rpcpassword must be given together")
+    if bool(rpcuser) != bool(rpcpassword):
+        parser.error("--rpcuser and --rpcpassword (or DUSTPAN_RPCUSER / "
+                     "DUSTPAN_RPCPASSWORD) must be given together; prefer "
+                     "--rpccookie when possible")
 
     run_server(args.port, regtest=args.regtest, connect_value=args.connect,
               chain=args.chain, rpccookie=args.rpccookie,
-              rpcuser=args.rpcuser, rpcpassword=args.rpcpassword, lan=args.lan)
+              rpcuser=rpcuser, rpcpassword=rpcpassword, lan=args.lan)

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Production GitHub Pages mode: static hosting under /dustpan/ with no server.py.
 
+Runs without window.__TEST_MODE__ (so window._fn is absent) and under a
+non-localhost hostname, matching what users get on GitHub Pages.
 Mocks blockchain API responses so the SPA can fetch UTXOs without a real backend.
 """
 
@@ -11,6 +13,7 @@ import json
 import os
 import socket
 import sys
+import tempfile
 import threading
 import traceback
 import urllib.parse
@@ -72,9 +75,6 @@ class PagesStaticHandler(http.server.SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
-        # Mock esplora/mempool endpoints the SPA may hit (same-origin rewrite
-        # is not used on Pages; browser goes to mempool.space). For this test
-        # we intercept via page.route in Playwright — static files only here.
         if path.startswith("/dustpan/"):
             rel = path[len("/dustpan/") :] or "index.html"
             self.path = "/" + rel
@@ -107,7 +107,6 @@ def install_api_mocks(page):
     def handle(route):
         url = route.request.url
         if "/address/" in url and url.endswith("/utxo"):
-            # Distinct outpoints per address fetch (WIF sweep hits P2WPKH + P2TR).
             i = _mock_utxo_n["n"]
             _mock_utxo_n["n"] += 1
             body = [{
@@ -125,7 +124,6 @@ def install_api_mocks(page):
             route.fulfill(status=200, content_type="text/plain", body="900000")
             return
         if "/tx/" in url and url.endswith("/hex"):
-            # Minimal fake prev tx hex — not needed for native segwit witnessUtxo path
             route.fulfill(status=404, body="not found")
             return
         if url.rstrip("/").endswith("/tx") and route.request.method == "POST":
@@ -136,57 +134,97 @@ def install_api_mocks(page):
     page.route("**/*", handle)
 
 
+def wait_app_ready(page, timeout=20000):
+    """Production build does not expose window._fn / _bitcoin — wait for vendor + UI."""
+    page.wait_for_function(
+        "() => !!(window.__vendor && window.__vendor.bitcoin "
+        "&& document.getElementById('createPsbt'))",
+        timeout=timeout,
+    )
+
+
 def main():
     global _fail
     port = free_port()
     os.chdir(_ROOT)
     httpd = start_server(port)
-    base = f"http://127.0.0.1:{port}/dustpan/"
-    print(f"Pages-static server at {base}")
+    # Production-like hostname (not localhost) via Chromium host resolver rules.
+    host = "dustpan.pages.test"
+    base = f"http://{host}:{port}/dustpan/"
+    print(f"Pages-static server at {base} (mapped to 127.0.0.1)")
+
+    page_errors = []
+    csp_violations = []
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            browser = p.chromium.launch(
+                headless=True,
+                args=[f"--host-resolver-rules=MAP {host} 127.0.0.1"],
+            )
             context = browser.new_context()
             page = context.new_page()
-            page.add_init_script("window.__TEST_MODE__ = true;")
+            # Production behavior: do NOT set window.__TEST_MODE__.
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.on(
+                "console",
+                lambda msg: csp_violations.append(msg.text)
+                if msg.type == "error" and "Content Security Policy" in (msg.text or "")
+                else None,
+            )
+            dialogs = []
+            page.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
             install_api_mocks(page)
 
-            section("GitHub Pages subpath /dustpan/")
+            section("GitHub Pages production-like /dustpan/ (non-localhost, no __TEST_MODE__)")
             page.goto(base + "index.html", wait_until="domcontentloaded")
-            page.wait_for_function("() => window._fn !== undefined", timeout=20000)
+            wait_app_ready(page)
 
             test(
                 "page title loads under /dustpan/",
                 "Dustpan" in (page.title() or ""),
                 f"title={page.title()!r}",
             )
-            # Relative assets
-            app_ok = page.evaluate(
-                "() => typeof window._fn.createPsbtFromInputs === 'function'"
+            test(
+                "__TEST_MODE__ is not set (production path)",
+                page.evaluate("() => window.__TEST_MODE__ !== true") is True,
             )
-            test("app.js loaded (relative script src)", app_ok is True)
-            vendor_ok = page.evaluate("() => !!(window.__vendor && window._bitcoin)")
+            test(
+                "window._fn is absent without __TEST_MODE__",
+                page.evaluate("() => window._fn === undefined") is True,
+            )
+            hostname = page.evaluate("() => location.hostname")
+            test(
+                "page hostname is non-localhost",
+                hostname not in ("127.0.0.1", "localhost"),
+                f"got {hostname!r}",
+            )
+            vendor_ok = page.evaluate(
+                "() => !!(window.__vendor && window.__vendor.bitcoin && window.__vendor.Buffer)"
+            )
             test("vendor/deps.js loaded under subpath", vendor_ok is True)
+            create_btn = page.evaluate("() => !!document.getElementById('createPsbt')")
+            test("app UI wired (create button present)", create_btn is True)
 
-            # Production detection: not localhost API health under /dustpan/api
-            # The SPA probes /api/health at origin root — which 404s here — so
-            # on non-localhost it would pick mainnet. We are on 127.0.0.1 so it
-            # may pick testnet4. Either way the page must work.
+            # Production defaults to mainnet off localhost; force testnet for WIF fixture.
+            page.select_option("#network", "testnet")
+            page.wait_for_timeout(300)
+
             net = page.evaluate("() => document.getElementById('network').value")
-            test("network select is populated", net in ("mainnet", "testnet", "regtest"), f"got {net}")
+            test("network select is testnet for fixture WIF", net == "testnet", f"got {net}")
 
-            # Force testnet for the mocked WIF sweep
-            page.evaluate("() => { document.getElementById('network').value = 'testnet'; window._fn.updateTipAddress(); }")
-
-            section("Mocked UTXO fetch + create flow (no server.py)")
+            section("Create → WIF sign → mocked broadcast")
             page.fill("#fetchAddress", TESTNET_WIF)
             page.click("#fetchUtxosBtn")
-            page.wait_for_timeout(1500)
-            n_utxo = page.evaluate("() => document.querySelectorAll('#utxoContainer [data-utxo]').length")
+            page.wait_for_function(
+                "() => document.querySelectorAll('#utxoContainer [data-utxo]').length >= 1",
+                timeout=15000,
+            )
+            n_utxo = page.evaluate(
+                "() => document.querySelectorAll('#utxoContainer [data-utxo]').length"
+            )
             test("mocked fetch adds UTXO row(s)", n_utxo >= 1, f"got {n_utxo}")
 
-            # WIF must not appear in DOM attributes (H2) — soft assert here too
             leaked = page.evaluate(
                 """() => {
                   const rows = [...document.querySelectorAll('[data-utxo]')];
@@ -195,33 +233,172 @@ def main():
             )
             test("fetched WIF is not stored in data-wif attribute", leaked is False)
 
-            # Destination + wipe
+            # Destination via UI: clear existing outputs, add one, wipe, fee.
             page.evaluate(
-                f"""() => {{
-                  document.getElementById('outputContainer').innerHTML = '';
-                  window._fn.addOutput(null, '{TESTNET_P2WPKH}', '');
-                  const row = document.querySelector('#outputContainer [data-output]');
-                  row.querySelector('.output-wipe').checked = true;
-                  window._fn.handleWipeToggle(row);
-                  document.getElementById('feeRate').value = '1';
-                  window._fn.updateFeeCalc();
-                }}"""
-            )
-            page.click("#createPsbt")
-            page.wait_for_timeout(1500)
-            # Either signed hex or unsigned PSBT depending on WIF presence
-            has_result = page.evaluate(
                 """() => {
-                  const hex = document.getElementById('wifSignedTxHex');
-                  const psbt = document.getElementById('psbtHex');
-                  const final = window._fn.finalTxHex;
-                  return !!(final || (hex && hex.textContent) || (psbt && psbt.textContent));
+                  document.getElementById('outputContainer').innerHTML = '';
                 }"""
             )
-            test("create produces a PSBT or finalized tx", has_result is True)
+            page.click("#addOutputButton")
+            page.wait_for_timeout(200)
+            page.fill("#outputContainer [data-output] .output-address", TESTNET_P2WPKH)
+            page.check("#outputContainer [data-output] .output-wipe")
+            # feeRate may be in a collapsed panel on production — set via DOM.
+            page.evaluate(
+                """() => {
+                  const fee = document.getElementById('feeRate');
+                  fee.value = '1';
+                  fee.dispatchEvent(new Event('input', { bubbles: true }));
+                }"""
+            )
+            page.click("#createPsbt")
+            page.wait_for_function(
+                """() => {
+                  const el = document.getElementById('wifSignedTxHex');
+                  const card = document.getElementById('cardBroadcast');
+                  return !!(el && el.textContent && el.textContent.trim().length > 20)
+                    || (card && !card.classList.contains('hidden'));
+                }""",
+                timeout=15000,
+            )
+            final_hex = page.evaluate(
+                "() => (document.getElementById('wifSignedTxHex') || {}).textContent || ''"
+            )
+            test("create+WIF sign produces finalized tx", len(final_hex.strip()) > 20,
+                 f"len={len(final_hex.strip())}")
+            on_broadcast = page.evaluate(
+                "() => !document.getElementById('cardBroadcast').classList.contains('hidden')"
+            )
+            test("broadcast card shown after WIF create", on_broadcast is True)
 
-            section("No dependency on server.py endpoints")
-            # Hitting /api/health under the pages host must not be required for create
+            page.click("#broadcastTx")
+            page.wait_for_function(
+                """() => {
+                  const t = (document.getElementById('broadcastResult') || {}).innerText || '';
+                  return t.includes('Broadcasted TXID') || /[0-9a-fA-F]{64}/.test(t);
+                }""",
+                timeout=10000,
+            )
+            broadcast_txt = page.evaluate(
+                "() => (document.getElementById('broadcastResult') || {}).innerText || ''"
+            )
+            test(
+                "mocked broadcast reports a TXID",
+                "Broadcasted TXID" in broadcast_txt or len(broadcast_txt) >= 64,
+                f"got {broadcast_txt[:120]!r}",
+            )
+
+            section("Combine path (unsigned PSBT → upload → finalize)")
+            # Fresh page: manual input + software override → unsigned PSBT, then
+            # re-enter WIF and upload the same PSBT for Combine.
+            page.goto(base + "index.html", wait_until="domcontentloaded")
+            wait_app_ready(page)
+            page.select_option("#network", "testnet")
+            page.wait_for_timeout(200)
+            page.check("#softwareSignerOverride")
+
+            # Derive scriptPubKey for the known testnet WIF via vendor libs
+            # (production does not expose window._bitcoin / _ECPair).
+            spk = page.evaluate(
+                """() => {
+                  const v = window.__vendor;
+                  const net = v.bitcoin.networks.testnet;
+                  const ECPair = v.ECPairFactory(v.ecc);
+                  const kp = ECPair.fromWIF(%r, net);
+                  const p2 = v.bitcoin.payments.p2wpkh({
+                    pubkey: v.Buffer.from(kp.publicKey), network: net });
+                  return v.Buffer.from(p2.output).toString('hex');
+                }""" % TESTNET_WIF
+            )
+            page.click("#addInputButton")
+            page.wait_for_timeout(200)
+            row = page.query_selector("#utxoContainer [data-utxo]")
+            inputs = row.query_selector_all("input")
+            # txid, vout, sats, scriptPubKey (order from addInput markup)
+            inputs[0].fill("aa" * 32)
+            inputs[1].fill("0")
+            inputs[2].fill("100000")
+            row.query_selector(".script-input").fill(spk)
+
+            page.evaluate("() => { document.getElementById('outputContainer').innerHTML = ''; }")
+            page.click("#addOutputButton")
+            page.fill("#outputContainer [data-output] .output-address", TESTNET_P2WPKH)
+            page.fill("#outputContainer [data-output] .output-value", "90000")
+            page.evaluate("() => { document.getElementById('feeRate').value = '1'; }")
+            page.click("#createPsbt")
+            page.wait_for_function(
+                """() => {
+                  const el = document.getElementById('psbtHex');
+                  return !!(el && el.textContent && el.textContent.trim().length > 40);
+                }""",
+                timeout=15000,
+            )
+            unsigned_hex = page.evaluate(
+                "() => (document.getElementById('psbtHex') || {}).textContent.trim()"
+            )
+            test("unsigned PSBT created for combine", len(unsigned_hex) > 40)
+
+            # Go to Broadcast while still unsigned (Next is visible only without full WIF).
+            page.click("#nextToSign")
+            page.wait_for_timeout(400)
+            on_bcast = page.evaluate(
+                "() => !document.getElementById('cardBroadcast').classList.contains('hidden')"
+            )
+            test("broadcast/combine card reachable without WIF", on_bcast is True)
+            combine_visible = page.evaluate(
+                "() => document.getElementById('combineSection').style.display !== 'none'"
+            )
+            test("combine section shown for non-WIF create", combine_visible is True)
+
+            # Sign the PSBT in the page with the WIF (simulates external/HW return),
+            # then upload the signed PSBT so Combine finalizes without needing row WIF
+            # (attaching WIF would flip the UI into WIF-only mode and hide Combine).
+            signed_hex = page.evaluate(
+                """(args) => {
+                  const v = window.__vendor;
+                  const net = v.bitcoin.networks.testnet;
+                  const ECPair = v.ECPairFactory(v.ecc);
+                  const kp = ECPair.fromWIF(args.wif, net);
+                  const psbt = v.bitcoin.Psbt.fromHex(args.hex, { network: net });
+                  psbt.signInput(0, kp);
+                  return v.Buffer.from(psbt.toBuffer()).toString('hex');
+                }""",
+                {"wif": TESTNET_WIF, "hex": unsigned_hex},
+            )
+            test("externally signed PSBT prepared for combine", len(signed_hex or "") > 40)
+
+            psbt_path = os.path.join(tempfile.gettempdir(), "dustpan-pages-combine.psbt")
+            with open(psbt_path, "wb") as tf:
+                tf.write(bytes.fromhex(signed_hex))
+            try:
+                page.set_input_files("#psbtFiles", psbt_path)
+                page.wait_for_function(
+                    "() => (document.getElementById('psbtList') || {}).innerText "
+                    "&& document.getElementById('psbtList').innerText.length > 5",
+                    timeout=10000,
+                )
+                dialogs.clear()
+                page.click("#combinePsbt")
+                page.wait_for_timeout(2000)
+            finally:
+                try:
+                    os.unlink(psbt_path)
+                except OSError:
+                    pass
+            combined = page.evaluate(
+                """() => {
+                  const c = (document.getElementById('combinedResult') || {}).innerText || '';
+                  return (c || '').trim();
+                }"""
+            )
+            test(
+                "combine produces finalized hex",
+                len(combined) > 40 and not combined.lower().startswith("70736274ff"),
+                f"len={len(combined)} head={combined[:24]!r} dialogs={dialogs[:2]!r}",
+            )
+
+            section("No CSP violations / page errors; no server.py API")
+            # Probe while still on the main app (donate.html uses connect-src 'none').
             st = page.evaluate(
                 """async () => {
                   try {
@@ -235,6 +412,28 @@ def main():
                 st in (-1, 404),
                 f"status={st}",
             )
+            # Ignore CSP noise from the deliberate /api/health probe above.
+            real_csp = [c for c in csp_violations if "/api/health" not in c]
+            test("no pageerror events", len(page_errors) == 0, f"{page_errors[:3]}")
+            test(
+                "no CSP violation console errors during user flows",
+                len(real_csp) == 0,
+                f"{real_csp[:3]}",
+            )
+
+            section("Donation page")
+            page.goto(base + "donate.html", wait_until="domcontentloaded")
+            page.wait_for_timeout(500)
+            donate_addr = page.evaluate(
+                "() => ((document.getElementById('addressDisplay') || {}).textContent || '').trim()"
+            )
+            test(
+                "donation page shows ByteApps address",
+                donate_addr == "bc1qkmg7qek6vuuw6hqp9sm06krzcr7pwd5jhcr43f",
+                f"got {donate_addr!r}",
+            )
+            donate_errs = [e for e in page_errors if "donate" in e.lower()]
+            test("donation page has no pageerror events", len(page_errors) == 0, f"{page_errors[:3]}")
 
             browser.close()
     except Exception:

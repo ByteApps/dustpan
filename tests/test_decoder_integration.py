@@ -7,7 +7,7 @@ signatures, flags ECDSA sighash 0 / invalid sigs as danger, rejects malformed
 witness programs, and hides the UTXO panel in embed mode.
 
 These tests are written to FAIL against the pre-hardening pin (10d1486) and
-PASS once Dustpan pins e4e505ae (or later).
+PASS once Dustpan pins e249cdf5 (psbt-decoder#2 head) or later.
 """
 
 from __future__ import annotations

@@ -1356,12 +1356,39 @@ def run_tests(page, base_url):
          "not a psbt" in feedback.lower(),
          f"got {feedback}")
 
-    # Raw transaction hex → sets finalTxHex and shows broadcast section.
-    # Truncated hex is not a parseable tx; with no session intent the scan
-    # path asks for an informed confirm (auto-accepted here). Clear any
-    # leftover Create-step intent so this exercises the foreign-tx confirm
-    # path rather than the intent-mismatch reject.
-    raw_tx_hex = "02000000" + "0001" + "aa" * 100  # 216 hex chars
+    # Undecodable / truncated hex must be rejected (no blind confirm).
+    junk_tx_hex = "02000000" + "0001" + "aa" * 100
+    page.evaluate("""() => {
+        window._fn.clearIntent();
+        window._fn.finalTxHex = null;
+        window._fn.showCard("cardBroadcast");
+    }""")
+    _all_dialogs.clear()
+    page.evaluate(f'() => window._fn.handleScannedQR("{junk_tx_hex}")')
+    test("handleScannedQR: undecodable hex does not set finalTxHex",
+         page.evaluate("() => window._fn.finalTxHex") is None)
+    test("handleScannedQR: undecodable hex is rejected",
+         "rejected" in (page.text_content("#qrScanProgress") or "").lower()
+         or any("decode" in d.lower() or "could not decode" in d.lower() for d in _all_dialogs),
+         f"feedback={page.text_content('#qrScanProgress')!r} dialogs={_all_dialogs}")
+
+    # Valid raw tx without session intent → informed confirm of destinations.
+    raw_tx_hex = page.evaluate("""() => {
+        const net = window._fn.getSelectedNetwork();
+        const kp = window._ECPair.makeRandom({ network: net });
+        const other = window._ECPair.makeRandom({ network: net });
+        const spk = window._Buffer.from(
+          window._bitcoin.payments.p2wpkh({
+            pubkey: window._Buffer.from(kp.publicKey), network: net }).output).toString('hex');
+        const dest = window._bitcoin.payments.p2wpkh({
+          pubkey: window._Buffer.from(other.publicKey), network: net }).address;
+        const psbt = window._fn.createPsbtFromInputs(
+          [{ txid: 'ab'.repeat(32), vout: 0, value: 100000, scriptPubKey: spk, wif: kp.toWIF() }],
+          [{ address: dest, value: 90000 }], 0, '');
+        window._fn.signInputWithWif(psbt, 0, kp.toWIF(), net);
+        psbt.finalizeAllInputs();
+        return psbt.extractTransaction().toHex();
+    }""")
     page.evaluate("""() => {
         window._fn.clearIntent();
         window._fn.finalTxHex = null;
@@ -1382,17 +1409,18 @@ def run_tests(page, base_url):
          broadcast_visible,
          f"broadcastSection visible={broadcast_visible}")
     test("handleScannedQR: raw tx without intent prompts confirm",
-         any("decode" in d.lower() or "destination" in d.lower() or "trust" in d.lower()
+         any("destination" in d.lower() or "amount" in d.lower() or "verify every address" in d.lower()
              for d in _all_dialogs),
          f"got {_all_dialogs}")
 
-    # Version 1 raw tx also detected
+    # Version 1 junk still rejected as undecodable
     raw_tx_v1 = "01000000" + "bb" * 50
     _all_dialogs.clear()
+    page.evaluate("() => { window._fn.finalTxHex = null; }")
     page.evaluate(f'() => window._fn.handleScannedQR("{raw_tx_v1}")')
     final_tx_v1 = page.evaluate("() => window._fn.finalTxHex")
-    test("handleScannedQR: version 1 raw tx detected",
-         final_tx_v1 == raw_tx_v1.lower(),
+    test("handleScannedQR: undecodable version-1 hex rejected",
+         final_tx_v1 is None,
          f"got {final_tx_v1[:20] if final_tx_v1 else None}")
 
     # ========================================================
@@ -2010,8 +2038,9 @@ def run_tests(page, base_url):
 
     # A WIF row whose outpoint is absent from the uploaded PSBT must be
     # reported by name, not left unsigned to fail as "Can not finalize".
+    # Clear leftover Create intent so H4 does not fire before the unmatched check.
     page.evaluate("() => document.getElementById('utxoContainer').innerHTML = ''")
-    page.evaluate("() => { window._fn.psbtAccumulator.length = 0; }")
+    page.evaluate("() => { window._fn.psbtAccumulator.length = 0; window._fn.clearIntent(); }")
     page.evaluate("""() => {
         const net = window._fn.getSelectedNetwork();
         const kp = window._ECPair.makeRandom({ network: net });

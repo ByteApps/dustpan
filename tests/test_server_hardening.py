@@ -92,6 +92,15 @@ def http_get(url, headers=None):
         return e.code, dict(e.headers), e.read()
 
 
+def http_req(url, method="GET", headers=None, data=None):
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, dict(r.headers), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+
 def main():
     section("H1. Default bind is loopback")
     mod = load_server_module()
@@ -189,6 +198,41 @@ def main():
         test("app.js is still served", st == 200)
         st, _, _ = http_get(base + "/vendor/deps.js")
         test("vendor/deps.js is still served", st == 200)
+
+        # HEAD must honor the static allowlist (not bypass via do_HEAD).
+        st, _, _ = http_req(base + "/settings.json", method="HEAD")
+        test("HEAD settings.json denied", st in (403, 404), f"status={st}")
+        st, _, _ = http_req(base + "/index.html", method="HEAD")
+        test("HEAD index.html allowed", st == 200, f"status={st}")
+
+        # Unexpected Host when bound to localhost.
+        st, _, body = http_get(base + "/api/health", headers={"Host": "evil.example"})
+        test(
+            "unexpected Host rejected on loopback bind",
+            st in (400, 403),
+            f"status={st} body={body[:80]!r}",
+        )
+
+        # Cross-origin simple POST must not reach mutating APIs.
+        st, _, body = http_req(
+            base + "/api/tx",
+            method="POST",
+            headers={
+                "Origin": "https://evil.example",
+                "Content-Type": "text/plain",
+                "Host": f"127.0.0.1:{port}",
+            },
+            data=b"00",
+        )
+        test(
+            "foreign Origin POST /api/tx rejected",
+            st in (403, 400),
+            f"status={st} body={body[:80]!r}",
+        )
+        test(
+            "rpcpassword env alternative documented/supported",
+            "DUSTPAN_RPCPASSWORD" in src,
+        )
     finally:
         if proc and proc.poll() is None:
             proc.terminate()

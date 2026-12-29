@@ -459,16 +459,61 @@
     // Cache of txid → full raw transaction hex (for nonWitnessUtxo)
     const rawTxCache = new Map();
 
+    // Addresses Dustpan genuinely knows a derivation for (HD import / HW
+    // fields). Used so change/self-send outputs can carry key origin without
+    // fabrication (issue #2). Cleared on resetAll.
+    const knownOriginsByAddress = new Map();
+    function rememberAddressOrigin(address, origin) {
+      if (!address || !origin) return;
+      if (!(origin.xfp && origin.derivationPath && origin.pubkey)) return;
+      knownOriginsByAddress.set(address, {
+        xfp: origin.xfp,
+        derivationPath: String(origin.derivationPath).replace(/[hH]/g, "'"),
+        pubkey: origin.pubkey,
+        xpub: origin.xpub || '',
+      });
+    }
+
     async function fetchRawTx(txid) {
-      if (rawTxCache.has(txid)) return rawTxCache.get(txid);
+      const want = String(txid || '').trim().toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(want)) throw new Error('Invalid txid');
+      if (rawTxCache.has(want)) return rawTxCache.get(want);
       const base = getMempoolBaseUrl();
       // Bounded: this is awaited inside the Create click; a stalled
       // mempool.space response used to hang creation with no feedback.
-      const resp = await fetch(`${base}/tx/${txid}/hex`, { signal: AbortSignal.timeout(10000) });
-      if (!resp.ok) throw new Error(`Failed to fetch tx ${txid}: ${resp.status}`);
-      const hex = await resp.text();
-      rawTxCache.set(txid, hex);
+      const resp = await fetch(`${base}/tx/${want}/hex`, { signal: AbortSignal.timeout(10000) });
+      if (!resp.ok) throw new Error(`Failed to fetch tx ${want}: ${resp.status}`);
+      const hex = (await resp.text()).trim().toLowerCase();
+      if (!/^[0-9a-f]+$/.test(hex) || hex.length < 20 || hex.length % 2 !== 0) {
+        throw new Error(`Backend returned non-hex transaction for ${want}`);
+      }
+      let parsed;
+      try { parsed = bitcoin.Transaction.fromHex(hex); }
+      catch (e) { throw new Error(`Backend returned undecodable transaction for ${want}`); }
+      const got = parsed.getId().toLowerCase();
+      if (got !== want) {
+        throw new Error(`Previous-tx hash mismatch: requested ${want}, got ${got}`);
+      }
+      rawTxCache.set(want, hex);
       return hex;
+    }
+
+    function validateUtxoShape(u, expectAddress) {
+      if (!u || typeof u !== 'object') throw new Error('Invalid UTXO entry');
+      const txid = String(u.txid || '').trim().toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(txid)) throw new Error('UTXO missing/invalid txid');
+      const vout = Number(u.vout);
+      if (!Number.isInteger(vout) || vout < 0 || vout > 0xffffffff) {
+        throw new Error(`UTXO ${txid} has invalid vout`);
+      }
+      const value = Number(u.value);
+      if (!Number.isInteger(value) || value < 0 || value > 21e14) {
+        throw new Error(`UTXO ${txid}:${vout} has invalid value`);
+      }
+      if (expectAddress && u.status && typeof u.status !== 'object') {
+        throw new Error(`UTXO ${txid}:${vout} has invalid status shape`);
+      }
+      return { txid, vout, value };
     }
 
     async function fetchAllNonWitnessUtxos() {
@@ -772,8 +817,10 @@
         label.appendChild(span);
         document.getElementById('utxoContainer').appendChild(label);
 
+        if (!Array.isArray(utxos)) throw new Error('Backend UTXO response is not an array');
         // Add each UTXO as a compact fetched row
-        for (const utxo of utxos) {
+        for (const raw of utxos) {
+          const utxo = validateUtxoShape(raw, address);
           addFetchedInput(utxo.txid, utxo.vout, utxo.value, scriptPubKey, address);
         }
 
@@ -945,10 +992,22 @@
       label.className = 'utxo-source-label';
       label.setAttribute('data-xpub-source', xpubStr);
       const shortXpub = xpubStr.slice(0, 8) + '…' + xpubStr.slice(-6);
-      label.innerHTML = `From: ${shortXpub} (${groupText}) ` +
-        `<span style="float:right;color:#f7931a;font-weight:bold;">${btc} BTC (${utxoCount} UTXO${utxoCount !== 1 ? 's' : ''})</span>` +
-        `<div style="margin-top:0.3rem;"><input class="xpub-xfp" placeholder="Master fingerprint (8 hex, e.g. aabbccdd)" ` +
-        `style="width:200px;font-size:0.82rem;padding:0.2rem 0.4rem;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:var(--text-primary);"></div>`;
+      const head = document.createElement('div');
+      head.appendChild(document.createTextNode(
+        `From: ${shortXpub} (${groupText}) `));
+      const amt = document.createElement('span');
+      amt.style.cssText = 'float:right;color:#f7931a;font-weight:bold;';
+      amt.textContent = `${btc} BTC (${utxoCount} UTXO${utxoCount !== 1 ? 's' : ''})`;
+      head.appendChild(amt);
+      label.appendChild(head);
+      const xfpWrap = document.createElement('div');
+      xfpWrap.style.marginTop = '0.3rem';
+      const xfpInp = document.createElement('input');
+      xfpInp.className = 'xpub-xfp';
+      xfpInp.placeholder = 'Master fingerprint (8 hex, e.g. aabbccdd)';
+      xfpInp.style.cssText = 'width:200px;font-size:0.82rem;padding:0.2rem 0.4rem;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:var(--text-primary);';
+      xfpWrap.appendChild(xfpInp);
+      label.appendChild(xfpWrap);
       document.getElementById('utxoContainer').appendChild(label);
       const xfpInput = label.querySelector('.xpub-xfp');
       xfpInput.addEventListener('input', () => {
@@ -960,6 +1019,12 @@
             if (hwXfp) hwXfp.value = val;
           }
           el = el.nextElementSibling;
+        }
+        // Stamp fingerprint onto remembered HD origins for this xpub.
+        for (const [addr, origin] of knownOriginsByAddress) {
+          if (origin.xpub === xpubStr) {
+            knownOriginsByAddress.set(addr, { ...origin, xfp: val });
+          }
         }
         document.querySelectorAll('.utxo-source-label[data-xpub-source]').forEach(other => {
           if (other === label) return;
@@ -1010,6 +1075,16 @@
         }
         let totalUtxoCount = 0, totalSats = 0;
         const allTxids = new Set();
+        // Remember every selected HD address's origin (even empty) so a later
+        // change/self-send to one of them can carry genuine derivation.
+        for (const entry of entries) {
+          rememberAddressOrigin(entry.address, {
+            xfp: '', // filled when the user types the fingerprint on the label
+            derivationPath: hdFullPath(entry.chain, entry.index),
+            pubkey: Buffer.from(entry.pubkey).toString('hex'),
+            xpub: hd.xpub,
+          });
+        }
         for (const chain of [0, 1]) {
           const group = found.filter(f => f.chain === chain);
           if (!group.length) continue;
@@ -1019,9 +1094,11 @@
           for (const entry of group) {
             const scriptPubKey = Buffer.from(bitcoin.address.toOutputScript(entry.address, net)).toString('hex');
             const fullPath = hdFullPath(entry.chain, entry.index);
-            for (const utxo of entry.utxos) {
+            const pubHex = Buffer.from(entry.pubkey).toString('hex');
+            for (const raw of entry.utxos) {
+              const utxo = validateUtxoShape(raw, entry.address);
               addFetchedInput(utxo.txid, utxo.vout, utxo.value, scriptPubKey, entry.address,
-                { xpub: hd.xpub, path: fullPath, pubkey: Buffer.from(entry.pubkey).toString('hex') });
+                { xpub: hd.xpub, path: fullPath, pubkey: pubHex });
               allTxids.add(utxo.txid);
               totalUtxoCount++; totalSats += utxo.value;
             }
@@ -1322,6 +1399,69 @@
     }
     function clearRowWif(row) { setRowWif(row, ''); }
 
+    function syncWifUi(row) {
+      if (!row) return;
+      const has = !!getRowWif(row);
+      const toggle = row.querySelector('.wif-toggle');
+      const clearBtn = row.querySelector('.wif-clear');
+      const input = row.querySelector('.wif-key');
+      const fields = row.querySelector('.wif-fields');
+      const open = fields && fields.classList.contains('open');
+      if (toggle) {
+        const prefix = has ? '✔️ ' : '';
+        toggle.textContent = prefix + (open ? 'WIF private key ▾' : 'WIF private key ▸');
+      }
+      if (clearBtn) clearBtn.style.display = has ? '' : 'none';
+      if (input) {
+        input.readOnly = false;
+        if (has) {
+          input.value = '';
+          input.placeholder = 'WIF accepted — Clear key to replace';
+        } else if (!input.placeholder || input.placeholder.indexOf('accepted') >= 0) {
+          input.placeholder = 'WIF private key';
+        }
+      }
+    }
+
+    function bindWifControls(row) {
+      const toggle = row.querySelector('.wif-toggle');
+      const fields = row.querySelector('.wif-fields');
+      const input = row.querySelector('.wif-key');
+      const clearBtn = row.querySelector('.wif-clear');
+      if (!toggle || !fields || !input) return;
+      toggle.addEventListener('click', () => {
+        fields.classList.toggle('open');
+        syncWifUi(row);
+      });
+      if (clearBtn) {
+        clearBtn.addEventListener('click', () => {
+          clearRowWif(row);
+          input.value = '';
+          syncWifUi(row);
+          updateStepLayout();
+        });
+      }
+      input.addEventListener('input', () => {
+        const wif = input.value.trim();
+        if (!wif) {
+          // Empty field while typing does not clear an already-accepted key.
+          return;
+        }
+        try {
+          ECPair.fromWIF(wif, getSelectedNetwork());
+          setRowWif(row, wif);
+          input.value = '';
+          fields.classList.remove('open');
+          colourField(input, true);
+          syncWifUi(row);
+          updateStepLayout();
+        } catch {
+          colourField(input, false);
+        }
+      });
+      syncWifUi(row);
+    }
+
     function allUtxosHaveWif() {
       const rows = document.querySelectorAll('#utxoContainer [data-utxo]');
       if (rows.length === 0) return false;
@@ -1417,6 +1557,7 @@
       finalPsbt = null;
       finalTxHex = null;
       clearIntent();
+      knownOriginsByAddress.clear();
       document.querySelectorAll('#utxoContainer [data-utxo]').forEach(clearRowWif);
       hidePsbtResult();
       document.getElementById('wifSignResult').style.display = 'none';
@@ -1474,22 +1615,26 @@
       div.setAttribute('data-utxo', '');
       div.style.marginBottom = '1rem';
 
+      const eTx = escapeHtml(txid);
+      const eVout = escapeHtml(vout);
+      const eVal = escapeHtml(value);
+      const eSpk = escapeHtml(scriptPubKey);
       div.innerHTML = `
         <!-- Row 1 : txid + delete -->
         <div class="row">
-          <input class="grow" placeholder="txid" value="${txid}">
+          <input class="grow" placeholder="txid" value="${eTx}">
           <button type="button" class="remove">✕</button>
         </div>
 
         <!-- Row 2 : vout + value -->
         <div class="row" style="margin-top:0.4rem;">
-          <input placeholder="vout"  value="${vout}"  style="width:80px;">
-          <input placeholder="sats" value="${value}" style="width:110px;">
+          <input placeholder="vout"  value="${eVout}"  style="width:80px;">
+          <input placeholder="sats" value="${eVal}" style="width:110px;">
         </div>
 
         <!-- scriptPubKey + decoded label -->
         <div class="row" style="margin-top:0.4rem;">
-          <input class="grow script-input" placeholder="scriptPubKey (hex)" value="${scriptPubKey}">
+          <input class="grow script-input" placeholder="scriptPubKey (hex)" value="${eSpk}">
         </div>
         <div class="script-label" style="font-size:0.85rem;color:var(--text-secondary);margin-top:0.2rem;">
           Address: <span>-</span>
@@ -1513,8 +1658,10 @@
         <span class="wif-toggle">WIF private key ▸</span>
         <div class="wif-fields">
           <div class="row" style="margin-top:0.3rem;">
-            <input class="grow wif-key" placeholder="WIF private key (e.g. 5J..., K..., L..., c...)"
+            <input class="grow wif-key" type="password" autocomplete="off" spellcheck="false"
+                   placeholder="WIF private key (e.g. 5J..., K..., L..., c...)"
                    style="font-family:'Courier New',monospace;font-size:0.82rem;">
+            <button type="button" class="wif-clear btn-secondary" style="display:none;">Clear key</button>
           </div>
         </div>
       `;
@@ -1523,6 +1670,7 @@
 
       // delete button handler
       div.querySelector('.remove').addEventListener('click', () => {
+        clearRowWif(div);
         div.remove();
         removeOrphanedSourceLabels();
         updateFeeCalc();
@@ -1537,35 +1685,8 @@
         toggle.textContent = open ? 'HW wallet info ▾' : 'HW wallet info ▸';
       });
 
-      // WIF private key toggle — secret stays in wifByRow, not a DOM attribute
-      const wifToggle = div.querySelector('.wif-toggle');
-      const wifFields = div.querySelector('.wif-fields');
-      const wifInput = div.querySelector('.wif-key');
-      wifToggle.addEventListener('click', () => {
-        const open = wifFields.classList.toggle('open');
-        const wifPrefix = getRowWif(div) ? '\u2714\uFE0F ' : '';
-        wifToggle.textContent = wifPrefix + (open ? 'WIF private key \u25be' : 'WIF private key \u25b8');
-      });
-      wifInput.addEventListener('input', () => {
-        const wif = wifInput.value.trim();
-        if (wif) {
-          try {
-            ECPair.fromWIF(wif, getSelectedNetwork());
-            setRowWif(div, wif);
-            wifInput.value = '';
-            wifToggle.textContent = '\u2714\uFE0F WIF private key \u25b8';
-            wifFields.classList.remove('open');
-            colourField(wifInput, true);
-          } catch {
-            clearRowWif(div);
-            colourField(wifInput, false);
-          }
-        } else {
-          clearRowWif(div);
-          wifToggle.textContent = 'WIF private key \u25b8';
-        }
-        updateStepLayout();
-      });
+      // WIF: password field + Clear key; secret stays in WeakMap
+      bindWifControls(div);
 
       // Auto-derive pubkey from xpub + path
       const xpubInput = div.querySelector('.hw-xpub');
@@ -1719,7 +1840,7 @@
 
       const wifToggle = document.createElement('span');
       wifToggle.className = 'wif-toggle';
-      wifToggle.textContent = (wif ? '\u2714\uFE0F ' : '') + 'WIF private key \u25b8';
+      wifToggle.textContent = 'WIF private key \u25b8';
       div.appendChild(wifToggle);
       const wifFieldsDiv = document.createElement('div');
       wifFieldsDiv.className = 'wif-fields';
@@ -1729,12 +1850,17 @@
       const wifInput = document.createElement('input');
       wifInput.className = 'grow wif-key';
       wifInput.type = 'password';
-      wifInput.placeholder = wif ? 'WIF accepted (cleared from field)' : 'WIF private key';
+      wifInput.placeholder = 'WIF private key';
       wifInput.autocomplete = 'off';
       wifInput.spellcheck = false;
-      wifInput.readOnly = !!wif;
       wifInput.style.cssText = "font-family:'Courier New',monospace;font-size:0.82rem;";
       wifRow.appendChild(wifInput);
+      const clearBtn = document.createElement('button');
+      clearBtn.type = 'button';
+      clearBtn.className = 'wif-clear btn-secondary';
+      clearBtn.textContent = 'Clear key';
+      clearBtn.style.display = 'none';
+      wifRow.appendChild(clearBtn);
       wifFieldsDiv.appendChild(wifRow);
       div.appendChild(wifFieldsDiv);
 
@@ -1768,27 +1894,7 @@
         });
       }
 
-      wifToggle.addEventListener('click', () => {
-        const open = wifFieldsDiv.classList.toggle('open');
-        const currentWifPrefix = getRowWif(div) ? '\u2714\uFE0F ' : '';
-        wifToggle.textContent = currentWifPrefix + (open ? 'WIF private key \u25be' : 'WIF private key \u25b8');
-      });
-      wifInput.addEventListener('input', () => {
-        if (wifInput.readOnly) return;
-        const v = wifInput.value.trim();
-        if (!v) { clearRowWif(div); wifToggle.textContent = 'WIF private key \u25b8'; updateStepLayout(); return; }
-        try {
-          ECPair.fromWIF(v, getSelectedNetwork());
-          setRowWif(div, v);
-          wifInput.value = '';
-          wifInput.placeholder = 'WIF accepted (cleared from field)';
-          wifFieldsDiv.classList.remove('open');
-          wifToggle.textContent = '\u2714\uFE0F WIF private key \u25b8';
-        } catch {
-          clearRowWif(div);
-        }
-        updateStepLayout();
-      });
+      bindWifControls(div);
 
       function tryDerivePubkey() {
         if (!xpubInput || !pathInput || !pubkeyInput) return;
@@ -1888,23 +1994,66 @@
       return Math.max(0, totalIn - estFee);
     }
 
+    // When the user still has the HD import session (same xpub), resolve an
+    // output address that Dustpan can derive from that xpub — never guess a
+    // path for an unrelated address.
+    function resolveHdOriginForAddress(address) {
+      if (!address || !hd.node || !hd.type) return null;
+      const max = Math.max(hd.shown || 0, HD_PAGE, 40);
+      for (const chain of [0, 1]) {
+        for (let i = 0; i < max; i++) {
+          let d;
+          try { d = hdDerive(hd.type, chain, i); } catch { continue; }
+          if (d.address === address) {
+            // Prefer a fingerprint the user typed on a source label for this xpub.
+            let xfp = '';
+            for (const origin of knownOriginsByAddress.values()) {
+              if (origin.xpub === hd.xpub && origin.xfp) { xfp = origin.xfp; break; }
+            }
+            if (!xfp) {
+              const label = document.querySelector(`.utxo-source-label[data-xpub-source="${CSS.escape(hd.xpub)}"] .xpub-xfp`);
+              if (label) xfp = label.value.trim();
+            }
+            if (!xfp) return null; // fingerprint required — do not attach incomplete origin
+            return {
+              xfp,
+              derivationPath: hdFullPath(chain, i),
+              pubkey: Buffer.from(d.pubkey).toString('hex'),
+              xpub: hd.xpub,
+            };
+          }
+        }
+      }
+      return null;
+    }
+
     function gatherOutputs() {
-      // Map of known addresses -> genuine derivation (from input HW fields only).
-      // Used so a self-send / change output that pays an address we already
-      // identified can carry bip32Derivation without fabricating metadata.
-      const known = new Map();
+      // Map of known addresses -> genuine derivation (input HW fields + HD
+      // import registry). Never invent metadata for an address we cannot prove.
+      const known = new Map(knownOriginsByAddress);
       document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
         const xfp = row.querySelector('.hw-xfp');
         const path = row.querySelector('.hw-path');
         const pub = row.querySelector('.hw-pubkey');
+        const xpub = row.querySelector('.hw-xpub');
         const addrEl = row.querySelector('.utxo-fetched-addr');
-        const addr = addrEl ? addrEl.textContent.trim() : '';
+        let addr = addrEl ? addrEl.textContent.trim() : '';
+        if (!addr) {
+          // Manual rows: decode from scriptPubKey when possible.
+          const spk = row.querySelector('.script-input');
+          if (spk && spk.value.trim()) {
+            try { addr = decodeAddressFromScript(spk.value.trim(), getSelectedNetwork()) || ''; } catch { addr = ''; }
+          }
+        }
         if (addr && xfp && path && pub && xfp.value.trim() && path.value.trim() && pub.value.trim()) {
-          known.set(addr, {
+          const origin = {
             xfp: xfp.value.trim(),
             derivationPath: path.value.trim().replace(/[hH]/g, "'"),
             pubkey: pub.value.trim(),
-          });
+            xpub: xpub ? xpub.value.trim() : '',
+          };
+          known.set(addr, origin);
+          rememberAddressOrigin(addr, origin);
         }
       });
 
@@ -1912,7 +2061,14 @@
         const addr = r.querySelector('.output-address').value.trim();
         const val  = parseInt(r.querySelector('.output-value').value) || 0;
         const o = { address: addr, value: val };
-        const k = known.get(addr);
+        let k = known.get(addr);
+        if (!k) {
+          k = resolveHdOriginForAddress(addr);
+          if (k) {
+            known.set(addr, k);
+            rememberAddressOrigin(addr, k);
+          }
+        }
         if (k) Object.assign(o, k);
         return o;
       }).filter(o => o.address && o.value > 0);
@@ -2060,6 +2216,52 @@
 
     function isTaprootScript(scriptPubKeyHex) {
       return (scriptPubKeyHex || '').toLowerCase().startsWith('5120');
+    }
+
+    // True when tweaking this keypair's internal key yields the P2TR scriptPubKey.
+    function wifMatchesTaprootScript(kp, scriptPubKeyHex) {
+      if (!isTaprootScript(scriptPubKeyHex)) return false;
+      try {
+        const internal = toXOnly(Buffer.from(kp.publicKey));
+        const p2tr = bitcoin.payments.p2tr({ internalPubkey: internal, network: getSelectedNetwork() });
+        const expected = Buffer.from(p2tr.output).toString('hex').toLowerCase();
+        return expected === String(scriptPubKeyHex).toLowerCase();
+      } catch {
+        return false;
+      }
+    }
+
+    // Confirm a claimed pubkey actually produces the output address before
+    // attaching bip32Derivation / tapInternalKey (issue #2).
+    function pubkeyCorrespondsToAddress(pubkeyHex, address, network) {
+      if (!pubkeyHex || !address) return false;
+      try {
+        const spk = Buffer.from(bitcoin.address.toOutputScript(address, network)).toString('hex').toLowerCase();
+        const pub = Buffer.from(pubkeyHex.trim(), 'hex');
+        if (isTaprootScript(spk)) {
+          const internal = toXOnly(pub);
+          const p2tr = bitcoin.payments.p2tr({ internalPubkey: internal, network });
+          return Buffer.from(p2tr.output).toString('hex').toLowerCase() === spk;
+        }
+        if (spk.startsWith('0014') && spk.length === 44) {
+          const p2wpkh = bitcoin.payments.p2wpkh({ pubkey: pub, network });
+          return Buffer.from(p2wpkh.output).toString('hex').toLowerCase() === spk;
+        }
+        if (spk.startsWith('a914') && spk.length === 46) {
+          const p2sh = bitcoin.payments.p2sh({
+            redeem: bitcoin.payments.p2wpkh({ pubkey: pub, network }),
+            network,
+          });
+          return Buffer.from(p2sh.output).toString('hex').toLowerCase() === spk;
+        }
+        if (spk.startsWith('76a914') && spk.endsWith('88ac')) {
+          const p2pkh = bitcoin.payments.p2pkh({ pubkey: pub, network });
+          return Buffer.from(p2pkh.output).toString('hex').toLowerCase() === spk;
+        }
+        return false;
+      } catch {
+        return false;
+      }
     }
 
     // Native witness programs: P2WPKH (0014+20B), P2WSH (0020+32B), P2TR (5120+32B).
@@ -2257,12 +2459,19 @@
         (input.tapBip32Derivation && input.tapBip32Derivation.length)));
 
       if (isTaproot) {
-        // Issue #1: the PSBT must carry the UNTWEAKED internal key. Prefer the
-        // key already on the input; otherwise derive it from this WIF (never
-        // from the tweaked output key in scriptPubKey).
+        // Issue #1: creation already attaches the correct internal key when
+        // known. A missing tapInternalKey is filled in only when this WIF's
+        // key actually corresponds to the input's locking script; otherwise
+        // refuse rather than attach a wrong key.
         if (!input.tapInternalKey) {
-          const internal = toXOnly(Buffer.from(kp.publicKey));
-          psbt.updateInput(index, { tapInternalKey: internal });
+          if (!wifMatchesTaprootScript(kp, spk)) {
+            throw new Error(
+              'Taproot input is missing tapInternalKey and this WIF does not ' +
+              'correspond to the locking script');
+          }
+          psbt.updateInput(index, {
+            tapInternalKey: toXOnly(Buffer.from(kp.publicKey)),
+          });
         }
         const tweaked = kp.tweak(
           bitcoin.crypto.taggedHash('TapTweak', toXOnly(Buffer.from(kp.publicKey)))
@@ -2364,11 +2573,20 @@
         if (o.xfp && o.pubkey && o.derivationPath) {
           try {
             const net = network;
+            if (!/^[0-9a-f]{8}$/i.test(o.xfp) || !o.derivationPath) {
+              throw new Error('incomplete origin');
+            }
+            if (!pubkeyCorrespondsToAddress(o.pubkey, o.address, net)) {
+              throw new Error('pubkey does not correspond to output address');
+            }
             const spk = Buffer.from(bitcoin.address.toOutputScript(o.address, net)).toString('hex');
             if (isTaprootScript(spk)) {
+              const internal = toXOnly(Buffer.from(o.pubkey, 'hex'));
+              // Hardware wallets / decoder need tapInternalKey on Taproot outputs.
+              outData.tapInternalKey = internal;
               outData.tapBip32Derivation = [{
                 masterFingerprint: Buffer.from(o.xfp, 'hex'),
-                pubkey: toXOnly(Buffer.from(o.pubkey, 'hex')),
+                pubkey: internal,
                 path: o.derivationPath,
                 leafHashes: [],
               }];
@@ -2380,7 +2598,7 @@
               }];
             }
           } catch (e) {
-            // Address/network mismatch — leave the output bare rather than guess.
+            // Incomplete or mismatched origin — leave the output bare.
           }
         }
         psbt.addOutput(outData);
@@ -2435,41 +2653,51 @@
     // an explicit confirmation of destinations and amounts.
 
     function outsFromPsbtOrTx(hexOrPsbt) {
+      return intentFromPsbtOrTx(hexOrPsbt).outs;
+    }
+
+    // Full intent: inputs (outpoints + sequences), outputs, version, locktime.
+    // Comparing only outputs would miss fee theft via input substitution.
+    function intentFromPsbtOrTx(hexOrPsbt) {
       const network = getSelectedNetwork();
-      let outs = [];
+      let version = 2, locktime = 0, inputs = [], outs = [];
+      const mapOut = (o) => ({
+        scriptHex: Buffer.from(o.script).toString('hex'),
+        value: Number(o.value),
+        address: (() => { try { return bitcoin.address.fromOutputScript(o.script, network); } catch { return null; } })(),
+      });
+      const mapIn = (txIn) => ({
+        hash: Buffer.from(txIn.hash).reverse().toString('hex'),
+        index: txIn.index,
+        sequence: Number(txIn.sequence >>> 0),
+      });
       if (typeof hexOrPsbt === 'string') {
         const hex = hexOrPsbt.trim().toLowerCase();
         if (hex.startsWith('70736274ff')) {
           const psbt = bitcoin.Psbt.fromHex(hex, { network });
-          outs = psbt.txOutputs.map(o => ({
-            scriptHex: Buffer.from(o.script).toString('hex'),
-            value: Number(o.value),
-            address: (() => { try { return bitcoin.address.fromOutputScript(o.script, network); } catch { return null; } })(),
-          }));
+          version = psbt.version;
+          locktime = psbt.locktime;
+          inputs = psbt.txInputs.map(mapIn);
+          outs = psbt.txOutputs.map(mapOut);
         } else {
           const tx = bitcoin.Transaction.fromHex(hex);
-          outs = tx.outs.map(o => ({
-            scriptHex: Buffer.from(o.script).toString('hex'),
-            value: Number(o.value),
-            address: (() => { try { return bitcoin.address.fromOutputScript(o.script, network); } catch { return null; } })(),
-          }));
+          version = tx.version;
+          locktime = tx.locktime;
+          inputs = tx.ins.map(mapIn);
+          outs = tx.outs.map(mapOut);
         }
       } else {
-        // bitcoin.Psbt instance
-        outs = hexOrPsbt.txOutputs.map(o => ({
-          scriptHex: Buffer.from(o.script).toString('hex'),
-          value: Number(o.value),
-          address: (() => { try { return bitcoin.address.fromOutputScript(o.script, network); } catch { return null; } })(),
-        }));
+        const psbt = hexOrPsbt;
+        version = psbt.version;
+        locktime = psbt.locktime;
+        inputs = psbt.txInputs.map(mapIn);
+        outs = psbt.txOutputs.map(mapOut);
       }
-      return outs;
+      return { version, locktime, inputs, outs, network: document.getElementById('network').value };
     }
 
     function freezeIntentFromPsbt(psbt) {
-      intentSnapshot = {
-        outs: outsFromPsbtOrTx(psbt).map(o => ({ scriptHex: o.scriptHex, value: o.value, address: o.address })),
-        network: document.getElementById('network').value,
-      };
+      intentSnapshot = intentFromPsbtOrTx(psbt);
       return intentSnapshot;
     }
 
@@ -2482,21 +2710,52 @@
       }).join('\n');
     }
 
+    function formatIntentInputs(ins) {
+      return ins.map((inp, i) =>
+        `  #${i}: ${inp.hash}:${inp.index} seq=${inp.sequence >>> 0}`
+      ).join('\n');
+    }
+
     function assertMatchesIntent(hexOrPsbt) {
       if (!intentSnapshot) return { ok: true, skipped: true };
-      const got = outsFromPsbtOrTx(hexOrPsbt);
-      const want = intentSnapshot.outs;
-      if (got.length !== want.length) {
+      let got;
+      try { got = intentFromPsbtOrTx(hexOrPsbt); }
+      catch (e) {
+        return { ok: false, error: 'Could not decode transaction to verify against what you created: ' + (e.message || e) };
+      }
+      const want = intentSnapshot;
+      if (Number(got.version) !== Number(want.version)) {
+        return { ok: false, error: `Version mismatch: intended ${want.version}, got ${got.version}.` };
+      }
+      if (Number(got.locktime) !== Number(want.locktime)) {
+        return { ok: false, error: `Locktime mismatch: intended ${want.locktime}, got ${got.locktime}.` };
+      }
+      if (got.inputs.length !== want.inputs.length) {
         return {
           ok: false,
-          error: `Output count mismatch: intended ${want.length}, got ${got.length}.\n\nIntended:\n${formatIntentOuts(want)}\n\nGot:\n${formatIntentOuts(got)}`,
+          error: `Input count mismatch: intended ${want.inputs.length}, got ${got.inputs.length}.\n\nIntended:\n${formatIntentInputs(want.inputs)}\n\nGot:\n${formatIntentInputs(got.inputs)}`,
         };
       }
-      for (let i = 0; i < want.length; i++) {
-        if (got[i].scriptHex !== want[i].scriptHex || Number(got[i].value) !== Number(want[i].value)) {
+      for (let i = 0; i < want.inputs.length; i++) {
+        const a = want.inputs[i], b = got.inputs[i];
+        if (a.hash !== b.hash || Number(a.index) !== Number(b.index) || Number(a.sequence) !== Number(b.sequence)) {
           return {
             ok: false,
-            error: `Output #${i} does not match the transaction you created.\n\nIntended:\n${formatIntentOuts(want)}\n\nGot:\n${formatIntentOuts(got)}`,
+            error: `Input #${i} does not match the transaction you created.\n\nIntended:\n${formatIntentInputs(want.inputs)}\n\nGot:\n${formatIntentInputs(got.inputs)}`,
+          };
+        }
+      }
+      if (got.outs.length !== want.outs.length) {
+        return {
+          ok: false,
+          error: `Output count mismatch: intended ${want.outs.length}, got ${got.outs.length}.\n\nIntended:\n${formatIntentOuts(want.outs)}\n\nGot:\n${formatIntentOuts(got.outs)}`,
+        };
+      }
+      for (let i = 0; i < want.outs.length; i++) {
+        if (got.outs[i].scriptHex !== want.outs[i].scriptHex || Number(got.outs[i].value) !== Number(want.outs[i].value)) {
+          return {
+            ok: false,
+            error: `Output #${i} does not match the transaction you created.\n\nIntended:\n${formatIntentOuts(want.outs)}\n\nGot:\n${formatIntentOuts(got.outs)}`,
           };
         }
       }
@@ -2518,33 +2777,20 @@
         alert('Transaction rejected:\n\n' + witErr);
         return false;
       }
-      // outsFromPsbtOrTx throws on truncated/non-tx hex. Keep the scan/file
-      // path usable (unit tests and air-gap QRs may hand us hex that is not
-      // a fully parseable tx) while still requiring an informed confirm when
-      // there is no session intent.
-      let outs = null;
-      try { outs = outsFromPsbtOrTx(clean); } catch (e) { outs = null; }
+      let decoded = null;
+      try { decoded = intentFromPsbtOrTx(clean); } catch (e) { decoded = null; }
+      if (!decoded) {
+        alert('Not accepting this transaction: could not decode it as a Bitcoin transaction.');
+        return false;
+      }
       if (intentSnapshot) {
-        if (!outs) {
-          alert('Not accepting this transaction: could not decode outputs to verify against what you created.');
-          return false;
-        }
         const check = assertMatchesIntent(clean);
         if (!check.ok) {
           alert('Not accepting this transaction:\n\n' + check.error);
           return false;
         }
       } else if (opts.fromScan || opts.requireConfirm) {
-        if (outs) {
-          if (!confirmForeignFinalTx(outs)) return false;
-        } else {
-          const preview = clean.slice(0, 64) + (clean.length > 64 ? '…' : '');
-          if (!confirm(
-            'Could not fully decode this transaction\'s outputs.\n\n' +
-            'Only continue if you trust this QR/file.\n\nHex prefix:\n' + preview + '\n\nContinue?')) {
-            return false;
-          }
-        }
+        if (!confirmForeignFinalTx(decoded.outs)) return false;
       }
       finalTxHex = clean;
       if (!opts.keepPsbt) finalPsbt = null;
@@ -2599,7 +2845,22 @@
     function renderFinalPreview() {
       let hex = finalTxHex;
       if (finalPsbt) { try { hex = finalPsbt.toHex(); } catch (e) { /* keep raw tx */ } }
-      renderTxPreview('finalTxPreview', hex);
+      try {
+        renderTxPreview('finalTxPreview', hex);
+      } catch (previewErr) {
+        console.warn('Transaction preview failed:', previewErr);
+        const box = document.getElementById('finalTxPreview');
+        if (box) {
+          box.innerHTML = '';
+          const err = document.createElement('div');
+          err.className = 'preview-error';
+          err.style.cssText = 'color:#e74c3c;padding:0.75rem;border:1px solid rgba(231,76,60,0.4);border-radius:6px;';
+          err.textContent = 'Transaction preview failed: ' + (previewErr.message || previewErr);
+          box.appendChild(err);
+        } else {
+          alert('Transaction preview failed: ' + (previewErr.message || previewErr));
+        }
+      }
     }
 
     // Offline build: the decoder is composed at build time (by
@@ -2847,8 +3108,8 @@
           if (!intentCheck.ok) {
             throw new Error(intentCheck.error);
           }
-          // Drop WIFs from memory once the tx is fully signed.
-          document.querySelectorAll('#utxoContainer [data-utxo]').forEach(clearRowWif);
+          // Keep WIFs until broadcast/reset/row-remove so the user can adjust
+          // fee and re-sign; UI checkmarks stay consistent via WeakMap.
 
           document.getElementById('psbtResult').style.display = 'none';
           document.getElementById('wifSignResult').style.display = '';
@@ -2881,6 +3142,17 @@
           renderTxPreview('psbtPreview', document.getElementById('psbtHex').textContent);
         } catch (previewErr) {
           console.warn('Transaction preview failed:', previewErr);
+          const box = document.getElementById('psbtPreview');
+          if (box) {
+            box.innerHTML = '';
+            const err = document.createElement('div');
+            err.className = 'preview-error';
+            err.style.cssText = 'color:#e74c3c;padding:0.75rem;border:1px solid rgba(231,76,60,0.4);border-radius:6px;';
+            err.textContent = 'Transaction preview failed: ' + (previewErr.message || previewErr);
+            box.appendChild(err);
+          } else {
+            alert('Transaction preview failed: ' + (previewErr.message || previewErr));
+          }
         }
       } catch (e) {
         alert('Error creating PSBT: ' + e.message);
@@ -2973,6 +3245,13 @@
           combined.combine(psbtArray[i]);
         }
 
+        // H4: verify the combined PSBT against Create intent BEFORE any WIF
+        // signing, so a substituted PSBT cannot trigger local key use.
+        if (intentSnapshot) {
+          const intentCheck = assertMatchesIntent(combined);
+          if (!intentCheck.ok) throw new Error(intentCheck.error);
+        }
+
         // Sign any WIF inputs that were left unsigned for the HW wallet flow.
         // Match rows to PSBT inputs by txid:vout, NOT by position: a hardware
         // wallet may return inputs in a different order, and rows can be added
@@ -3042,6 +3321,7 @@
         const extractedHex = combined.extractTransaction().toHex();
         const postErr = checkFinalTxWitness(extractedHex);
         if (postErr) throw new Error(postErr);
+        // Re-check after finalize (signatures must not change structure).
         if (intentSnapshot) {
           const intentCheck = assertMatchesIntent(extractedHex);
           if (!intentCheck.ok) throw new Error(intentCheck.error);
@@ -3053,7 +3333,6 @@
         }
         finalPsbt = combined;
         finalTxHex = extractedHex;
-        document.querySelectorAll('#utxoContainer [data-utxo]').forEach(clearRowWif);
         document.getElementById('combinedResult').innerText = finalTxHex;
         renderFinalPreview();
         psbtAccumulator.length = 0;
@@ -3069,6 +3348,20 @@
       if (!finalTxHex) return alert("No finalized transaction available");
       const witErr = checkFinalTxWitness(finalTxHex);
       if (witErr) return alert('Not broadcasting:\n\n' + witErr);
+      // Final H4 guard: never broadcast a substituted final tx.
+      if (intentSnapshot) {
+        const intentCheck = assertMatchesIntent(finalTxHex);
+        if (!intentCheck.ok) {
+          return alert('Not broadcasting:\n\n' + intentCheck.error);
+        }
+      } else {
+        let outs = null;
+        try { outs = outsFromPsbtOrTx(finalTxHex); } catch { outs = null; }
+        if (!outs) {
+          return alert('Not broadcasting: could not decode the finalized transaction.');
+        }
+        if (!confirmForeignFinalTx(outs)) return;
+      }
 
       if (window.__OFFLINE_BUILD__) {
         document.getElementById('broadcastResult').innerText =
@@ -3107,6 +3400,12 @@
         }
 
         document.getElementById('broadcastResult').innerText = "Broadcasted TXID:\n" + body;
+        // Drop keys only after a successful broadcast.
+        document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
+          clearRowWif(row);
+          syncWifUi(row);
+        });
+        clearIntent();
       } catch (err) {
         alert("Broadcast failed: " + err.message);
       }
@@ -3665,11 +3964,14 @@
         startFetchQrScanner, stopFetchQrScanner,
         // WIF support (WeakMap — never data-wif attributes)
         isWif, fetchUtxosFromWif, allUtxosHaveWif, someUtxosHaveWif,
-        getRowWif, setRowWif, clearRowWif,
+        getRowWif, setRowWif, clearRowWif, syncWifUi, bindWifControls,
+        escapeHtml, validateUtxoShape, rememberAddressOrigin,
+        wifMatchesTaprootScript, pubkeyCorrespondsToAddress,
         // Intent integrity (H4)
         freezeIntentFromPsbt, clearIntent, assertMatchesIntent, acceptFinalTxHex,
-        outsFromPsbtOrTx, confirmForeignFinalTx,
+        outsFromPsbtOrTx, intentFromPsbtOrTx, confirmForeignFinalTx,
         get intentSnapshot() { return intentSnapshot; },
+        get knownOriginsByAddress() { return knownOriginsByAddress; },
         // Tip
         updateTipSummary, recalcTipIfPreset, updateTipAddress, getTipOutputCount,
         get TIP_ADDRESSES() { return TIP_ADDRESSES; },
