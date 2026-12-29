@@ -27,7 +27,7 @@
 
     // Bumped whenever the page is reset or the network changes. An address/WIF/
     // xpub lookup still running then must not add its rows (or a WIF) to the
-    // new page: see beginLookup().
+    // new page: see beginLookup(). Create and the PSBT file reader compare it too.
     let pageSession = 0;
     let latestLookup = 0;
     // Call before the first await. stale(): the page was reset or the network
@@ -1154,6 +1154,18 @@
       hd.busy = false;
     }
 
+    // Cancel and the close button. A running import sees that hd.selected is no
+    // longer its own Set and adds nothing. It is reported here, not when the
+    // last answer arrives, so the old import gives up the status line.
+    function hdCancelDialog() {
+      if (hd.busy) {
+        hd.selected = new Set();
+        latestLookup++;
+        document.getElementById('fetchStatus').textContent = 'Import cancelled. Nothing was added.';
+      }
+      hdCloseDialog();
+    }
+
     // Factored: one source label per chain group of an import. Stamped with
     // the xpub so a fingerprint typed into any label mirrors to every label
     // of the same wallet and the rows under them.
@@ -1219,10 +1231,12 @@
       const go = document.getElementById('hdImportGo');
       hd.busy = true; go.disabled = true;
       hdShowStatus('');
-      // openHdImport() makes a new Set, so this tells whether the dialog was
-      // reopened (for another key, say) while this import was in flight.
+      // openHdImport() and hdCancelDialog() make a new Set, so this tells whether
+      // the dialog was cancelled or reopened (for another key, say) while this
+      // import was in flight.
       const session = hd.selected;
       const lookup = beginLookup();
+      const stopped = () => hd.selected !== session || lookup.stale();
       const entries = [...hd.selected]
         .map(k => { const [c, i] = k.split('/').map(Number); return hdDerive(hd.type, c, i); })
         .sort((a, b) => a.chain - b.chain || a.index - b.index);
@@ -1232,7 +1246,7 @@
         const BATCH = (serverMode || serverConnectMode) ? 1 : 5, DELAY = 200;
         const found = [], empty = [], failed = [];
         const seen = new Set();
-        for (let i = 0; i < entries.length && !lookup.stale(); i += BATCH) {
+        for (let i = 0; i < entries.length && !stopped(); i += BATCH) {
           go.textContent = `Checking ${Math.min(i + BATCH, entries.length)}/${entries.length}…`
             + (serverConnectMode ? CONNECT_SCAN_STATUS_HINT : '');
           const batch = entries.slice(i, i + BATCH);
@@ -1256,11 +1270,17 @@
           });
           if (i + BATCH < entries.length) await new Promise(r => setTimeout(r, DELAY));
         }
+        // Previous transactions, before any row is added: this is the last
+        // await, so an import is either cancelled whole or added whole.
+        if (!stopped()) {
+          const txids = new Set(found.flatMap(f => f.utxos.map(u => u.txid)));
+          await Promise.allSettled(Array.from(txids).map(txid => fetchRawTx(txid)));
+        }
         // Rows are labelled from `hd` (key, type, path) and the selected
         // network. If either changed during the lookups, these results belong
         // to another wallet: adding them would attach the wrong key origin.
         // After a reset they belong to a page that no longer exists.
-        if (hd.selected !== session || lookup.stale()) {
+        if (stopped()) {
           lookup.cancelled('Import cancelled: the wallet key or network changed, or the page was reset, ' +
             'while it was running. Nothing was added.');
           if (hd.selected === session) hdCloseDialog();
@@ -1277,7 +1297,6 @@
         }
         if (adding.length) removeEmptyInputRows();
         let totalUtxoCount = 0, totalSats = 0;
-        const allTxids = new Set();
         // Remember every selected HD address's origin (even empty) so a later
         // change/self-send to one of them can carry genuine derivation.
         rememberHdWallet(Math.max(...entries.map(e => e.index)));
@@ -1302,7 +1321,6 @@
             for (const utxo of entry.utxos) {
               addFetchedInput(utxo.txid, utxo.vout, utxo.value, scriptPubKey, entry.address,
                 { xpub: hd.xpub, path: fullPath, pubkey: pubHex });
-              allTxids.add(utxo.txid);
               totalUtxoCount++; totalSats += utxo.value;
             }
           }
@@ -1324,11 +1342,6 @@
           else summary = `No UTXOs found on the ${entries.length} selected address(es).`;
           statusEl.textContent = failNote + summary + emptyNote;
         } else {
-          await Promise.allSettled(Array.from(allTxids).map(txid => fetchRawTx(txid)));
-          if (lookup.stale()) {  // the rows added above are already gone
-            if (hd.selected === session) hdCloseDialog();
-            return;
-          }
           const totalBtc = (totalSats / 1e8).toFixed(8).replace(/\.?0+$/, '');
           statusEl.textContent = failNote + `Imported ${totalUtxoCount} UTXO(s) (${totalBtc} BTC) from ` +
             `${adding.length} of ${entries.length} selected address(es).` + skipNote + emptyNote;
@@ -1337,7 +1350,6 @@
         updateFeeCalc();
         updateOutputPercentages();
         updateStepLayout();
-        if (hd.selected !== session) return;
         if (!failed.length) { hdCloseDialog(); return; }
         // Keep the dialog open with only the failed addresses ticked, so the
         // next Import retries those and nothing else.
@@ -1368,7 +1380,7 @@
       }
       hdRenderList();
     });
-    document.getElementById('hdImportClose').onclick = document.getElementById('hdImportCancel').onclick = hdCloseDialog;
+    document.getElementById('hdImportClose').onclick = document.getElementById('hdImportCancel').onclick = hdCancelDialog;
     document.getElementById('hdImportGo').onclick = importHdAddresses;
 
     async function fetchUtxosFromWif(wif) {
@@ -3669,6 +3681,10 @@
     };
 
     document.getElementById('createPsbt').onclick = async () => {
+      // After every await below: a reset or network switch since the click means
+      // the form now belongs to a new page. Stop without a word; going on would
+      // create, or even sign, a transaction nobody asked for.
+      const session = pageSession;
       try {
         // Attempt to fetch any missing raw transactions for nonWitnessUtxo.
         // Offline build: no network to fetch from -- legacy (P2PKH/nested)
@@ -3676,6 +3692,7 @@
         // built elsewhere and uploaded); native segwit inputs are unaffected.
         if (!window.__OFFLINE_BUILD__) {
           await fetchAllNonWitnessUtxos().catch(() => {});
+          if (pageSession !== session) return;
         }
 
         const utxoRows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
@@ -3730,6 +3747,7 @@
         if (fee < 0) return alert('Outputs exceed inputs! Reduce output amounts.');
 
         await refreshTipHeightIfStale();
+        if (pageSession !== session) return;
         const lt = validateLocktime();
         if (lt.error) return alert(lt.error);
         if (locktimeIsFuture(lt.value)) {
@@ -3864,8 +3882,10 @@
     // File input: add to accumulator on selection
     document.getElementById('psbtFiles').addEventListener('change', async (e) => {
       const files = e.target.files;
+      const session = pageSession;
       for (const file of files) {
         const buffer = await file.arrayBuffer();
+        if (pageSession !== session) break;  // chosen for a page that was reset
         addPsbtToList(file.name, 'file', new Uint8Array(buffer));
       }
       e.target.value = '';
@@ -4672,6 +4692,8 @@
         renderTxPreview, renderFinalPreview, txPreviewInfo, decoderUrl, getOfflineDecoderDoc,
         get PSBT_DECODER_URL() { return PSBT_DECODER_URL; },
         get PREVIEW_OPEN_MAX_INPUTS() { return PREVIEW_OPEN_MAX_INPUTS; },
+        get lastPsbt() { return lastPsbt; },
+        get finalPsbt() { return finalPsbt; },
         set finalPsbt(v) { finalPsbt = v; },
         set finalTxHex(v) { finalTxHex = v; },
         // Lock time
