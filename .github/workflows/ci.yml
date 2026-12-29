@@ -54,10 +54,17 @@ jobs:
         working-directory: psbt-decoder
         run: |
           set -euo pipefail
-          for f in test/test-*.js; do
-            echo "== $f =="
-            node "$f"
-          done
+          # Hardened pins ship test/run-unit.js (exits 1 if any file fails).
+          # Older pins fall back to the for-loop; either path fails the job
+          # on the first failing suite.
+          if [ -f test/run-unit.js ]; then
+            node test/run-unit.js
+          else
+            for f in test/test-*.js; do
+              echo "== $f =="
+              node "$f"
+            done
+          fi
 
   server-sign:
     name: Server hardening + sign-psbt CLI
@@ -96,6 +103,8 @@ jobs:
         run: python3 tests/test_security_hardening.py
       - name: GitHub Pages static mode
         run: python3 tests/test_pages_static.py
+      - name: Decoder integration (embed / signatures / offline load)
+        run: python3 tests/test_decoder_integration.py
 
   offline:
     name: Offline build

@@ -282,7 +282,7 @@ Every pull request and push to `main` runs GitHub Actions (`.github/workflows/ci
 | Vendor audit + smoke | `tools/audit-vendor.py` + `tools/vendor-smoke.mjs` |
 | psbt-decoder tests | Pinned submodule’s `node test/test-*.js` |
 | Server hardening + sign-psbt CLI | Localhost bind/CORS/allowlist; WIF via env/`--wif-file` |
-| Playwright (unit + security + pages) | Browser unit suite, security hardening, `/dustpan/` static hosting with mocked APIs |
+| Playwright (unit + security + pages) | Browser unit suite, security hardening, `/dustpan/` static hosting with mocked APIs, decoder embed/signature integration |
 | Offline build | `tools/build-offline.py` + CSP/`__OFFLINE_BUILD__` checks |
 | Regtest E2E + connect + Coldcard sim | Bitcoin Core (sha256-verified download), `server.py --regtest` / `--connect`, bitcoin-cli Coldcard simulation |
 

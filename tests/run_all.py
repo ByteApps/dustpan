@@ -130,8 +130,13 @@ def build_plan(args):
         "unit": Suite("unit", [py, t("test_psbt_builder.py")], timeout=900),
         "comparison": Suite("comparison", ["bash", NODE_ENV, "regtest", py, t("test_core_tx_comparison.py")],
                             skip_reason=comparison_skip, timeout=600),
+        # Prefer test/run-unit.js when the pin ships it (exits 1 if any file
+        # fails). Fall back to the for-loop so older pins still run. Either
+        # path must fail the suite on the first failing test file.
         "decoder": Suite("decoder", ["bash", "-c",
-                         "cd psbt-decoder && for f in test/test-*.js; do node $f || exit 1; done"],
+                         "cd psbt-decoder && if [ -f test/run-unit.js ]; then "
+                         "node test/run-unit.js; else "
+                         "for f in test/test-*.js; do node \"$f\" || exit 1; done; fi"],
                          skip_reason=decoder_skip, timeout=300, needs_results=False),
         "vendor": Suite("vendor", ["bash", "-c",
                         "python3 tools/audit-vendor.py && node tools/vendor-smoke.mjs"],
@@ -140,6 +145,8 @@ def build_plan(args):
         "sign-cli": Suite("sign-cli", [py, t("test_sign_psbt_cli.py")], timeout=180),
         "security": Suite("security", [py, t("test_security_hardening.py")], timeout=600),
         "pages": Suite("pages", [py, t("test_pages_static.py")], timeout=600),
+        "decoder-int": Suite("decoder-int", [py, t("test_decoder_integration.py")],
+                             skip_reason=decoder_skip, timeout=600),
         "offline": Suite("offline", ["bash", "-c",
                          "python3 tools/build-offline.py && test -f dist/dustpan-offline.html"],
                          timeout=300, needs_results=False),
@@ -158,7 +165,7 @@ def build_plan(args):
     # phases run in order. See the module docstring for why.
     phases = [
         ("parallel: no bitcoind", ["vendor", "decoder", "server", "sign-cli"]),
-        ("parallel: Playwright static", ["unit", "comparison", "security", "pages"]),
+        ("parallel: Playwright static", ["unit", "comparison", "security", "pages", "decoder-int"]),
         ("offline build", ["offline"]),
         ("local bitcoind (after the Pi comparison)", ["e2e"]),
         ("local bitcoind", ["connect"]),
