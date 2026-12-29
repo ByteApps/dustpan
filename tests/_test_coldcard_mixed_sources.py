@@ -55,7 +55,8 @@ def test(name, ok, detail=""):
 _SEGWIT, _NESTED = {"bip32Derivation"}, {"bip32Derivation", "redeemScript"}
 _TAPROOT = {"tapInternalKey", "tapBip32Derivation"}
 OWN_OUTPUTS = {"B": {0: set(), 1: _SEGWIT}, "C": {0: set(), 1: _NESTED}, "D": {0: set(), 1: _NESTED},
-               "E": {0: set(), 1: _TAPROOT}, "F": {0: set(), 1: _SEGWIT, 2: _NESTED}}
+               "E": {0: set(), 1: _TAPROOT}, "F": {0: set(), 1: _SEGWIT, 2: _NESTED},
+               "H": {0: set(), 1: _SEGWIT}}
 
 
 class Wallets:
@@ -73,6 +74,7 @@ class Wallets:
             def xpub(path):
                 return dev.send_recv(CCProtocolPacker.get_xpub(path), timeout=None)
             self.cc_tpub = {p: xpub(f"m/{p}'/1'/0'") for p in (84, 49, 86)}
+            self.cc_tpub["84 account 1"] = xpub("m/84'/1'/1'")
         finally:
             dev.close()
         self.cc = {p: bip32.HDKey.from_string(x) for p, x in self.cc_tpub.items()}
@@ -94,7 +96,7 @@ class Wallets:
     def coldcard(self, purpose, chain, index):
         key = self.cc[purpose].derive([chain, index]).key
         s = self.script
-        spk = {84: lambda: s.p2wpkh(key), 86: lambda: s.p2tr(key),
+        spk = {84: lambda: s.p2wpkh(key), "84 account 1": lambda: s.p2wpkh(key), 86: lambda: s.p2tr(key),
                49: lambda: s.p2sh(s.p2wpkh(key))}[purpose]()
         return spk.address(self.net)
 
@@ -128,7 +130,7 @@ def sweep(browser, base, w, cli, tag, title, sources, outputs, app_js=None,
 
     def fund(addr, btc):
         e2e.api_post(base, "/api/faucet", {"address": addr, "amount": btc})
-    for purpose in (84, 49, 86):
+    for purpose in w.cc:
         if purpose in sources:
             fund(w.coldcard(purpose, 0, 0), 0.01)
             fund(w.coldcard(purpose, 0, 3), 0.012)
@@ -150,9 +152,11 @@ def sweep(browser, base, w, cli, tag, title, sources, outputs, app_js=None,
         # As in production: every input needs a WIF or full key origin.
         page.evaluate("() => { document.getElementById('softwareSignerOverride').checked = false }")
 
-        if 84 in sources:
-            test(f"{tag} Coldcard BIP84: both funded addresses import",
-                 import_xpub(page, w.cc_tpub[84], w.cc_xfp, [0, 3]) >= 2, page.inner_text("#fetchStatus"))
+        for account in (84, "84 account 1"):
+            if account in sources:
+                test(f"{tag} Coldcard BIP{account}: both funded addresses import",
+                     import_xpub(page, w.cc_tpub[account], w.cc_xfp, [0, 3]) >= 2,
+                     page.inner_text("#fetchStatus"))
         if 49 in sources:
             test(f"{tag} Coldcard BIP49: both funded addresses import",
                  import_xpub(page, w.cc_upub, w.cc_xfp, [0, 3]) >= 2, page.inner_text("#fetchStatus"))
@@ -281,6 +285,8 @@ def run_model(model, browser, base, cli, only, app_js):
          [(ext, 500000), (w.coldcard(86, 1, 0), None)], None),
         ("F", "outputs to BIP49 and BIP84 change with both imported", {84, 49, "wif"},
          [(ext, 500000), (w.coldcard(84, 1, 1), 400000), (w.coldcard(49, 1, 1), None)], None),
+        ("H", "second Coldcard account, change to itself", {84, "84 account 1", "wif"},
+         [(ext, 500000), (w.coldcard("84 account 1", 1, 0), None)], None),
         # Coldcard inputs only: a WIF row would make even the old page refuse.
         ("G", "device signs ALL|ANYONECANPAY", {84}, [(ext, None)], 0x81),
     ]
@@ -295,7 +301,7 @@ def run_model(model, browser, base, cli, only, app_js):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", default="mk4,q1")
-    ap.add_argument("--only", default="ABCDEFG", help="scenario letters")
+    ap.add_argument("--only", default="ABCDEFGH", help="scenario letters")
     ap.add_argument("--app-rev", help="serve app.js from this git revision")
     args = ap.parse_args()
     if sim.physical_forced():

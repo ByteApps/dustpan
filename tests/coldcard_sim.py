@@ -106,6 +106,26 @@ def set_chain(chain):
     return True
 
 
+def _wait_until_answering(timeout=60):
+    """The socket exists before the firmware's USB task reads it. How long
+    that takes depends on the machine, so wait for a real reply."""
+    from ckcc.protocol import CCProtocolPacker
+    deadline = time.time() + timeout
+    while True:
+        try:
+            dev = _device()
+            try:
+                dev.send_recv(CCProtocolPacker.version(), timeout=3000)
+                return
+            finally:
+                dev.close()
+        except Exception as e:
+            if time.time() >= deadline:
+                stop_simulator()
+                raise RuntimeError(f"simulator never answered: {type(e).__name__}: {e}") from e
+            time.sleep(0.5)
+
+
 def start_simulator(chain=None, model=None):
     """Ensure a simulator is reachable; launch one if needed. Returns True
     when the simulator is in use (chain applied), False when the physical
@@ -146,7 +166,7 @@ def start_simulator(chain=None, model=None):
         else:
             stop_simulator()
             raise RuntimeError("simulator socket never appeared")
-        time.sleep(2)  # let USB task come up
+        _wait_until_answering()
     if chain:
         set_chain(chain)
     return True
