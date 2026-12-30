@@ -141,11 +141,12 @@
     .hw-fields, .wif-fields { display: none; margin-top: 0.3rem; }
     .hw-fields.open, .wif-fields.open { display: block; }
     .hw-fields input, .wif-fields input { font-size: 0.85rem; }
-    .wif-toggle { margin-left: 0.8rem; }
+    .hw-toggle ~ .wif-toggle { margin-left: 0.8rem; }
+    .toggle-check { color: var(--success); font-weight: 700; }
     /* Step indicator wizard */
     .step-indicator { display:flex; justify-content:center; gap:0.5rem; margin-bottom:1.5rem; align-items:center; }
     .step-indicator .step {
-      width:52px; height:52px; border-radius:50%; display:flex; flex-direction:column;
+      width:64px; height:64px; border-radius:50%; display:flex; flex-direction:column;
       align-items:center; justify-content:center; font-weight:700; cursor:pointer;
       background:rgba(255,255,255,0.05); color:var(--text-secondary); border:2px solid rgba(255,255,255,0.15); flex-shrink:0;
     }
@@ -179,20 +180,19 @@
       padding: 0.4rem 0.7rem;
       margin-bottom: 0.5rem;
     }
-    .utxo-fetched-row { display: flex; align-items: center; gap: 0.5rem; }
+    .utxo-fetched-row { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
     .utxo-txid {
       font-family: 'Courier New', monospace; font-size: 0.82rem;
-      color: var(--text-secondary); flex: 1;
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      color: var(--text-secondary); flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere;
     }
-    .utxo-sats { font-weight: bold; color: var(--btc-orange); white-space: nowrap; font-size: 0.95rem; }
+    .utxo-txid b { white-space: nowrap; }
+    .utxo-sats { font-weight: bold; color: var(--btc-orange); white-space: nowrap; font-size: 0.95rem; margin-left: auto; }
     .utxo-fetched .remove { width: 28px; flex: 0 0 28px; padding: 0.15rem; font-size: 0.8rem; margin-top: 0; }
     .utxo-fetched-addr {
       font-family: 'Courier New', monospace; font-size: 0.78rem;
-      color: var(--text-secondary); margin-top: 0.15rem;
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      color: var(--text-secondary); margin-top: 0.15rem; overflow-wrap: anywhere;
     }
-    .utxo-fetched .hw-toggle { margin-top: 0.15rem; }
+    .utxo-fetched .hw-toggle, .utxo-fetched .wif-toggle { margin-top: 0.15rem; }
     .psbt-list-item {
       display: flex; align-items: center; gap: 0.5rem;
       background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.1);
@@ -209,7 +209,7 @@
     .script-label { font-size: 0.85rem; color: var(--text-secondary); margin-top: 0.2rem; }
     [data-output] .row { flex-wrap: nowrap; align-items: flex-start; }
     [data-output] input { padding: 8px 10px; height: auto; }
-    .output-address { flex: 1 1 0; min-width: 80px; }
+    .address-col { flex: 1 1 0; min-width: 80px; }
     .wipe-label {
       display: flex; align-items: center; gap: 2px; width: auto;
       font-size: 0.85rem; color: var(--text-secondary); flex: 0 0 auto; cursor: pointer; white-space: nowrap;
@@ -220,12 +220,29 @@
     pre:empty { display: none; }
     .utxo-source-label { overflow-wrap: anywhere; display: flow-root; }
     #broadcastResult { white-space: pre-wrap; overflow-wrap: anywhere; }
+    /* The whole address, shown under a box too narrow for it. */
+    .full-address { font-family: 'Courier New', monospace; font-size: 0.85rem; overflow-wrap: anywhere; margin-top: 0.25rem; user-select: all; }
+    .hd-addr { font-family: 'Courier New', monospace; min-width: 0; overflow-wrap: anywhere; }
+    .addr-half { display: inline-block; max-width: 100%; }
+    @media (min-width: 561px) { [data-utxo] .row input.sats-box { max-width: 14rem; } }
+    /* Spacing */
+    .intro { margin-bottom: 1.25rem; }
+    #outputsHeading { margin-bottom: 0.35rem; }
+    #outputsHeading + p { margin-bottom: 0.2rem; }
+    #uploadRow { margin-top: 0.8rem; }
+    #combinedResult, #broadcastResult { margin-top: 0.8rem; }
+    #backToCreate { margin-top: 1.5rem; }
+    #combinedDone { display: none; margin-top: 0.8rem; color: var(--success); font-size: 0.9rem; }
+    /* A summary like "PSBT Hex": same marker and weight, 44px to tap. */
+    #combinedRaw { display: none; }
+    #combinedRawToggle { cursor: pointer; color: var(--text-secondary); font-size: 0.85rem; line-height: 44px; }
+    #combinedRaw:not([open]) + #combinedResult.collapsed { display: none; }
     /* Phones: addresses get a full line of their own, so they can be read. */
     @media (max-width: 560px) {
       .container { padding: 1.5rem 0.75rem; }
       .card { padding: 1.25rem 1rem; }
       [data-output] .row, #utxoFetchGroup .row { flex-wrap: wrap; }
-      .output-address, #fetchAddress { flex: 1 1 100% !important; }
+      [data-output] .row > .address-col, #fetchAddress { flex: 1 1 100% !important; }
       [data-output] .row > div { flex: 1 1 0; }
       [data-output] .output-value { width: 100% !important; }
       #fetchUtxosBtn { flex: 1 1 0 !important; }
@@ -283,13 +300,13 @@
 
   <div class="card" id="cardCreate">
     <h2>1. Create PSBT</h2>
-    <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0;">Add inputs from each wallet by fetching UTXOs, set the outputs and fee, then download the unsigned PSBT file. Remove individual UTXOs from the list if you don't want to spend the entire wallet.</p>
+    <p class="intro" style="color:var(--text-secondary);font-size:0.85rem;margin-top:0;">Add inputs from each wallet by fetching UTXOs, set the outputs and fee, then download the unsigned PSBT file. Remove individual UTXOs from the list if you don't want to spend the entire wallet.</p>
 
     <div>
       <h3>Add addresses, WIFs, xpubs, etc.</h3>
       <div id="utxoFetchGroup" style="margin-bottom:1rem;">
         <div class="row">
-          <input class="grow" type="text" id="fetchAddress" placeholder="address, xpub/zpub/vpub, or WIF private key">
+          <input class="grow" type="text" id="fetchAddress" placeholder="address, xpub/zpub, or WIF key">
           <button type="button" id="fetchScanQrBtn" class="btn-secondary" style="width:auto;flex:0 0 auto;padding:0.4rem 0.6rem;" title="Scan QR code">&#x1F4F7;</button>
           <button type="button" id="fetchUtxosBtn" class="btn-secondary" style="width:140px;flex:0 0 140px;">Fetch Unspent</button>
         </div>
@@ -349,6 +366,7 @@
           <input type="text" id="tipAddress" value="bc1qkmg7qek6vuuw6hqp9sm06krzcr7pwd5jhcr43f" readonly style="flex:1;color:var(--text-secondary);cursor:default;">
           <input type="number" id="tipSats" placeholder="sats" style="width:120px;flex:0 0 120px;" min="0">
         </div>
+        <div id="tipAddressFull" class="full-address" aria-hidden="true" style="display:none;color:var(--text-secondary);"></div>
         <p style="color:var(--text-secondary);font-size:0.75rem;margin-top:0.2rem;">Support this open-source project</p>
       </div>
     </div>
@@ -373,7 +391,7 @@
     </div>
 
     <div style="margin-top:1rem;">
-      <h3>Outputs</h3>
+      <h3 id="outputsHeading">Outputs</h3>
       <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0;">Gifting Bitcoin? Create an awesome <a href="https://byteapps.com/bitcoin-gift-paper-wallet/" target="_blank">Paper Wallet!</a></p>
       <div id="outputContainer"></div>
       <button type="button" id="addOutputButton" class="btn-secondary">+ Add Output</button>
@@ -414,7 +432,7 @@
 
     <div id="combineSection">
       <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0;">Upload the signed PSBT(s) from your hardware wallet (via file or QR scan), then combine and finalize. Any hot wallet (WIF) inputs are signed automatically.</p>
-      <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap;">
+      <div id="uploadRow" style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap;">
         <label for="psbtFiles" class="btn-secondary" style="width:auto; flex:0 0 auto; white-space:nowrap; cursor:pointer; display:inline-block; text-align:center;">&#128194; Choose Files</label>
         <input type="file" id="psbtFiles" multiple class="psbt-upload" style="display:none;"/>
         <button type="button" id="scanQrBtn" class="btn-secondary" style="width:auto; flex:0 0 auto; white-space:nowrap; margin-top:0; padding-top:0.5rem; padding-bottom:0.5rem;">&#128247; Scan QR Code</button>
@@ -440,6 +458,8 @@
       </div>
 
       <button id="combinePsbt" class="btn-primary" style="margin-top:0.8rem;">Combine & Finalize</button>
+      <p id="combinedDone" role="status"></p>
+      <details id="combinedRaw"><summary id="combinedRawToggle" aria-controls="combinedResult">Raw transaction</summary></details>
       <pre id="combinedResult"></pre>
     </div>
 
@@ -456,7 +476,7 @@
       <pre id="broadcastResult"></pre>
     </div>
 
-    <button type="button" id="backToCreate" class="btn-secondary" style="margin-top:0.5rem;width:auto;">&larr; Back to Create</button>
+    <button type="button" id="backToCreate" class="btn-secondary" style="width:auto;">&larr; Back to Create</button>
   </div>
 
   <div style="text-align: center; padding: 24px 16px 12px; margin-top: 32px; border-top: 1px solid rgba(255,255,255,0.1); color: var(--text-secondary); font-size: 12px; line-height: 1.6;">

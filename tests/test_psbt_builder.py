@@ -28,6 +28,7 @@ import traceback
 from playwright.sync_api import sync_playwright
 
 from _suite_exit import finish as suite_finish
+from _txid import txid_of
 
 # ============================================================
 # Configuration
@@ -2434,8 +2435,18 @@ def run_tests(page, base_url):
         loaded = False
     h = page.evaluate("() => document.querySelector('#psbtPreview .tx-preview-frame').style.height")
     test("preview: decoder embed loaded from submodule and reported its height", loaded, f"height={h!r}")
-    test("preview: reported height clamped to [160, 3000]px",
-         loaded and 160 <= int(h[:-2]) <= 3000, h)
+    test("preview: reported height clamped to [160, 8000]px",
+         loaded and 160 <= int(h[:-2]) <= 8000, h)
+    heights = page.evaluate("""() => {
+      const f = document.querySelector('#psbtPreview .tx-preview-frame'), was = f.style.height;
+      const seen = [100, 5000, 9000].map(height => {
+        window.dispatchEvent(new MessageEvent('message', { data: { type: 'psbt-decoder:height', height }, origin: 'null', source: f.contentWindow }));
+        return f.style.height;
+      });
+      f.style.height = was;
+      return seen;
+    }""")
+    test("preview: a tall report grows the frame up to 8000px", heights == ["160px", "5000px", "8000px"], f"{heights}")
 
     # Collapse / expand via the heading; the link inside the heading does not toggle
     page.click("#psbtPreview .tx-preview-toggle h3")
@@ -3796,6 +3807,313 @@ def run_tests(page, base_url):
     test("create, preset tip crosses 294 when a coin is added and removed",
          built == [[29476], [29975, 303], [29476]] and said == [], f"{built} {said}")
     gp.close()
+
+    section("45e. Layout polish")
+    ui = page.context.new_page()
+    ui.set_viewport_size({"width": 390, "height": 844})
+    ui.add_init_script("window.__TEST_MODE__ = true;")
+    ui.route("https://mempool.space/**", lambda route, req: route.abort())
+    ui.goto(page.url)
+    ui.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
+    ui.select_option("#network", "mainnet")
+    ui_addr = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+    ui_tr = "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr"
+    sideways = "() => document.documentElement.scrollWidth > innerWidth"
+
+    def echo(box, under):
+        return ui.evaluate("""([b, u]) => {
+          const i = document.querySelector(b), e = document.querySelector(u);
+          return { shown: getComputedStyle(e).display !== 'none' && e.offsetHeight > 0, text: e.textContent,
+                   value: i.value, whole: e.scrollWidth <= e.clientWidth, font: getComputedStyle(e).fontFamily };
+        }""", [box, under])
+
+    ui.fill(".output-address", ui_tr)
+    dest = echo(".output-address", ".output-address + .full-address")
+    test("phone: a destination too long for its box is shown in full below it",
+         dest["shown"] and dest["text"] == ui_tr and dest["whole"] and "Courier" in dest["font"], f"{dest}")
+    tip = echo("#tipAddress", "#tipAddressFull")
+    test("phone: the tip address is readable in full",
+         tip["shown"] and tip["text"] == tip["value"] != "" and tip["whole"], f"{tip}")
+    ui.fill(".output-address", "bc1qshort")
+    test("a destination that fits its box is not repeated", not echo(".output-address", ".output-address + .full-address")["shown"])
+    ui.fill(".output-address", ui_tr)
+
+    ui.set_viewport_size({"width": 320, "height": 844})
+    test("phone: the fetch placeholder fits its box", ui.evaluate("""() => {
+      const i = document.getElementById('fetchAddress'), s = getComputedStyle(i), c = document.createElement('canvas').getContext('2d');
+      c.font = s.fontSize + ' ' + s.fontFamily;
+      return c.measureText(i.placeholder).width <= i.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight);
+    }"""))
+    ui.set_viewport_size({"width": 390, "height": 844})
+
+    ui.click("#addInputButton")
+    manual = """() => { const r = document.querySelector('[data-utxo]'), l = r.querySelector('.script-label'),
+      sats = r.querySelector('input[placeholder=sats]');
+      return { label: getComputedStyle(l).display !== 'none', gap: sats.parentElement.getBoundingClientRect().right - sats.getBoundingClientRect().right }; }"""
+    empty_row = ui.evaluate(manual)
+    ui.fill("[data-utxo] .script-input", P2WPKH_SCRIPT)
+    test("manual row: Address: waits for a script, sats fills its line",
+         not empty_row["label"] and ui.evaluate(manual)["label"] and abs(empty_row["gap"]) < 1, f"{empty_row}")
+    ui.click("[data-utxo] .remove")
+
+    ui.evaluate("""([a, tr]) => {
+      window._fn.addFetchedInput('ab'.repeat(32), 4294967295, 2100000000000000, '0014' + '11'.repeat(20), tr,
+        { xpub: 'x', path: "m/84'/0'/0'/0/0", pubkey: '02' + '11'.repeat(32) });
+      window._fn.addFetchedInput('cd'.repeat(32), 1, 5000, '0014' + '11'.repeat(20), a, null, 'not-a-real-key');
+    }""", [ui_addr, ui_tr])
+    for width in (320, 390):
+        ui.set_viewport_size({"width": width, "height": 844})
+        cut = ui.evaluate("""() => [...document.querySelectorAll('.utxo-fetched-addr, .utxo-txid, .utxo-txid b')]
+          .filter(e => (e.clientWidth && e.scrollWidth > e.clientWidth)
+            || e.getBoundingClientRect().right > e.closest('.utxo-fetched').getBoundingClientRect().right)
+          .map(e => e.className + ' ' + e.tagName + ' ' + e.scrollWidth + '/' + e.clientWidth)""")
+        test(f"{width}px: coin cards cut neither the address nor the output number", cut == [], f"{cut}")
+    ui.set_viewport_size({"width": 390, "height": 844})
+    marks = ui.evaluate("""() => {
+      const [hw, key] = document.querySelectorAll('[data-utxo]');
+      const x = (row, s) => row.querySelector(s).getBoundingClientRect().left - row.querySelector('.utxo-fetched-row').getBoundingClientRect().left;
+      const probe = document.body.appendChild(document.createElement('i')); probe.style.color = 'var(--success)';
+      const success = getComputedStyle(probe).color; probe.remove();
+      return { colours: [...document.querySelectorAll('[data-utxo] .toggle-check')].map(m => getComputedStyle(m).color === success),
+               text: hw.querySelector('.hw-toggle').textContent, keyOnly: x(key, '.wif-toggle'), hw: x(hw, '.hw-toggle') };
+    }""")
+    test("check marks are plain, in the success colour, and still in the toggle text",
+         len(marks["colours"]) >= 2 and all(marks["colours"]) and marks["text"].startswith("\u2714\ufe0e HW wallet info"), f"{marks}")
+    test("a key-only card's toggle lines up with the others", abs(marks["keyOnly"] - marks["hw"]) < 1, f"{marks}")
+
+    ui.evaluate("(z) => { window._fn.openHdImport(z); }", ZPUB84)
+    ui.wait_for_selector("#hdAddrList .hd-addr")
+    for width in (320, 390):
+        ui.set_viewport_size({"width": width, "height": 844})
+        cut = ui.evaluate("""() => [...document.querySelectorAll('#hdAddrList .hd-addr')].filter(e =>
+          e.scrollWidth > e.clientWidth + 1 || e.getBoundingClientRect().right > e.parentElement.getBoundingClientRect().right).length""")
+        test(f"{width}px: the HD list shows whole addresses", cut == 0 and not ui.evaluate(sideways), f"{cut}")
+    ui.click("#hdImportClose")
+
+    spacing = ui.evaluate("""() => {
+      const box = s => document.querySelector(s).getBoundingClientRect();
+      return { intro: box('#utxoFetchGroup').top - box('#cardCreate .intro').bottom - box('#cardCreate h3').height,
+               outputs: box('#outputsHeading + p').top - box('#outputsHeading').bottom };
+    }""")
+    test("spacing around the two headings", spacing["intro"] >= 18 and spacing["outputs"] >= 5, f"{spacing}")
+    label = ui.evaluate("""() => [...document.querySelectorAll('.step')].filter(s => s.offsetWidth).map(s => {
+      const c = s.getBoundingClientRect(), t = document.createRange(); t.selectNodeContents(s.querySelector('small'));
+      const r = t.getBoundingClientRect(), R = c.width / 2 - 2;
+      const dy = Math.abs(r.top + r.height / 2 - (c.top + c.height / 2));
+      return 2 * Math.sqrt(R * R - dy * dy) - r.width; })""")
+    test("step labels have room inside their circles", min(label) >= 6, f"{label}")
+
+    ui.evaluate("() => { window._fn.showCard('cardBroadcast'); document.getElementById('combineSection').style.display = ''; }")
+    combine = """() => { const r = document.getElementById('combinedResult'), d = document.getElementById('combinedDone');
+      return { done: d.offsetHeight ? d.textContent : '', hex: r.offsetHeight > 0, text: r.textContent,
+               primary: document.getElementById('combinePsbt').classList.contains('btn-primary') }; }"""
+    before = ui.evaluate(combine)
+    set_result = "t => { window._fn.finalPsbt = {}; document.getElementById('combinedResult').innerText = t; }"
+    ui.evaluate(set_result, "02" * 120)
+    done = ui.evaluate(combine)
+    test("combined: a sentence replaces the hex and Combine turns secondary",
+         done["done"] == "Combined and finalized. Review below, then broadcast." and not done["hex"]
+         and done["text"] == "02" * 120 and not done["primary"], f"{done}")
+    ui.click("#combinedRawToggle")
+    test("combined: the raw transaction opens on request", ui.evaluate(combine)["hex"])
+    ui.evaluate("() => window._fn.addPsbtToList('again.psbt', 'file', window._Buffer.from('70736274ff00', 'hex'))")
+    test("a new upload makes Combine primary again", ui.evaluate(combine)["primary"])
+    ui.evaluate(set_result, "Error: not a transaction")
+    error = ui.evaluate(combine)
+    test("anything but a transaction stays in plain sight", error["hex"] and error["done"] == "", f"{error}")
+    ui.evaluate("() => window._fn.resetAll()")
+    ui.wait_for_timeout(50)
+    after = ui.evaluate(combine)
+    test("reset restores the first combine state", before == after and after["primary"] and after["done"] == "", f"{before} {after}")
+    # -- addresses wrap in two halves ----------------------------------
+    halves = """sel => [...document.querySelectorAll(sel)].filter(e => e.offsetWidth).map(e => {
+      const parts = [...e.querySelectorAll(':scope > .addr-half')];
+      const lines = n => { const r = document.createRange(); r.selectNodeContents(n);
+        return new Set([...r.getClientRects()].map(x => Math.round(x.top))).size; };
+      getSelection().selectAllChildren(e);
+      const copied = getSelection().toString(); getSelection().removeAllRanges();
+      return { text: e.textContent, copied, parts: parts.map(p => p.textContent.length), halfLines: parts.map(lines),
+               lines: new Set(parts.map(p => p.offsetTop)).size, over: e.scrollWidth > e.clientWidth + 1 }; })"""
+    ui.evaluate("""([a, tr]) => {
+      window._fn.resetAll();
+      for (const [i, x] of [a, tr].entries())
+        window._fn.addFetchedInput('ee'.repeat(32), i, 5000, '0014' + '11'.repeat(20), x);
+    }""", [ui_addr, ui_tr])
+    ui.wait_for_timeout(50)
+    ui.fill(".output-address", ui_tr)
+
+    def whole(found, want):
+        return len(found) == len(want) and all(
+            f["text"] == w == f["copied"] and f["parts"] == [(len(w) + 1) // 2, len(w) // 2]
+            and not f["over"] for f, w in zip(found, want))
+
+    for width in (320, 390, 1100):
+        ui.set_viewport_size({"width": width, "height": 844})
+        ui.wait_for_timeout(100)
+        cards = ui.evaluate(halves, ".utxo-fetched-addr")
+        echoed = ui.evaluate(halves, ".output-address + .full-address")
+        ok_split = whole(cards, [ui_addr, ui_tr]) and (width == 1100 or whole(echoed, [ui_tr]))
+        if width >= 390:
+            ok_split = ok_split and all(f["halfLines"] == [1, 1] for f in cards + echoed)
+        if width == 1100:
+            ok_split = ok_split and all(f["lines"] == 1 for f in cards)
+        test(f"{width}px: card and echo addresses split in the middle and copy exactly", ok_split, f"{cards} {echoed}")
+    ui.set_viewport_size({"width": 390, "height": 844})
+    ui.evaluate("(z) => { window._fn.openHdImport(z); }", ZPUB84)
+    ui.wait_for_selector("#hdAddrList .hd-addr")
+    listed = ui.evaluate(halves, "#hdAddrList .hd-addr")
+    test("HD list addresses split in the middle and copy exactly",
+         len(listed) == 20 and whole(listed, [f["text"] for f in listed])
+         and all(f["halfLines"] == [1, 1] for f in listed), f"{listed[:2]}")
+    ui.click("#hdImportClose")
+    # The longest addresses in the narrowest column: here a half has to break.
+    ui.set_viewport_size({"width": 320, "height": 844})
+    ui.evaluate("""(x) => { window._fn.openHdImport(x); window._fn.hdPickType('p2tr'); }""",
+                ui.evaluate("(z) => window._fn.normalizeExtendedKey(z).key", ZPUB84))
+    ui.wait_for_selector("#hdAddrList .hd-addr")
+    listed = ui.evaluate(halves, "#hdAddrList .hd-addr")
+    test("320px: taproot addresses in the HD list do not overflow and copy exactly",
+         len(listed) == 20 and all(f["text"].startswith("bc1p") and len(f["text"]) == 62 for f in listed)
+         and whole(listed, [f["text"] for f in listed]) and not ui.evaluate(sideways), f"{listed[:2]}")
+    ui.click("#hdImportClose")
+    ui.set_viewport_size({"width": 390, "height": 844})
+    test("the echoes are hidden from screen readers", ui.evaluate(
+        "() => [...document.querySelectorAll('.full-address')].map(e => e.getAttribute('aria-hidden'))") == ["true", "true"])
+
+    ui.set_viewport_size({"width": 1100, "height": 844})
+    ui.click("#addInputButton")
+    sats = ui.evaluate("""() => { const e = document.querySelector('[data-utxo] input[placeholder=sats]');
+      return e.getBoundingClientRect().width / parseFloat(getComputedStyle(document.documentElement).fontSize); }""")
+    test("desktop: the manual row's sats box is capped", 10 < sats <= 14.05, f"{sats}rem")
+    ui.set_viewport_size({"width": 390, "height": 844})
+
+    # -- after a broadcast ---------------------------------------------
+    answer = {}
+    def node(route, req):
+        sent = txid_of(req.post_data)
+        status, body = {"ok": (200, sent), "rejected": (400, "min relay fee not met"),
+                        "junk": (200, "<html>busy</html>"), "other": (200, "ab" * 32)}[answer["as"]]
+        route.fulfill(status=status, content_type="text/plain", body=body,
+                      headers={"Access-Control-Allow-Origin": "*"})
+    ui.route("https://mempool.space/api/tx", node)
+    ui.on("dialog", lambda d: d.accept())
+    state = """() => ({ said: document.getElementById('broadcastResult').textContent,
+      secondary: document.getElementById('broadcastTx').classList.contains('btn-secondary'),
+      primary: document.getElementById('broadcastTx').classList.contains('btn-success'),
+      visible: document.getElementById('broadcastResult').offsetHeight > 0 })"""
+
+    def one_click():
+        ui.evaluate("""() => {
+          window._fn.resetAll();
+          const b = window._bitcoin, kp = window._ECPair.makeRandom({ network: b.networks.bitcoin });
+          const p = b.payments.p2wpkh({ pubkey: kp.publicKey, network: b.networks.bitcoin });
+          window._fn.addFetchedInput('12'.repeat(32), 0, 100000, window._Buffer.from(p.output).toString('hex'),
+            p.address, null, kp.toWIF());
+          window._fn.updateStepLayout();  // as a WIF fetch does
+          window._fn.setLocktimeMode('none');
+        }""")
+        ui.fill("#feeRate", "2")  # mempool.space is not reachable here
+        ui.fill(".output-address", ui_addr)
+        ui.click("#createPsbt")
+        ui.wait_for_selector("#broadcastTx", state="visible")
+
+    one_click()
+    fresh = ui.evaluate(state)
+    test("one-click: Broadcast starts as the green button", fresh["primary"] and fresh["said"] == "", f"{fresh}")
+    for case, start in (("rejected", "Broadcast REJECTED"), ("junk", "Broadcast returned"), ("other", "TXID:")):
+        answer["as"] = case
+        ui.click("#broadcastTx")
+        ui.wait_for_function("s => document.getElementById('broadcastResult').textContent.startsWith(s)", arg=start)
+        seen = ui.evaluate(state)
+        test(f"one-click, {case}: Broadcast stays green", seen["primary"] and not seen["secondary"], f"{seen}")
+    answer["as"] = "ok"
+    ui.click("#broadcastTx")
+    ui.wait_for_function("() => document.getElementById('broadcastResult').textContent.startsWith('Broadcasted TXID')")
+    seen = ui.evaluate(state)
+    test("one-click, sent: the TXID stays in view and Broadcast turns secondary",
+         seen["visible"] and seen["secondary"] and not seen["primary"], f"{seen}")
+    ui.evaluate("() => window._fn.resetAll()")
+    ui.wait_for_timeout(50)
+    seen = ui.evaluate(state)
+    test("reset makes Broadcast green again", seen["primary"] and seen["said"] == "", f"{seen}")
+    one_click()
+    ui.click("#broadcastTx")
+    ui.wait_for_function("() => document.getElementById('broadcastResult').textContent.startsWith('Broadcasted TXID')")
+    ui.click("#backToCreate")
+    ui.click("#createPsbt")  # the key was dropped on success, so this one makes a PSBT
+    ui.wait_for_selector("#psbtResult", state="visible")
+    seen = ui.evaluate(state)
+    test("a new Create clears the old TXID and makes Broadcast green",
+         seen["primary"] and seen["said"] == "", f"{seen}")
+
+    ui.evaluate("() => { window._fn.resetAll(); window._fn.showCard('cardBroadcast'); document.getElementById('combineSection').style.display = ''; document.getElementById('broadcastSection').style.display = ''; }")
+    ui.evaluate(set_result, "02" * 120)
+    said = "t => { document.getElementById('broadcastResult').innerText = t; }"
+    ui.evaluate("""() => {
+      const real = Element.prototype.scrollIntoView;
+      window.__scrolls = [];
+      Element.prototype.scrollIntoView = function (o) { window.__scrolls.push([this.id, o && o.block]); real.call(this, o); };
+    }""")
+    ui.set_viewport_size({"width": 390, "height": 300})
+    ui.evaluate("() => scrollTo(0, 0)")
+    for text in ("Broadcast REJECTED (HTTP 400):\nmin relay fee not met",
+                 "TXID:\n" + "ab" * 32 + "\n\nThis transaction may or may not have been broadcast",
+                 "Offline build: this device has no network access to broadcast with."):
+        ui.evaluate(said, text)
+        seen = ui.evaluate(combine)
+        test(f"combined, {text[:7]!r}: the sentence and button do not change",
+             seen["done"].startswith("Combined and finalized") and ui.evaluate(state)["primary"], f"{seen}")
+    unknown = "TXID:\n" + "ab" * 32 + "\n\nLook up its TXID before spending the same coins again."
+    ui.evaluate(said, unknown)
+    test("no scroll for a rejection, an unknown outcome or offline guidance",
+         ui.evaluate("() => window.__scrolls") == [], f"{ui.evaluate('() => window.__scrolls')}")
+    ui.evaluate("() => { window._fn.finalTxHex = '00'; window._fn.renderFinalPreview(); }")
+    test("a new preview keeps an unknown-outcome message",
+         "Look up its TXID" in ui.evaluate(state)["said"], f"{ui.evaluate(state)}")
+    ui.evaluate(said, "Broadcasted TXID:\n" + "ab" * 32)
+    test("combined, sent: the sentence says so",
+         ui.evaluate(combine)["done"] == "Sent to the network. The transaction ID is below." and ui.evaluate(state)["secondary"])
+    scrolled = ui.evaluate("""() => { const r = document.getElementById('broadcastResult').getBoundingClientRect();
+      return { calls: window.__scrolls, seen: r.top >= -1 && r.bottom <= innerHeight + 1, y: scrollY }; }""")
+    test("sent: the transaction ID is scrolled into view, by the nearest edge",
+         scrolled["calls"] == [["broadcastResult", "nearest"]] and scrolled["seen"] and scrolled["y"] > 0, f"{scrolled}")
+    ui.set_viewport_size({"width": 390, "height": 844})
+    ui.evaluate(set_result, "03" * 120)
+    ui.evaluate("() => { window._fn.finalTxHex = '00'; window._fn.renderFinalPreview(); }")  # as Combine does
+    ui.wait_for_timeout(50)
+    seen = ui.evaluate(combine)
+    test("a new combine restores the first state",
+         seen["done"].startswith("Combined and finalized") and ui.evaluate(state)["primary"], f"{seen}")
+
+    toggle = ui.evaluate("""() => [...['#combinedRawToggle', '#psbtResult summary']].map(s => {
+      const e = document.querySelector(s), c = getComputedStyle(e);
+      return { tag: e.tagName, marker: c.listStyleType, display: c.display, weight: c.fontWeight, size: c.fontSize,
+               height: e.getBoundingClientRect().height }; })""")
+    a, b = toggle
+    test("Raw transaction: 44px, with the marker and weight of PSBT Hex",
+         a["height"] >= 44 and all(a[k] == b[k] for k in ("tag", "marker", "display", "weight", "size")), f"{toggle}")
+    ui.evaluate("() => window._fn.resetAll()")
+    ui.evaluate("() => { window._fn.showCard('cardCreate'); }")
+    ui.fill(".output-address", ui_tr)
+    for width in (320, 390, 768, 1100):
+        ui.set_viewport_size({"width": width, "height": 844})
+        create_ok = not ui.evaluate(sideways)
+        ui.evaluate("t => { window._fn.showCard('cardBroadcast'); document.getElementById('combineSection').style.display = ''; document.getElementById('combinedResult').innerText = t; }", "02" * 300)
+        ui.click("#combinedRawToggle")
+        test(f"{width}px: nothing scrolls sideways", create_ok and not ui.evaluate(sideways))
+        ui.evaluate("() => { document.getElementById('combinedResult').innerText = ''; window._fn.showCard('cardCreate'); }")
+    ui.goto(page.url.replace("index.html", "donate.html"))
+    test("donate: a mouse is told to click and right-click",
+         ui.inner_text("#copyHint").strip() == "Click to open your wallet \u00b7 Right-click to copy", ui.inner_text("#copyHint"))
+    phone = page.context.browser.new_context(is_mobile=True, has_touch=True, viewport={"width": 390, "height": 844})
+    touch = phone.new_page()
+    touch.goto(page.url.replace("index.html", "donate.html"))
+    test("donate: a touch screen is told to tap and press and hold",
+         touch.evaluate("() => matchMedia('(hover: none)').matches")
+         and touch.inner_text("#copyHint").strip() == "Tap to open your wallet \u00b7 Press and hold to copy",
+         touch.inner_text("#copyHint"))
+    phone.close()
+    ui.close()
 
     section("46. Vendored Dependencies (no CDN)")
     # ========================================================

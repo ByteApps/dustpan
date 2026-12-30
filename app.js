@@ -56,6 +56,93 @@
     let fetchScannerStream = null;
     let fetchScannerAnimFrame = null;
 
+    // ── display helpers ─────────────────────────────────────────
+
+    // Collapsible-toggle label, with a green check when the row holds the data.
+    function setToggleLabel(el, checked, text) {
+      el.textContent = text;
+      if (!checked) return;
+      const mark = document.createElement('span');
+      mark.className = 'toggle-check';
+      mark.textContent = '\u2714\uFE0E ';  // FE0E: text glyph, so CSS can colour it
+      el.prepend(mark);
+    }
+
+    // An address as two inline-block halves with nothing between them, so a
+    // wrap lands in the middle and never strands a character or two. A half
+    // breaks inside itself only when it alone is wider than the line.
+    // textContent stays the exact address.
+    function setAddress(el, address) {
+      const text = String(address || '');
+      const mid = Math.ceil(text.length / 2);
+      el.replaceChildren(...[text.slice(0, mid), text.slice(mid)].filter(Boolean).map(half => {
+        const span = document.createElement('span');
+        span.className = 'addr-half';
+        span.textContent = half;
+        return span;
+      }));
+    }
+
+    // Show the whole address under its box whenever the box cannot. Measured
+    // on a canvas: not every browser reports scrollWidth for an input.
+    function syncAddressEcho(input, echo) {
+      const style = getComputedStyle(input);
+      const ctx = document.createElement('canvas').getContext('2d');
+      ctx.font = `${style.fontSize} ${style.fontFamily}`;
+      const room = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      const cut = input.clientWidth > 0 && ctx.measureText(input.value).width > room;
+      setAddress(echo, cut ? input.value : '');
+      echo.style.display = cut ? 'block' : 'none';
+    }
+
+    function bindAddressEcho(input, echo) {
+      const sync = () => syncAddressEcho(input, echo);
+      input.addEventListener('input', sync);
+      new ResizeObserver(sync).observe(input);  // shown, rotated, resized
+    }
+
+    // Once #combinedResult holds a transaction: say so, fold the hex away and
+    // hand the primary look on. Anything that is not hex stays in plain sight.
+    function syncCombineState() {
+      const result = document.getElementById('combinedResult');
+      const isTx = /^[0-9a-f]+$/i.test(result.textContent.trim());
+      const done = document.getElementById('combinedDone');
+      done.textContent = !isTx ? '' : broadcastConfirmed()
+        ? 'Sent to the network. The transaction ID is below.'
+        : finalPsbt
+        ? 'Combined and finalized. Review below, then broadcast.'
+        : 'Signed transaction scanned. Review below, then broadcast.';
+      done.style.display = isTx ? 'block' : 'none';
+      const toggle = document.getElementById('combinedRaw');
+      toggle.style.display = isTx ? 'block' : 'none';
+      result.classList.toggle('collapsed', isTx);  // CSS shows it when the details is open
+      const button = document.getElementById('combinePsbt');
+      const secondary = isTx && psbtAccumulator.length === 0;
+      button.classList.toggle('btn-secondary', secondary);
+      button.classList.toggle('btn-primary', !secondary);
+    }
+    new MutationObserver(() => {
+      document.getElementById('combinedRaw').open = false;
+      syncCombineState();
+    }).observe(document.getElementById('combinedResult'), { childList: true, characterData: true, subtree: true });
+
+    // Only a confirmed TXID counts: not a rejection, not "outcome unknown"
+    // (which also names a TXID), not the offline build's guidance.
+    function broadcastConfirmed() {
+      const said = document.getElementById('broadcastResult').textContent.trim();
+      return /^Broadcasted TXID:\s*[0-9a-f]{64}$/i.test(said);
+    }
+    new MutationObserver(() => {
+      const sent = broadcastConfirmed();
+      const button = document.getElementById('broadcastTx');
+      button.classList.toggle('btn-secondary', sent);
+      button.classList.toggle('btn-success', !sent);
+      if (document.getElementById('combinedResult').textContent) syncCombineState();
+      // After the sentence above has taken its new height.
+      if (sent) document.getElementById('broadcastResult').scrollIntoView({ block: 'nearest' });
+    }).observe(document.getElementById('broadcastResult'), { childList: true, characterData: true, subtree: true });
+    bindAddressEcho(document.getElementById('tipAddress'), document.getElementById('tipAddressFull'));
+
     function addPsbtToList(label, source, data) {
       psbtAccumulator.push({ label, source, data });
       renderPsbtList();
@@ -67,6 +154,7 @@
     }
 
     function renderPsbtList() {
+      if (document.getElementById('combinedResult').textContent) syncCombineState();
       const container = document.getElementById('psbtListContainer');
       const list = document.getElementById('psbtList');
       list.innerHTML = '';
@@ -1153,7 +1241,8 @@
         row.style.cssText = 'display:flex; align-items:center; gap:0.6rem; padding:0.42rem 1.2rem; cursor:pointer; border-bottom:1px solid rgba(255,255,255,0.05); font-size:0.85rem;';
         row.innerHTML = `<input type="checkbox" style="width:auto;" ${hd.selected.has(key) ? 'checked' : ''}>` +
           `<span style="color:var(--text-secondary); font-family:'Courier New',monospace; width:3.2rem; flex:0 0 auto;">${key}</span>` +
-          `<span class="hd-addr" style="font-family:'Courier New',monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${d.address}</span>`;
+          `<span class="hd-addr"></span>`;
+        setAddress(row.querySelector('.hd-addr'), d.address);
         row.querySelector('input').addEventListener('change', (e) => {
           e.target.checked ? hd.selected.add(key) : hd.selected.delete(key);
           hdCounts();
@@ -1722,8 +1811,7 @@
       const fields = row.querySelector('.wif-fields');
       const open = fields && fields.classList.contains('open');
       if (toggle) {
-        const prefix = has ? '✔️ ' : '';
-        toggle.textContent = prefix + (open ? 'WIF private key ▾' : 'WIF private key ▸');
+        setToggleLabel(toggle, has, open ? 'WIF private key ▾' : 'WIF private key ▸');
       }
       if (clearBtn) clearBtn.style.display = has ? '' : 'none';
       if (input) {
@@ -1944,7 +2032,7 @@
         <!-- Row 2 : vout + value -->
         <div class="row" style="margin-top:0.4rem;">
           <input placeholder="vout"  value="${eVout}"  style="width:80px;">
-          <input placeholder="sats" value="${eVal}" style="width:110px;">
+          <input class="grow sats-box" placeholder="sats" value="${eVal}">
         </div>
 
         <!-- scriptPubKey + decoded label -->
@@ -2034,6 +2122,7 @@
         const net  = getSelectedNetwork();
         const addr = decodeAddressFromScript(scriptInput.value.trim(), net);
         labelSpan.textContent = addr ? addr : scriptInput.value.trim() ? 'Invalid scriptPubKey' : '';
+        labelSpan.parentElement.style.display = labelSpan.textContent ? '' : 'none';
         colourField(scriptInput, !!addr);
         updateFeeCalc();        // fee recalculates when value box edited
       };
@@ -2119,7 +2208,7 @@
       const addrEl = document.createElement('div');
       addrEl.className = 'utxo-fetched-addr';
       addrEl.title = String(address || '');
-      addrEl.textContent = String(address || '');
+      setAddress(addrEl, address);
       div.appendChild(addrEl);
 
       if (hwInfo) {
@@ -2194,7 +2283,6 @@
       const xpubInput = div.querySelector('.hw-xpub');
       const pathInput = div.querySelector('.hw-path');
       const pubkeyInput = div.querySelector('.hw-pubkey');
-      const hwPrefix = hwInfo ? '\u2714\uFE0F ' : '';
       if (hwInfo && toggle) {
         xpubInput.value = hwInfo.xpub;
         pathInput.value = hwInfo.path;
@@ -2203,10 +2291,10 @@
         const xfpInput = div.querySelector('.hw-xfp');
         const xfp = hwInfo.xfp || hdFingerprints.get(hwInfo.xpub);
         if (xfpInput && xfp) xfpInput.value = xfp;
-        toggle.textContent = hwPrefix + 'HW wallet info \u25b8';
+        setToggleLabel(toggle, true, 'HW wallet info \u25b8');
         toggle.addEventListener('click', () => {
           const open = hwFields.classList.toggle('open');
-          toggle.textContent = hwPrefix + (open ? 'HW wallet info \u25be' : 'HW wallet info \u25b8');
+          setToggleLabel(toggle, true, open ? 'HW wallet info \u25be' : 'HW wallet info \u25b8');
         });
       }
 
@@ -2251,7 +2339,15 @@
       addrInput.className = 'output-address';
       addrInput.placeholder = 'address';
       addrInput.value = address || '';
-      row.appendChild(addrInput);
+      // The box and, when it cuts the address, the whole address right under it.
+      const addrCol = document.createElement('div');
+      addrCol.className = 'address-col';
+      const fullAddress = document.createElement('div');
+      fullAddress.className = 'full-address';
+      fullAddress.setAttribute('aria-hidden', 'true');  // the box already reads it
+      fullAddress.style.display = 'none';
+      addrCol.append(addrInput, fullAddress);
+      row.appendChild(addrCol);
       const valWrap = document.createElement('div');
       valWrap.style.cssText = 'display:flex;flex-direction:column';
       const valInput = document.createElement('input');
@@ -2282,6 +2378,7 @@
       div.appendChild(row);
 
       document.getElementById('outputContainer').appendChild(div);
+      bindAddressEcho(addrInput, fullAddress);
 
       addrInput.addEventListener('input', () => {
         const net     = getSelectedNetwork();
@@ -3867,6 +3964,9 @@
       const box = document.getElementById(containerId);
       if (!box) return;
       if (!hex) { box.style.display = 'none'; box.innerHTML = ''; return; }
+      // A new transaction: a confirmed TXID belongs to the earlier one. Any
+      // other message (rejected, outcome unknown) stays to be acted on.
+      if (broadcastConfirmed()) document.getElementById('broadcastResult').innerText = '';
       const offline = !!window.__OFFLINE_BUILD__;
       box.innerHTML = `
         <div class="tx-preview-toggle">
@@ -3921,7 +4021,7 @@
       const h = Number(e.data.height);
       if (!Number.isFinite(h)) return;
       document.querySelectorAll('.tx-preview-frame').forEach(f => {
-        if (f.contentWindow === e.source) f.style.height = Math.min(Math.max(h, 160), 3000) + 'px';
+        if (f.contentWindow === e.source) f.style.height = Math.min(Math.max(h, 160), 8000) + 'px';
       });
     });
 
@@ -4864,7 +4964,9 @@
 
     function updateTipAddress() {
       const net = document.getElementById('network').value;
-      document.getElementById('tipAddress').value = TIP_ADDRESSES[net] || TIP_ADDRESSES.mainnet;
+      const tip = document.getElementById('tipAddress');
+      tip.value = TIP_ADDRESSES[net] || TIP_ADDRESSES.mainnet;
+      syncAddressEcho(tip, document.getElementById('tipAddressFull'));
     }
 
     // CSP (script-src 'self') forbids inline onclick="" handlers, so the
