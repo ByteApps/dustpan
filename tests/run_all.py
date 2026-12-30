@@ -198,6 +198,15 @@ def build_plan(args):
     return suites, phases
 
 
+def show_failure(name):
+    """Print the failed checks: on CI the log file is gone after the run."""
+    lines = open(os.path.join(_LOG_DIR, f"{name}.log"), errors="replace").read().splitlines()
+    failed = [l for l in lines if l.lstrip().startswith("\u2717")]
+    aborted = not failed or any("Traceback (most recent call last)" in l for l in lines)
+    for line in failed[:30] + (["  ... end of its log:"] + lines[-40:] if aborted else []):
+        print(f"    | {line[:1000]}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--testnet4", action="store_true",
@@ -234,6 +243,8 @@ def main():
             th.join()
         for s in runnable:
             print(f"  {s.status} {s.name}: {s.detail} [{s.seconds:.0f}s]")
+            if s.status == "FAIL":
+                show_failure(s.name)
 
     if args.require:
         for name in args.only.split(","):
