@@ -38,7 +38,7 @@ TESTNET_P2WPKH = "tb1qczxmfezt4ucp6lwyyh2cu7e63cj20z3mja9lka"
 # ByteApps custom-domain Pages (same layout as riff.byteapps.com).
 PROD_HOST = "dustpan.byteapps.com"
 PROD_ORIGIN = f"https://{PROD_HOST}"
-PINNED_DECODER = "e249cdf5d588f264efec4b9edd50672ca76358ca"
+PINNED_DECODER = "44575fa52ea1bc93a9054c0861febfa8af03dc0f"
 
 # Old ObjSal Pages / repo locations that must not remain in Dustpan sources.
 FORBIDDEN_URL_SNIPPETS = (
