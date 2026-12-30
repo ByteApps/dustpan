@@ -139,6 +139,8 @@ Open the **Backend** collapsible near the network dropdown, paste your server's 
 - **Tunnel it over SSH** (the easy path, and the one that keeps the CSP as strict as it already is): `ssh -L 3006:umbrel.local:3006 user@yournode`, then point the Backend field at `http://127.0.0.1:3006`.
 - **Self-host these static files** on the same origin as your backend -- same-origin is always allowed, and this is how a fully self-hosted deployment (frontend + electrs behind one reverse proxy) works.
 
+From an `https://` page such as dustpan.byteapps.com, Safari does not connect to a node on `http://localhost` or `http://127.0.0.1` at all, and Chrome first asks for permission to reach the local network; [running Dustpan from your own computer](#local-development-regtest) (`python3 server/server.py 8000`) avoids both.
+
 Every other endpoint (`/address/:addr/utxo`, `/tx/:txid/hex`, `POST /tx`, `/blocks/tip/height`) is stock esplora already, so a plain electrs or esplora instance needs no adapter. Fee-rate estimation additionally falls back automatically: the app tries mempool.space's richer `/v1/fees/recommended` first, and if that 404s (a stock esplora backend doesn't serve it) falls back to esplora's plain `/fee-estimates` map (confirmation-target -> sat/vB), synthesizing the same Fast/Med/Slow preset shape from it. If neither endpoint answers, fee entry falls back to manual, same as it always has.
 
 **Tails / offline build:** this feature only makes sense for the **online** build on a normal desktop browser. Tor Browser on Tails can't reach `localhost` at all, and the offline build's CSP is `connect-src 'none'` -- no network request can succeed from it, custom backend or otherwise -- so the whole Backend section is hidden there.

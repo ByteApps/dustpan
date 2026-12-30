@@ -147,6 +147,50 @@ def raw_req(port, path, host, origin=None, method="GET"):
         conn.close()
 
 
+def test_foreign_pages():
+    """A page of another program on this computer can reach the port. It must
+    not make the node look up or send anything, unless --allow-origin says so."""
+    section("H6. Other pages on this computer")
+
+    def ask(port, path, **headers):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", path, headers={k.replace("_", "-"): v for k, v in headers.items()})
+            r = conn.getresponse()
+            return r.status, r.headers.get("Access-Control-Allow-Origin"), r.read()
+        finally:
+            conn.close()
+
+    page = "http://localhost:3000"
+    for allow in ([], ["--allow-origin", page]):
+        proc = None
+        try:
+            proc, port, _ = start_server_proc(allow)
+            st, cors, _ = ask(port, "/api/health", Origin=page)
+            if allow:
+                test("--allow-origin: that page is answered", (st, cors) == (200, page), f"{st} {cors}")
+                st, _, _ = ask(port, "/api/health", Origin="http://localhost:3001")
+                test("--allow-origin: another page is still refused", st == 403, f"status={st}")
+                continue
+            test("GET /api from a page on another port is refused", st == 403 and cors != page, f"{st} {cors}")
+            for site in ("same-site", "cross-site"):  # what <img>, no-cors fetch and links send
+                st, _, _ = ask(port, "/api/health", Sec_Fetch_Site=site)
+                test(f"GET /api without Origin, Sec-Fetch-Site {site}: refused", st == 403, f"status={st}")
+            for site in ("same-origin", "none"):
+                st, _, _ = ask(port, "/api/health", Sec_Fetch_Site=site)
+                test(f"GET /api, Sec-Fetch-Site {site}: answered", st == 200, f"status={st}")
+            st, _, _ = ask(port, "/api/health")
+            test("GET /api from a program (no browser headers): answered", st == 200, f"status={st}")
+            st, _, _ = ask(port, "/index.html", Sec_Fetch_Site="cross-site")
+            test("a link to the page itself still works", st == 200, f"status={st}")
+        finally:
+            stop_server(proc)
+    for bad in ("localhost:3000", "*", "http://localhost:3000/"):
+        r = subprocess.run([sys.executable, os.path.join(_ROOT, "server", "server.py"), "0", "--allow-origin", bad],
+                           capture_output=True, text=True, timeout=15)
+        test(f"--allow-origin {bad} is refused at start", r.returncode == 2 and "--allow-origin needs" in r.stderr, r.stderr[-200:])
+
+
 def test_qr_scanner_allowlist():
     section("H2. QR scanner page is served; the rest of tools/ is not")
     proc = None
@@ -210,8 +254,10 @@ def test_host_and_origin(lan):
         accepted("loopback IP", f"127.0.0.1:{port}", local)
         accepted("localhost", f"localhost:{port}", f"http://localhost:{port}")
         accepted("bracketed ::1", f"[::1]:{port}", f"http://[::1]:{port}")
-        accepted("loopback Origin on another port", f"127.0.0.1:{port}",
-                 "http://localhost:5173")
+        accepted("another loopback name, same port", f"127.0.0.1:{port}", f"http://localhost:{port}")
+        accepted("SSH tunnel on another port", "localhost:9000", "http://localhost:9000")
+        refused("loopback page on another port", f"127.0.0.1:{port}", "http://localhost:5173")
+        refused("https loopback page", f"127.0.0.1:{port}", f"https://127.0.0.1:{port}")
         refused("Origin null", f"127.0.0.1:{port}", "null")
         refused("foreign Origin", f"127.0.0.1:{port}", "https://evil.example")
         refused("Origin with userinfo", f"127.0.0.1:{port}",
@@ -601,6 +647,7 @@ def main():
     test_qr_scanner_allowlist()
     test_host_and_origin(lan=False)
     test_host_and_origin(lan=True)
+    test_foreign_pages()
     test_credential_env()
     test_many_requests()
 

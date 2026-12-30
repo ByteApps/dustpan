@@ -344,6 +344,7 @@
         if (/^[0-9a-fA-F]+$/.test(data) && data.length >= 10 && data.length % 2 === 0) {
           const versionHex = data.substring(0, 8).toLowerCase();
           if (versionHex === '01000000' || versionHex === '02000000') {
+            const started = performance.now();
             const scanErr = checkFinalTx(data.toLowerCase());
             if (scanErr) {
               stopQrScanner();
@@ -361,6 +362,7 @@
             document.getElementById('combinedResult').innerText = finalTxHex;
             // Show broadcast section (already on the broadcast card)
             document.getElementById('broadcastSection').style.display = '';
+            finalTransactionShown(started);
             return;
           }
         }
@@ -783,12 +785,14 @@
         }
         throw new Error(`API error: ${resp.status}`);
       }
+      // Not resp.json(): Safari's error for bad JSON is not a SyntaxError. An error
+      // while reading is the network's, so it stays outside the try.
+      const answer = await resp.text();
       let body;
       try {
-        body = await resp.json();
-      } catch (e) {
-        if (e instanceof SyntaxError) throw bad('not valid JSON');
-        throw e;
+        body = JSON.parse(answer);
+      } catch {
+        throw bad('not valid JSON');
       }
       if (!Array.isArray(body)) throw bad('UTXO list is not an array');
       const seen = new Set();
@@ -970,6 +974,15 @@
       "  (b) Self-host these static files on the same origin as your backend " +
       "(same-origin is always allowed).";
 
+    // An https page and an http node on this computer: the browser itself may refuse,
+    // or hold the request until the user allows it.
+    function localNodeHint(base) {
+      const u = new URL(base);
+      if (location.protocol !== 'https:' || u.protocol !== 'http:' || !/^(localhost|127\.0\.0\.1)$/.test(u.hostname)) return '';
+      return 'Safari does not let an https:// page connect to a node on http://. Chrome asks for permission to ' +
+        'reach the local network: allow it and try again. Or run Dustpan from your own computer.\n\n';
+    }
+
     // Accepts only: same-origin ('self'), https://mempool.space (any path),
     // or localhost/127.0.0.1 on any port with http or https -- exactly what
     // the CSP connect-src directive allows. Anything else is rejected here
@@ -1007,10 +1020,10 @@
         return { height };
       } catch (e) {
         if (e instanceof TypeError) {
-          return { error: `Request blocked before it left the page. ${BACKEND_BLOCKED_EXPLANATION}` };
+          return { error: `${localNodeHint(base)}Request blocked before it left the page. ${BACKEND_BLOCKED_EXPLANATION}` };
         }
         if (e.name === 'TimeoutError' || e.name === 'AbortError') {
-          return { error: 'Backend did not respond within 10 seconds.' };
+          return { error: `${localNodeHint(base)}Backend did not respond within 10 seconds.` };
         }
         return { error: `Could not reach backend: ${e.message || e}` };
       }
@@ -2162,6 +2175,32 @@
         setTimeout(resolve, 200);
         requestAnimationFrame(() => setTimeout(resolve, 0));  // the callback itself runs before the paint
       });
+    }
+
+    // Clicks made while the page was frozen arrive afterwards, and could land on a
+    // Broadcast button that was not there yet. So a click counts only if it was made
+    // after the final transaction was painted, and after slow work only once there
+    // was time to see it: that also covers a browser whose event times are no use.
+    const SLOW_WORK_MS = 500, LOOK_FIRST_MS = 700;
+    let finalShown = { painted: 0, from: 0 };  // Infinity: not painted yet
+
+    // Call it where a final transaction is put on the page; `started` is when the
+    // work for it began (performance.now()). Does not wait.
+    function finalTransactionShown(started) {
+      const mine = finalShown = { painted: Infinity, from: Infinity };
+      afterPaint().then(() => {
+        mine.painted = performance.now();
+        mine.from = mine.painted + (mine.painted - started > SLOW_WORK_MS ? LOOK_FIRST_MS : 0);
+      });
+    }
+
+    function clickedTooEarly(event) {
+      const now = performance.now();
+      if (now < finalShown.from) return true;
+      // Queued clicks arrive at once when the page is free again. A minute later an
+      // early time can only be a wrong clock, which must not block the button for good.
+      const made = event ? event.timeStamp : 0;
+      return made > 0 && made < finalShown.from && now - finalShown.from < 60000;
     }
 
     function resetAll() {
@@ -4424,6 +4463,7 @@
       // the form now belongs to a new page. Stop without a word; going on would
       // create, or even sign, a transaction nobody asked for.
       const session = pageSession;
+      const started = performance.now();
       let kept = false;  // this click has replaced lastPsbt
       try {
         // Before the waits only to answer at once; the check after them decides.
@@ -4581,6 +4621,7 @@
           // Jump to broadcast
           setStep(2);
           showCard('cardBroadcast');
+          finalTransactionShown(started);
           return;
         }
 
@@ -4720,6 +4761,7 @@
 
     // Synchronous from start to end; keep it so.
     function combineAndFinalize() {
+      const started = performance.now();
       if (psbtAccumulator.length === 0) {
         return alert("Please upload PSBT files or scan QR codes first");
       }
@@ -4846,12 +4888,14 @@
         renderPsbtList();
         // Show broadcast section (already on the broadcast card)
         document.getElementById('broadcastSection').style.display = '';
+        finalTransactionShown(started);
       } catch (e) {
         alert("Error combining/finalizing PSBTs: " + e.message);
       }
     }
 
-    document.getElementById('broadcastTx').onclick = async () => {
+    document.getElementById('broadcastTx').onclick = async (event) => {
+      if (clickedTooEarly(event)) return;
       if (!finalTxHex) return alert("No finalized transaction available");
       const witErr = checkFinalTx(finalTxHex, finalPsbt);
       if (witErr) return alert('Not broadcasting:\n\n' + witErr);

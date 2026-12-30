@@ -92,6 +92,7 @@ _STATIC_DENY_NAMES = frozenset({
 
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+_extra_origins = frozenset()  # --allow-origin
 _HOSTPORT_RE = re.compile(
     r"(?:\[(?P<v6>[0-9A-Fa-f:.]+)\]|(?P<name>[^\[\]:/?#@\s]+))(?::(?P<port>[0-9]{1,5}))?")
 
@@ -141,17 +142,33 @@ def _host_header_ok(handler) -> bool:
 
 
 def _origin_allowed(handler, origin: str) -> bool:
-    """Loopback origins, plus (--lan only) exactly the page's own origin:
-    http, with the same host and port as the Host header. "null" fails."""
+    """The page this server serves: http, with the same host and port as the
+    Host header (any loopback name counts as the same host). Pages of other
+    programs on this computer use another port and are refused: they could look
+    up addresses and broadcast. --allow-origin admits one. "null" fails."""
+    if origin in _extra_origins:
+        return True
     scheme, sep, rest = origin.partition("://")
     if not sep or scheme not in ("http", "https"):
         return False
     parsed = _split_hostport(rest)
     if not parsed:
         return False
-    if parsed[0] in _LOOPBACK_HOSTS:
-        return True
-    return _is_lan() and scheme == "http" and parsed == _request_host(handler)
+    own = _request_host(handler)
+    if scheme != "http" or not own:
+        return False
+    if parsed[0] in _LOOPBACK_HOSTS and own[0] in _LOOPBACK_HOSTS:
+        return parsed[1] == own[1]
+    return _is_lan() and parsed == own
+
+
+def _foreign_page(handler) -> bool:
+    """True when a browser says another page is asking. A plain GET carries no
+    Origin, so Sec-Fetch-Site covers it; other programs send neither."""
+    origin = (handler.headers.get("Origin") or "").strip()
+    if origin:
+        return not _origin_allowed(handler, origin)
+    return (handler.headers.get("Sec-Fetch-Site") or "").strip() in ("cross-site", "same-site")
 
 
 def _cors_origin_for_request(handler):
@@ -694,7 +711,7 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=_PROJECT_ROOT, **kwargs)
 
     def do_OPTIONS(self):
-        # Preflight for browser tools hitting the API from another loopback port.
+        # Preflight, for a page admitted by --allow-origin.
         if not _host_header_ok(self):
             self.send_error(400, "Invalid Host")
             return
@@ -736,6 +753,9 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
             return
         parsed = urlparse(self.path)
         path = parsed.path
+        if path.startswith("/api/") and _foreign_page(self):
+            self._send_json({"error": "Foreign origin"}, 403)
+            return
 
         if path == "/api/health":
             self._handle_health()
@@ -759,8 +779,7 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
         if not _host_header_ok(self):
             self._send_json({"error": "Invalid Host"}, 400)
             return
-        origin = (self.headers.get("Origin") or "").strip()
-        if origin and not _origin_allowed(self, origin):
+        if _foreign_page(self):
             self._send_json({"error": "Foreign origin"}, 403)
             return
         parsed = urlparse(self.path)
@@ -1071,11 +1090,18 @@ if __name__ == "__main__":
                         help="--connect only; prefer --rpccookie or env "
                              "DUSTPAN_RPCPASSWORD / BITCOIN_RPC_PASSWORD so the "
                              "secret is not on argv")
+    parser.add_argument("--allow-origin", action="append", default=[], metavar="ORIGIN",
+                        help="also accept requests from this page, for example "
+                             "http://localhost:3000 (repeatable; default: only this server's own page)")
     parser.add_argument("--lan", action="store_true",
                         help="bind 0.0.0.0 instead of 127.0.0.1 (exposes the "
                              "server on all interfaces; default is localhost-only). "
                              "Open it by IP address: other host names are refused")
     args = parser.parse_args()
+    for origin in args.allow_origin:
+        if not re.fullmatch(r"https?://[^/\s@?#]+", origin):
+            parser.error(f"--allow-origin needs an origin like http://localhost:3000, got {origin!r}")
+    _extra_origins = frozenset(args.allow_origin)
 
     if args.regtest and args.connect is not None:
         parser.error("--regtest and --connect are mutually exclusive")

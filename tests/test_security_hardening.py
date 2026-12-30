@@ -2905,6 +2905,258 @@ def large_sections(browser, base):
     page.context.close()
 
 
+def click_sections(browser, base):
+    """Clicks made while the page was busy, Safari's JSON errors, an https page and a local node."""
+    cors = {"Access-Control-Allow-Origin": "*"}
+    posts, dialogs, asked = [], [], []
+    utxo = {"answer": (200, "[]")}
+    probe = {"answer": None}  # None: no answer
+    root, secure = base.rsplit("/", 1)[0], "https://dustpan.test"
+
+    def route(rt, req):
+        url = req.url
+        if url.startswith(secure):  # the same files on an https:// page
+            return rt.fulfill(response=rt.fetch(url=root + url[len(secure):]))
+        if req.method == "POST" and url.endswith("/tx"):
+            posts.append(req.post_data)
+            return rt.fulfill(status=200, content_type="text/plain", headers=cors, body=txid_of(req.post_data))
+        if url.startswith(("http://127.0.0.1:9/", "http://localhost:9/", "https://localhost:9/")):
+            if probe["answer"] is None:
+                return rt.abort()
+            return rt.fulfill(status=probe["answer"][0], content_type="text/plain", headers=cors, body=probe["answer"][1])
+        if url.endswith("/blocks/tip/height"):
+            return rt.fulfill(status=200, content_type="text/plain", body="900000", headers=cors)
+        if "/address/" in url:
+            asked.append(url)
+            return rt.fulfill(status=utxo["answer"][0], content_type="application/json", headers=cors, body=utxo["answer"][1])
+        if url.startswith((root, "data:", "blob:")):
+            return rt.continue_()
+        return rt.abort()
+
+    def open_page(url=base):
+        page = browser.new_context().new_page()
+        page.add_init_script("window.__TEST_MODE__ = true;")
+        page.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
+        page.route("**/*", route)
+        page.goto(url)
+        page.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=20000)
+        page.select_option("#network", "testnet")
+        page.evaluate(SIGNING_HELPERS_JS)
+        return page
+
+    page = open_page()
+    page.evaluate("""() => {
+      const proto = window._bitcoin.Psbt.prototype, raf = window.requestAnimationFrame, later = window.setTimeout;
+      const own = Object.getOwnPropertyDescriptor(Event.prototype, 'timeStamp');
+      // The first signature takes ms: the page is frozen that long.
+      T.slow = (ms) => { let first = true; T.frozen = 0;
+        proto.signInput = function (...a) {
+          if (first) { first = false; T.frozen = performance.now(); while (performance.now() - T.frozen < ms); T.thawed = performance.now(); }
+          return T.realSign.apply(this, a); }; };
+      T.clicks = [];
+      document.addEventListener('click', e => T.clicks.push({ id: e.target.id, real: e.isTrusted,
+        made: own.get.call(e), came: performance.now() }), true);
+      // When the first frame with the Broadcast button on it was painted.
+      T.watchPaint = () => { T.painted = 0; const b = document.getElementById('broadcastTx');
+        const look = () => b.offsetParent ? later.call(window, () => { T.painted = performance.now(); }, 0) : raf.call(window, look);
+        raf.call(window, look); };
+      T.clock = (f) => Object.defineProperty(Event.prototype, 'timeStamp', f ? { configurable: true, get: f } : own);
+      const held = [];
+      T.holdPaint = () => { window.requestAnimationFrame = f => (held.push(f), 0);
+        window.setTimeout = (f, ms, ...a) => ms === 200 ? (held.push(f), 0) : later.call(window, f, ms, ...a); };
+      T.releasePaint = () => { window.requestAnimationFrame = raf; window.setTimeout = later; held.splice(0).forEach(f => f()); };
+    }""")
+
+    def fill(kind):
+        """A one-click Create of 51 coins, or a signed upload for Combine; returns the button that starts it."""
+        page.evaluate("() => { T.stopCounting(); T.form(Array.from({ length: 51 }, () => [T.key('p2wpkh'), true]), 5064800);"
+                      " document.getElementById('feeRate').value = '10'; window._fn.updateOutputPercentages(); window._fn.updateStepLayout(); }")
+        if kind == "Combine":
+            page.evaluate("""() => { const k = T.key('p2wpkh'); T.form([[T.key('p2wpkh'), true], [k, false]], 150000);
+              window._fn.updateStepLayout(); T.other = k; }""")
+            page.click("#createPsbt")
+            page.wait_for_function("() => window._fn.lastPsbt")
+            page.evaluate("() => { const p = T.created(); T.upload(T.sign(p, 1, T.other, 1)); }")
+            page.click("#nextToSign")
+        page.wait_for_timeout(300)
+        page.evaluate("() => { T.clicks.length = 0; T.watchPaint(); }")
+        posts.clear()
+        dialogs.clear()
+        return "#combinePsbt" if kind == "Combine" else "#createPsbt"
+
+    def where():
+        """The middle of the Broadcast button, without scrolling to it."""
+        return page.evaluate("""() => { const r = document.getElementById('broadcastTx').getBoundingClientRect();
+          return [r.x + r.width / 2, r.y + r.height / 2, scrollY]; }""")
+
+    def seen(at=0):
+        """Wait until `at` ms after the final transaction was painted."""
+        page.wait_for_function("(ms) => T.painted && performance.now() >= T.painted + ms", arg=at, polling=10)
+
+    def arrived():
+        return page.evaluate("() => T.clicks.filter(c => c.id === 'broadcastTx')")
+
+    # ----------------------------------------------------------
+    section("Click A. A click made while the page was frozen does not broadcast")
+    # ----------------------------------------------------------
+    page.set_viewport_size({"width": 1280, "height": 2400})  # both cards fit, so nothing scrolls
+    # A dry run tells where the Broadcast button will be.
+    page.evaluate("() => T.slow(0)")
+    page.click(fill("Create"))
+    seen(300)
+    x, y, _ = where()
+    for clock, js in (("", "null"), (", event times are 0", "() => 0"), (", event times count from 1970", "() => Date.now()")):
+        start = fill("Create")
+        page.evaluate(f"() => {{ T.slow(2000); T.clock({js}); }}")
+        page.click(start)  # returns at the wait before the freeze
+        time.sleep(0.7)
+        page.mouse.click(x, y)  # real input for a page that cannot answer: returns after the freeze
+        got = arrived()
+        frozen = page.evaluate("() => [T.frozen, T.thawed]")
+        print(f"    sent in the freeze {[round(v) for v in frozen]}: "
+              + str([[round(c['made']), round(c['came'])] for c in got]))
+        page.wait_for_timeout(200)
+        test(f"a click in the freeze reaches the Broadcast button and sends nothing{clock}",
+             len(got) == 1 and got[0]["real"] and not posts and not dialogs, f"{got} {len(posts)} {dialogs}")
+        seen(1000)
+        page.mouse.click(x, y)
+        page.wait_for_timeout(300)
+        test(f"the button works afterwards{clock}", len(posts) == 1 and not dialogs, f"{len(posts)} {dialogs}")
+    page.evaluate("() => T.clock(null)")
+
+    for kind in ("Create", "Combine"):
+        start = fill(kind)
+        page.evaluate("() => T.slow(1200)")
+        page.click(start)
+        seen(150)
+        bx, by, _ = where()
+        page.mouse.click(bx, by)
+        page.wait_for_timeout(200)
+        early = [len(arrived()), len(posts)]
+        seen(1000)
+        page.mouse.click(bx, by)
+        page.wait_for_timeout(300)
+        test(f"{kind}, slow: a click just after it shows is ignored, a later one sends", early == [1, 0] and len(posts) == 1
+             and not dialogs, f"{early} {len(posts)} {dialogs}")
+
+    start = fill("Combine")
+    page.evaluate("() => T.slow(0)")
+    page.click(start)
+    seen(50)
+    page.mouse.click(*where()[:2])
+    page.wait_for_timeout(300)
+    test("control: Combine, fast: a click just after it shows sends", len(posts) == 1 and not dialogs, f"{len(posts)} {dialogs}")
+
+    page.evaluate("() => { T.stopCounting(); T.form([[T.key('p2wpkh'), true]]); window._fn.updateStepLayout(); }")
+    posts.clear()
+    dialogs.clear()
+    page.evaluate("() => { T.clicks.length = 0; T.holdPaint(); }")
+    page.click("#createPsbt")
+    page.wait_for_timeout(200)
+    at = where()[:2]
+    page.mouse.click(*at)
+    page.wait_for_timeout(200)
+    early = [len(arrived()), len(posts)]
+    page.evaluate("() => T.releasePaint()")
+    page.wait_for_timeout(100)
+    page.mouse.click(*at)
+    page.wait_for_timeout(300)
+    test("one coin, fast: ignored before the paint, sent right after it", early == [1, 0] and len(posts) == 1 and not dialogs,
+         f"{early} {len(posts)} {dialogs}")
+    # An event made before the paint that arrives after it, with nothing slow in between
+    page.evaluate("() => { T.form([[T.key('p2wpkh'), true]]); window._fn.updateStepLayout(); window.OLD = new MouseEvent('click', { bubbles: true }); }")
+    posts.clear()
+    page.wait_for_timeout(50)
+    page.click("#createPsbt")
+    page.wait_for_timeout(300)
+    page.evaluate("() => document.getElementById('broadcastTx').dispatchEvent(window.OLD)")
+    page.wait_for_timeout(200)
+    test("fast: a click made before the paint and delivered after it is ignored", not posts, f"{len(posts)}")
+    posts.clear()
+    page.evaluate("""() => { const real = performance.now.bind(performance); performance.now = () => real() + 120000;
+      document.getElementById('broadcastTx').dispatchEvent(window.OLD); performance.now = real; }""")
+    page.wait_for_timeout(300)
+    test("control: event times that stay behind for minutes do not block the button for good", len(posts) == 1, f"{len(posts)}")
+
+    raw = page.evaluate("() => { const k = T.key('p2wpkh'); return T.finalHex(T.sign(T.psbt(k), 0, k, 1)); }")
+    posts.clear()
+    page.evaluate("""(hex) => { window._fn.resetAll(); window._fn.showCard('cardBroadcast');
+      window._fn.handleScannedQR(hex); document.getElementById('broadcastTx').click(); }""", raw)
+    page.wait_for_timeout(200)
+    early = len(posts)
+    page.wait_for_timeout(900)
+    page.click("#broadcastTx")
+    page.wait_for_timeout(300)
+    test("a scanned transaction: the same", early == 0 and posts == [raw], f"{early} {len(posts)} {dialogs}")
+
+    # ----------------------------------------------------------
+    section("Click B. Bad JSON is reported once, also where json() throws no SyntaxError")
+    # ----------------------------------------------------------
+    page.evaluate("""() => { window._fn.resetAll(); window.REAL_JSON = Response.prototype.json;
+      Response.prototype.json = async function () { try { return JSON.parse(await this.text()); }
+        catch { throw new DOMException('The string did not match the expected pattern.', 'SyntaxError'); } }; }""")
+
+    tpub = page.evaluate("""() => { const v = window.__vendor;
+      return v.BIP32Factory(v.ecc).fromSeed(window._Buffer.alloc(32, 5), window._bitcoin.networks.testnet).derivePath("m/84'/1'/0'").neutered().toBase58(); }""")
+
+    def import_first():
+        """Import the first address of a wallet: the lookup that is repeated when it fails."""
+        page.evaluate("() => window._fn.resetAll()")
+        page.fill("#fetchAddress", tpub)
+        page.click("#fetchUtxosBtn")
+        page.click(".hd-type-card >> nth=0")
+        page.click("#hdAddrList input >> nth=0")
+        asked.clear()
+        page.click("#hdImportGo")
+        page.wait_for_timeout(1800)
+        said = page.inner_text("#hdImportOverlay") + page.text_content("#fetchStatus")
+        page.evaluate("() => { document.getElementById('hdImportOverlay').style.display = 'none'; }")
+        return len(asked), " ".join(said.split())[-300:]
+
+    utxo["answer"] = (200, "<html>busy</html>")
+    count, said = import_first()
+    test("bad JSON as in Safari: asked once, 'not valid JSON'", count == 1 and "not valid JSON" in said, f"{count} {said}")
+    utxo["answer"] = (200, "[]")
+    page.evaluate("""() => { T.reads = 0; Response.prototype.json = window.REAL_JSON;
+      for (const how of ['json', 'text']) { const real = Response.prototype[how];
+        Response.prototype[how] = function () { return this.url.includes('/address/') && !T.reads++
+          ? Promise.reject(new TypeError('network error')) : real.call(this); }; } }""")
+    count, said = import_first()
+    test("control: the connection lost while reading: asked again", count == 2 and "network error" not in said, f"{count} {said}")
+    page.context.close()
+
+    # ----------------------------------------------------------
+    section("Click C. A local node from an https page: the message says what the browser does")
+    # ----------------------------------------------------------
+    def apply(on, url):
+        on.evaluate("() => { document.getElementById('backendBody').style.display = ''; }")
+        on.fill("#backendUrl", url)
+        on.click("#backendApply")
+        on.wait_for_function("() => !/^Checking/.test(document.getElementById('backendStatus').textContent)", timeout=15000)
+        return on.text_content("#backendStatus")
+
+    page = open_page(secure + "/index.html")
+    for url in ("http://127.0.0.1:9/api", "http://localhost:9/api"):
+        said = apply(page, url)
+        test(f"https page, {url}, no answer: Safari, Chrome and running it yourself", said.startswith("Not saved -- Safari does not")
+             and "Chrome asks for permission" in said and "from your own computer" in said and "security policy" in said, said)
+    page.evaluate("""() => { window.REAL_FETCH = window.fetch;
+      window.fetch = () => Promise.reject(new DOMException('signal timed out', 'TimeoutError')); }""")
+    said = apply(page, "http://127.0.0.1:9/api")
+    test("the same when the request is held until it times out", "Safari does not" in said and "within 10 seconds" in said, said)
+    page.evaluate("() => { window.fetch = async () => new Response('no', { status: 502 }); }")
+    said = apply(page, "http://127.0.0.1:9/api")
+    test("control: a node that answers with an error", "HTTP 502" in said and "Safari" not in said, said)
+    page.evaluate("() => { window.fetch = window.REAL_FETCH; }")
+    said = apply(page, "https://localhost:9/api")
+    test("control: a node on https", said.startswith("Not saved") and "Safari" not in said, said)
+    page.context.close()
+    page = open_page()
+    said = apply(page, "http://127.0.0.1:9/api")
+    test("control: an http page", said.startswith("Not saved") and "Safari" not in said, said)
+    page.context.close()
+
+
 def main():
     global _fail
     port = free_port()
@@ -3389,6 +3641,7 @@ def main():
 
             signing_sections(browser, base)
             large_sections(browser, base)
+            click_sections(browser, base)
 
             # ----------------------------------------------------------
             section("Donation / tip address: ByteApps mainnet destination")
