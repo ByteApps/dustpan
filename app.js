@@ -533,6 +533,7 @@
       const want = String(txid || '').trim().toLowerCase();
       if (!/^[0-9a-f]{64}$/.test(want)) throw new Error('Invalid txid');
       if (rawTxCache.has(want)) return rawTxCache.get(want);
+      if (window.__OFFLINE_BUILD__) throw new Error('Offline build: no network lookups');
       const base = getMempoolBaseUrl();
       // Bounded: this is awaited inside the Create click; a stalled
       // mempool.space response used to hang creation with no feedback.
@@ -1940,7 +1941,7 @@
         clearRowWif(div);
         div.remove();
         removeOrphanedSourceLabels();
-        updateFeeCalc();
+        updateOutputPercentages();  // tip preset + wipe value follow the inputs
         updateStepLayout();
       });
 
@@ -1985,7 +1986,7 @@
       const updateLabel = () => {
         const net  = getSelectedNetwork();
         const addr = decodeAddressFromScript(scriptInput.value.trim(), net);
-        labelSpan.textContent = addr ? addr : 'Invalid scriptPubKey';
+        labelSpan.textContent = addr ? addr : scriptInput.value.trim() ? 'Invalid scriptPubKey' : '';
         colourField(scriptInput, !!addr);
         updateFeeCalc();        // fee recalculates when value box edited
       };
@@ -2368,6 +2369,129 @@
       return outputs;
     }
 
+    // [script, standard dust limit in sats, size of an input spending it in vB]
+    const SCRIPT_SIZES = [
+      [/^76a914.{40}88ac$/i, 546, 148],  // P2PKH
+      [/^a914.{40}87$/i,     540, 91],   // P2SH, spent as P2SH-P2WPKH
+      [/^0014.{40}$/i,       294, 68],   // P2WPKH
+      [/^5120.{64}$/i,       330, 58],   // P2TR
+    ];
+    // Anything else, P2WSH included, is sized as a P2PKH input. scriptSizes()
+    // computes the dust limit of a witness script. No address decodes to any
+    // other kind of script, so its 546 is only a fallback: the highest limit in
+    // the table, because refusing too much is safer than building a transaction
+    // that nodes drop.
+    const OTHER_SCRIPT = [null, 546, 148];
+    const TIP_DUST_LIMIT = 294;             // every tip address is P2WPKH
+
+    function scriptSizes(scriptHex) {
+      const known = SCRIPT_SIZES.find(([re]) => re.test(scriptHex));
+      const [, dustLimit, inputVsize] = known || OTHER_SCRIPT;
+      // Bitcoin Core's rule for a witness script the table lacks: a version
+      // (0 to 16), then one push of the remaining 2 to 40 bytes.
+      const bytes = scriptHex.length / 2;
+      if (!known && /^(00|5[1-9a-f]|60)([0-9a-f]{2})+$/i.test(scriptHex) &&
+          bytes >= 4 && bytes <= 42 && parseInt(scriptHex.slice(2, 4), 16) === bytes - 2) {
+        return { dustLimit: 3 * (bytes + 76), inputVsize };
+      }
+      return { dustLimit, inputVsize };
+    }
+
+    // 0 for an invalid address: createPsbtFromInputs() reports that one.
+    function dustLimitFor(address) {
+      try {
+        const script = bitcoin.address.toOutputScript(address, getSelectedNetwork());
+        return scriptSizes(Buffer.from(script).toString('hex')).dustLimit;
+      } catch { return 0; }
+    }
+
+    // parseInt() reads 1e5 as 1 and 1.5 as 1, so only plain digits are safe. A
+    // number field holding text it cannot parse reports '' and sets badInput.
+    function isBadAmount(input) {
+      const v = input.value.trim();
+      return input.validity.badInput || (v !== '' && !/^\d+$/.test(v));
+    }
+
+    // gatherOutputs() skips a row that lacks an address or an amount, and the
+    // skipped money would go to the miner, or leave the tip as the only output.
+    // So Create refuses such a row. A completely empty row is harmless.
+    // It also refuses amounts that would be misread, and outputs so small that
+    // nodes would not relay the transaction.
+    function outputRowsProblem() {
+      const tipInput = document.getElementById('tipSats');
+      const amounts = Array.from(document.querySelectorAll('#outputContainer [data-output] .output-value'));
+      const bad = amounts.findIndex(isBadAmount);
+      if (bad >= 0 || isBadAmount(tipInput)) {
+        return `${bad >= 0 ? `Output #${bad + 1}` : 'Tip'}: the amount must be a whole number of sats, digits only.`;
+      }
+      const rows = Array.from(document.querySelectorAll('#outputContainer [data-output]')).map((r, i) => ({
+        n: i + 1,
+        address: r.querySelector('.output-address').value.trim(),
+        value: parseInt(r.querySelector('.output-value').value) || 0,
+        wipe: r.querySelector('.output-wipe').checked,
+      }));
+      const noAddress = rows.find(r => !r.address && r.value > 0);
+      if (noAddress) return `Output #${noAddress.n} has ${noAddress.value} sats but no address. Enter the destination address.`;
+      const noValue = rows.find(r => r.address && r.value <= 0);
+      if (noValue) {
+        return `Output #${noValue.n} has an address but would receive nothing. ` +
+          'Enter an amount, lower the tip or fee rate, or remove the output.';
+      }
+      if (!rows.some(r => r.address)) return 'Add at least one output with address and value.';
+      for (const r of rows.filter(r => r.address)) {
+        const limit = dustLimitFor(r.address);
+        if (r.value < limit) {
+          return `Output #${r.n} would receive ${r.value} sats, below the ${limit} sat minimum for its address type. ` +
+            'Nodes would not relay the transaction. ' +
+            // The amount of the Wipe output is calculated, and its field disabled.
+            (r.wipe ? 'Lower the tip or fee rate, or add more coins.' : 'Raise the amount or remove the output.');
+        }
+      }
+      const tipSats = parseInt(tipInput.value) || 0;
+      if (tipSats > 0 && tipSats < TIP_DUST_LIMIT) {
+        return `Tip: ${tipSats} sats is below the ${TIP_DUST_LIMIT} sat minimum. ` +
+          'Nodes would not relay the transaction. Raise the tip or choose No Tip.';
+      }
+      return null;
+    }
+
+    // Amounts that are valid but look like a mistake. Returns the questions to
+    // ask before Create; `fee` is what the transaction would really pay.
+    function costlyAmountQuestions(utxos, totalIn, fee) {
+      const questions = [];
+      const pct = sats => (sats / totalIn * 100).toFixed(2);
+      const feeRate = parseFloat(document.getElementById('feeRate').value);
+      if (feeRate > 1000) {
+        questions.push(`The fee rate is ${feeRate} sat/vB, which is unusually high. ` +
+          `The miner fee would be ${fee} sats (${pct(fee)}% of the inputs).`);
+      }
+      // The larger of two estimates. By input type, because the flat 68 vB of
+      // getAvailableSats() would call a correct P2PKH fee too high. And the fee
+      // getAvailableSats() sets aside, which the page shows and Wipe pays: for
+      // Taproot it is the higher one, and nothing is unassigned.
+      const nOut = Math.max(1, document.querySelectorAll('[data-output]').length) + getTipOutputCount();
+      const inputsVsize = utxos.reduce((s, u) => s + scriptSizes(u.scriptPubKey).inputVsize, 0);
+      const estimate = Math.max(Math.ceil(feeRate * Math.ceil(10.5 + inputsVsize + 31 * nOut)),
+        totalIn - getAvailableSats());
+      // Whatever the outputs do not claim goes to the miner.
+      if (fee - estimate > Math.max(1000, Math.min(estimate / 2, 10000))) {
+        questions.push(`The miner fee would be ${fee} sats (${pct(fee)}% of the inputs), ` +
+          `but your fee rate needs about ${estimate}.\n\n` +
+          'Anything not assigned to an output goes to the miner. To keep it, tick Wipe on an output.');
+      }
+      // A mistyped rate raises the estimate too, and Wipe always pays the
+      // estimate, so neither question above would notice.
+      if (questions.length === 0 && fee * 4 > totalIn) {
+        questions.push(`The miner fee would be ${fee} sats (${pct(fee)}% of the inputs) ` +
+          `at a fee rate of ${feeRate} sat/vB.`);
+      }
+      const tipSats = parseInt(document.getElementById('tipSats').value) || 0;
+      if (tipSats * 20 > totalIn) {
+        questions.push(`The tip is ${tipSats} sats, ${pct(tipSats)}% of the inputs.`);
+      }
+      return questions;
+    }
+
     function recalcTipIfPreset() {
       const activeBtn = document.querySelector('.tip-preset.active');
       if (!activeBtn) return;
@@ -2375,7 +2499,8 @@
       const totalIn = Array.from(document.querySelectorAll('[data-utxo]'))
         .reduce((s, r) => s + (+r.querySelectorAll('input')[2].value || 0), 0);
       const tipSats = Math.floor(totalIn * pct / 100);
-      document.getElementById('tipSats').value = tipSats || '';
+      // A tip below the dust limit would keep the whole transaction from relaying.
+      document.getElementById('tipSats').value = tipSats >= TIP_DUST_LIMIT ? tipSats : '';
       updateTipSummary();
     }
 
@@ -3675,7 +3800,7 @@
       const h = Number(e.data.height);
       if (!Number.isFinite(h)) return;
       document.querySelectorAll('.tx-preview-frame').forEach(f => {
-        if (f.contentWindow === e.source) f.style.height = Math.min(Math.max(h, 160), 1400) + 'px';
+        if (f.contentWindow === e.source) f.style.height = Math.min(Math.max(h, 160), 3000) + 'px';
       });
     });
 
@@ -3791,8 +3916,9 @@
         if (!feeRateVal || feeRateVal <= 0) return alert('Enter a fee rate.');
 
         recalcWipeOutput();
+        const outputsProblem = outputRowsProblem();
+        if (outputsProblem) return alert(outputsProblem);
         const outputs = gatherOutputs();
-        if (!outputs.length) return alert('Add at least one output with address and value.');
 
         const net = getSelectedNetwork();
 
@@ -3801,6 +3927,9 @@
         const totalOut = outputs.reduce((s, o) => s + o.value, 0);
         const fee = totalIn - totalOut;
         if (fee < 0) return alert('Outputs exceed inputs! Reduce output amounts.');
+        for (const question of costlyAmountQuestions(utxos, totalIn, fee)) {
+          if (!confirm(`${question}\n\nContinue anyway?`)) return;
+        }
 
         const lt = validateLocktime();
         if (lt.error) return alert(lt.error);
@@ -4339,7 +4468,9 @@
         const pct = totalIn > 0 ? (tipSats / totalIn * 100).toFixed(2) : '0.00';
         tipSummaryEl.textContent = `${tipSats} sats | ${pct}%`;
       } else {
-        tipSummaryEl.textContent = 'No tip';
+        // Before any coin is added the amount is 0, but a selected percentage will apply
+        const pct = document.querySelector('.tip-preset.active')?.dataset.pct;
+        tipSummaryEl.textContent = Number(pct) > 0 && totalIn === 0 ? `${pct}%` : 'No tip';
       }
     }
 

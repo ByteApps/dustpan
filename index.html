@@ -216,7 +216,20 @@
       margin: 13px 0 0; padding: 8px 0;
     }
     .wipe-label input[type="checkbox"] { width: auto; margin: 0; }
-    canvas { border-radius: 8px; }
+    canvas { border-radius: 8px; max-width: 100%; height: auto; }
+    pre:empty { display: none; }
+    .utxo-source-label { overflow-wrap: anywhere; display: flow-root; }
+    #broadcastResult { white-space: pre-wrap; overflow-wrap: anywhere; }
+    /* Phones: addresses get a full line of their own, so they can be read. */
+    @media (max-width: 560px) {
+      .container { padding: 1.5rem 0.75rem; }
+      .card { padding: 1.25rem 1rem; }
+      [data-output] .row, #utxoFetchGroup .row { flex-wrap: wrap; }
+      .output-address, #fetchAddress { flex: 1 1 100% !important; }
+      [data-output] .row > div { flex: 1 1 0; }
+      [data-output] .output-value { width: 100% !important; }
+      #fetchUtxosBtn { flex: 1 1 0 !important; }
+    }
   </style>
 </head>
 <body>

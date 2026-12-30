@@ -1700,8 +1700,10 @@ def run_tests(page, base_url):
     count = page.evaluate("() => window._fn.getTipOutputCount()")
     test("getTipOutputCount = 0 with no tip", count == 0, f"got {count}")
 
-    # Click 0.1% → tip output included in gatherOutputs
+    # Tip output included in gatherOutputs (0.1% of this coin is below the dust
+    # limit, so that preset would give no tip here)
     page.click(".tip-preset[data-pct='0.1']")
+    page.fill("#tipSats", "100")
     gathered = page.evaluate("() => window._fn.gatherOutputs()")
     tip_outputs = [o for o in gathered if o["address"] == expected_addr]
     test("gatherOutputs includes tip", len(tip_outputs) == 1, f"got {len(tip_outputs)}")
@@ -2431,8 +2433,8 @@ def run_tests(page, base_url):
         loaded = False
     h = page.evaluate("() => document.querySelector('#psbtPreview .tx-preview-frame').style.height")
     test("preview: decoder embed loaded from submodule and reported its height", loaded, f"height={h!r}")
-    test("preview: reported height clamped to [160, 1400]px",
-         loaded and 160 <= int(h[:-2]) <= 1400, h)
+    test("preview: reported height clamped to [160, 3000]px",
+         loaded and 160 <= int(h[:-2]) <= 3000, h)
 
     # Collapse / expand via the heading; the link inside the heading does not toggle
     page.click("#psbtPreview .tx-preview-toggle h3")
@@ -3204,6 +3206,345 @@ def run_tests(page, base_url):
     reset_fetch()
 
     # ========================================================
+    section("45c. Phone layout")
+    phone = page.context.new_page()
+    phone.set_viewport_size({"width": 390, "height": 844})
+    phone.add_init_script("window.__TEST_MODE__ = true;")
+    # No backend: a fee rate arriving late clears the created PSBT and its preview
+    phone.route("https://mempool.space/**", lambda route, req: route.abort())
+    phone.goto(page.url)
+    phone.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
+    phone.select_option("#network", "mainnet")
+    phone_addr = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+    test("tip summary names the selected percentage before any coin is added",
+         phone.text_content("#tipSummary") == "0.99%", phone.text_content("#tipSummary"))
+    phone.evaluate("""(a) => {
+      const l = document.createElement('div'); l.className = 'utxo-source-label';
+      l.textContent = 'From: ' + a + ' (P2WPKH) '; document.getElementById('utxoContainer').appendChild(l);
+      document.querySelector('.output-address').value = a;
+    }""", phone_addr)
+    test("phone: nothing runs off the side of the screen",
+         phone.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth"))
+    phone_fit = phone.evaluate("""() => {
+      const box = s => document.querySelector(s).getBoundingClientRect(), card = box('#cardCreate');
+      const inside = s => box(s).right <= card.right && box(s).left >= card.left;
+      const share = (s, row) => box(s).width / box(row).width;
+      return { address: share('.output-address', '[data-output] .row'), fetch: share('#fetchAddress', '#utxoFetchGroup .row'),
+               inside: ['[data-output] .remove', '.utxo-source-label', '#fetchUtxosBtn'].every(inside) };
+    }""")
+    test("phone: address boxes get the full width of their row", phone_fit["address"] > 0.98 and phone_fit["fetch"] > 0.98, f"{phone_fit}")
+    test("phone: buttons and labels stay inside the card", phone_fit["inside"], f"{phone_fit}")
+    phone.click("#addInputButton")
+    test("an empty manual row does not say its script is invalid",
+         "Invalid" not in phone.text_content("[data-utxo] .script-label"))
+    test("phone: a long source address wraps inside its label", phone.evaluate(
+        "() => { const l = document.querySelector('.utxo-source-label'); return l.scrollWidth <= l.clientWidth; }"))
+    phone_txid_fits = phone.evaluate("""() => {
+      window._fn.showCard('cardBroadcast');
+      document.getElementById('broadcastSection').style.display = '';
+      const r = document.getElementById('broadcastResult'); r.textContent = 'TXID: ' + 'ab'.repeat(32);
+      return r.clientWidth > 0 && r.scrollWidth <= r.clientWidth;
+    }""")
+    test("phone: the broadcast TXID is shown in full", phone_txid_fits)
+
+    phone.wait_for_function("() => document.querySelector('.fee-preset').textContent.includes('N/A')", timeout=15000)
+    # The preview opens by default up to PREVIEW_OPEN_MAX_INPUTS inputs: on a
+    # phone its list must fit the frame, or the outputs hide below its edge.
+    phone.evaluate("""() => {
+      const tx = new window._bitcoin.Psbt(), B = window._Buffer;
+      const spk = i => B.from('0014' + String(i).padStart(2, '0').repeat(20), 'hex');
+      for (let i = 0; i < window._fn.PREVIEW_OPEN_MAX_INPUTS; i++)
+        tx.addInput({ hash: 'ab'.repeat(32), index: i, witnessUtxo: { script: spk(i), value: 100000n } });
+      for (let i = 0; i < 3; i++) tx.addOutput({ script: spk(50 + i), value: 300000n });
+      window._fn.showCard('cardCreate');
+      document.getElementById('psbtResult').style.display = '';
+      window._fn.renderTxPreview('psbtPreview', tx.toHex());
+    }""")
+    phone_frame = phone.frame_locator("#psbtPreview .tx-preview-frame")
+    phone_frame.locator(".flow-list li").first.wait_for(timeout=15000)
+    phone.wait_for_timeout(500)
+    phone_doc = phone_frame.locator("body").evaluate(
+        "() => ({ rows: document.querySelectorAll('.flow-list li').length, full: document.documentElement.scrollHeight, shown: innerHeight })")
+    test("phone: a 10-input preview fits its frame without inner scrolling",
+         phone_doc["rows"] == 14 and phone_doc["full"] <= phone_doc["shown"] + 4, f"{phone_doc}")
+
+    # Removing a manual coin must shrink a percentage tip with it
+    phone.evaluate("""() => {
+      document.querySelectorAll('[data-utxo] .remove').forEach(b => b.click());
+      document.querySelector('.tip-preset[data-pct="0.99"]').click();
+      for (const sats of [10000000, 100000]) {
+        document.getElementById('addInputButton').click();
+        const v = [...document.querySelectorAll('[data-utxo]')].pop().querySelectorAll('input')[2];
+        v.value = sats; v.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    }""")
+    tip_both = phone.input_value("#tipSats")
+    phone.evaluate("() => document.querySelector('[data-utxo] .remove').click()")
+    tip_one = phone.input_value("#tipSats")
+    test("removing a manual coin recalculates the tip", (tip_both, tip_one) == ("99990", "990"), f"{tip_both} -> {tip_one}")
+    # The signing QR must be on the screen whole, or a wallet cannot scan it
+    phone.evaluate("""() => {
+      document.querySelectorAll('.card').forEach(c => c.classList.toggle('hidden', c.id !== 'cardCreate'));
+      const c = document.getElementById('psbtQrCanvas'); c.width = c.height = 350;
+      for (let e = c; e && e.id !== 'cardCreate'; e = e.parentElement) if (getComputedStyle(e).display === 'none') e.style.display = 'block';
+    }""")
+    phone_qr = phone.evaluate("""() => { const r = document.getElementById('psbtQrCanvas').getBoundingClientRect();
+      return { left: r.left, right: r.right, w: r.width, h: r.height, screen: innerWidth, page: document.documentElement.scrollWidth }; }""")
+    test("phone: the signing QR fits the screen and stays square",
+         phone_qr["w"] > 300 and phone_qr["left"] >= 0 and phone_qr["right"] <= phone_qr["screen"] == phone_qr["page"]
+         and abs(phone_qr["w"] - phone_qr["h"]) < 1, f"{phone_qr}")
+    test("empty result boxes are hidden", phone.evaluate(
+        "() => { const r = document.getElementById('combinedResult'); r.textContent = ''; return getComputedStyle(r).display; }") == "none")
+    phone.close()
+
+    section("45d. Create refuses to lose money to the miner or the tip")
+    W, NONE = None, ""  # amount None = the Wipe output, "" = left blank
+    GO_ON = "\n\nContinue anyway?"
+    no_digits = "{}: the amount must be a whole number of sats, digits only.".format
+    receives_nothing = ("Output #{} has an address but would receive nothing. "
+                        "Enter an amount, lower the tip or fee rate, or remove the output.").format
+    dust = ("Output #{} would receive {} sats, below the {} sat minimum for its address type. "
+            "Nodes would not relay the transaction. Raise the amount or remove the output.").format
+    dust_wipe = ("Output #{} would receive {} sats, below the 294 sat minimum for its address type. "
+                 "Nodes would not relay the transaction. Lower the tip or fee rate, or add more coins.").format
+    tip_dust = ("Tip: {} sats is below the 294 sat minimum. "
+                "Nodes would not relay the transaction. Raise the tip or choose No Tip.").format
+    ask_fee = ("The miner fee would be {} sats ({}% of the inputs), but your fee rate needs about {}.\n\n"
+               "Anything not assigned to an output goes to the miner. To keep it, tick Wipe on an output." + GO_ON).format
+    ask_share = ("The miner fee would be {} sats ({}% of the inputs) at a fee rate of {} sat/vB." + GO_ON).format
+    ask_rate = ("The fee rate is {} sat/vB, which is unusually high. "
+                "The miner fee would be {} sats ({}% of the inputs)." + GO_ON).format
+    ask_tip = ("The tip is {} sats, {}% of the inputs." + GO_ON).format
+
+    # name, dialogs expected (complete text, in order), outputs built (None = nothing), form.
+    # Form: coins, kind (script of the coins), to [(address kind, amount)], tip (custom sats),
+    # preset, rate, wif, decline (which question gets "no"), summary (of the tip).
+    M, big = 1000000, 10000000
+    three = dict(coins=[big], to=[("wpkh", 5000000)], tip=600000, rate=1001)
+    three_said = [ask_rate(1001, 4400000, "44.00"), ask_fee(4400000, "44.00", 141141), ask_tip(600000, "6.00")]
+    cases = [
+        ("normal sweep", [], [98728, 990], {}),
+        ("destination address forgotten", ["Output #1 has 98728 sats but no address. Enter the destination address."],
+         None, dict(to=[("", W)])),
+        ("tip uses up the coin", [receives_nothing(1)], None, dict(coins=[5200], tip=5000)),
+        ("nothing filled in", ["Add at least one output with address and value."], None, dict(to=[("", NONE)])),
+        ("address with a blank amount", [receives_nothing(1)], None, dict(to=[("wpkh", NONE)])),
+        ("address with amount 0", [receives_nothing(2)], None, dict(to=[("wpkh", W), ("wpkh", "0")])),
+        ("empty extra row", [], [98666, 990], dict(to=[("wpkh", W), ("", NONE)])),
+        # A preset tip too small to relay is dropped; a custom one is refused
+        ("20,000 sat coin, preset tip", [], [19780], dict(coins=[20000], summary="No tip")),
+        ("0.99% is 293 sats", [], [29476], dict(coins=[29696], summary="No tip")),
+        ("0.99% is 294 sats", [], [29121, 294], dict(coins=[29697], summary="294 sats | 0.99%")),
+        ("0.1% is 293 sats", [], [293779], dict(coins=[293999], preset="0.1", summary="No tip")),
+        ("0.1% is 294 sats", [], [293424, 294], dict(coins=[294000], preset="0.1", summary="294 sats | 0.10%")),
+        ("custom tip of 1", [tip_dust(1)], None, dict(tip=1)),
+        ("custom tip of 293", [tip_dust(293)], None, dict(tip=293)),
+        ("custom tip of 294", [], [99424, 294], dict(tip=294)),
+        ("custom tip of 0", [], [99780], dict(tip=0)),
+        ("tip of exactly 5%", [], [94718, 5000], dict(tip=5000)),
+        ("tip above 5%, accepted", [ask_tip(5001, "5.00")], [94717, 5001], dict(tip=5001)),
+        ("tip above 5%, declined", [ask_tip(5001, "5.00")], None, dict(tip=5001, decline=0)),
+        # The fee question: 1000 sats over, then half the estimate, then 10,000 sats
+        ("half the coin is not assigned", [ask_fee(49010, "49.01", 282)], None, dict(to=[("wpkh", 50000)], decline=0)),
+        ("fee 1000 over", [], [98780], dict(tip=0, to=[("wpkh", 98780)])),
+        ("fee 1001 over", [ask_fee(1221, "1.22", 220)], [98779], dict(tip=0, to=[("wpkh", 98779)])),
+        ("fee half over", [], [91750], dict(tip=0, rate=50, to=[("wpkh", 91750)])),
+        ("fee more than half over", [ask_fee(8251, "8.25", 5500)], [91749], dict(tip=0, rate=50, to=[("wpkh", 91749)])),
+        ("fee 10,000 over", [], [935000], dict(coins=[M], tip=0, rate=500, to=[("wpkh", 935000)])),
+        ("fee 10,001 over", [ask_fee(65001, "6.50", 55000)], [934999], dict(coins=[M], tip=0, rate=500, to=[("wpkh", 934999)])),
+        # Wipe prices a Taproot input 10 vB too high (10,500 sats for 21 coins, 11,000 for
+        # 100). The estimate allows for that, so only sats left unassigned beyond it are asked about
+        ("20 Taproot coins, Wipe", [], [324390, 3960], dict(coins=[20000] * 20, kind="tr", rate=50)),
+        ("21 Taproot coins, Wipe", [], [340792, 4158], dict(coins=[20000] * 21, kind="tr", rate=50)),
+        ("100 Taproot coins, Wipe", [], [914497, 9900], dict(coins=[10000] * 100, kind="tr", rate=11)),
+        ("21 Taproot coins, fee 10,000 over", [], [336500],
+         dict(coins=[20000] * 21, kind="tr", tip=0, rate=50, to=[("wpkh", 336500)])),
+        ("21 Taproot coins, fee 10,001 over", [ask_fee(83501, "39.76", 73500)], [126499],
+         dict(coins=[10000] * 21, kind="tr", tip=0, rate=50, to=[("wpkh", 126499)])),
+        ("fee rate 1000", [], [9760000, 99000], dict(coins=[big], rate=1000)),
+        ("fee rate 1001, accepted", [ask_rate(1001, 141141, "1.41")], [9759859, 99000], dict(coins=[big], rate=1001)),
+        ("fee rate 1001, declined", [ask_rate(1001, 141141, "1.41")], None, dict(coins=[big], rate=1001, decline=0)),
+        # A mistyped rate below 1000: Wipe pays the estimate, so only the fee's share tells
+        ("Wipe at 700, accepted", [ask_share(77000, "77.00", 700)], [23000], dict(tip=0, rate=700)),
+        ("Wipe at 700, declined", [ask_share(77000, "77.00", 700)], None, dict(tip=0, rate=700, decline=0)),
+        ("Wipe, fee exactly 25%", [], [33000], dict(coins=[44000], tip=0, rate=100)),
+        ("fee exactly 25%", [], [33000], dict(coins=[44000], tip=0, rate=100, to=[("wpkh", 33000)])),
+        ("fee one sat above 25%", [ask_share(11001, "25.00", 100)], [32999],
+         dict(coins=[44000], tip=0, rate=100, to=[("wpkh", 32999)])),
+        ("fee above 25% and tip above 5%", [ask_share(42300, "42.30", 300), ask_tip(6000, "6.00")], [51700, 6000],
+         dict(tip=6000, rate=300)),
+        ("rate above 1000 and fee above 25%: one fee question", [ask_rate(1001, 110110, "55.05")], [89890],
+         dict(coins=[200000], tip=0, rate=1001)),
+        ("three questions, all accepted", three_said, [5000000, 600000], three),
+        *[(f"three questions, no to #{i + 1}", three_said[:i + 1], None, dict(three, decline=i)) for i in range(3)],
+        # Private keys only: Create would also sign and finalize
+        ("WIF, normal sweep", [], [98728, 990], dict(wif=True)),
+        ("WIF, amount 1e5", [no_digits("Output #1")], None, dict(wif=True, to=[("wpkh", "1e5")])),
+        ("WIF, custom tip of 293", [tip_dust(293)], None, dict(wif=True, tip=293)),
+        ("WIF, Wipe at 700, declined", [ask_share(77000, "77.00", 700)], None, dict(wif=True, tip=0, rate=700, decline=0)),
+        ("WIF, Wipe at 700, accepted", [ask_share(77000, "77.00", 700)], [23000], dict(wif=True, tip=0, rate=700)),
+        ("WIF, fee question declined", [ask_fee(1221, "1.22", 220)], None, dict(wif=True, tip=0, to=[("wpkh", 98779)], decline=0)),
+        ("WIF, fee question accepted", [ask_fee(1221, "1.22", 220)], [98779], dict(wif=True, tip=0, to=[("wpkh", 98779)])),
+    ]
+    for bad in ("1e5", "1.5", "-5", "typed e"):
+        cases += [
+            (f"amount {bad}", [no_digits("Output #1")], None, dict(to=[("wpkh", bad)])),
+            (f"amount {bad} without address", [no_digits("Output #2")], None, dict(to=[("wpkh", W), ("", bad)])),
+            (f"tip {bad}", [no_digits("Tip")], None, dict(tip=bad)),
+        ]
+    for kind, limit in [("pkh", 546), ("sh", 540), ("wpkh", 294), ("wsh", 330), ("tr", 330), ("v2", 330),
+                        ("v2, 2 bytes,", 240), ("v2, 40 bytes,", 354)]:
+        cases += [
+            (f"{kind} output of {limit}", [], [limit, 99718 - limit], dict(tip=0, to=[(kind, limit), ("wpkh", W)])),
+            (f"{kind} output of {limit - 1}", [dust(1, limit - 1, limit)], None, dict(tip=0, to=[(kind, limit - 1), ("wpkh", W)])),
+        ]
+    cases += [("Wipe leaves 294", [], [294], dict(coins=[349], rate=0.5)),
+              ("Wipe leaves 293", [dust_wipe(1, 293)], None, dict(coins=[513])),
+              ("second output, Wipe, leaves 293", [dust_wipe(2, 293)], None,
+               dict(tip=0, to=[("wpkh", 99425), ("wpkh", W)]))]
+    # One input at 100 sat/vB: the fee is the estimate plus half of it, then 1 sat more
+    for kind, estimate in [("pkh", 19000), ("sh", 13300), ("tr", 11000), ("wsh", 19000)]:
+        fee = estimate * 3 // 2
+        form = dict(coins=[M], kind=kind, tip=0, rate=100)
+        cases += [
+            (f"{kind} coin, fee half over", [], [M - fee], dict(form, to=[("wpkh", M - fee)])),
+            (f"{kind} coin, fee more than half over", [ask_fee(fee + 1, f"{(fee + 1) / M * 100:.2f}", estimate)],
+             [M - fee - 1], dict(form, to=[("wpkh", M - fee - 1)])),
+        ]
+
+    def open_form(form):
+        """A new page with the form filled in, the dialogs it shows, and which of them get "no"."""
+        form = {"coins": [100000], "kind": "wpkh", "to": [("wpkh", W)], "tip": None, "preset": None,
+                "rate": 2, "wif": False, "decline": None, "summary": None, **form}
+        gp = page.context.new_page()
+        gp.route("https://mempool.space/**", lambda route, req: route.abort())
+        gp.add_init_script("window.__TEST_MODE__ = true;")
+        said, no = [], [form["decline"]]
+        def answer(d):
+            said.append(d.message)
+            d.dismiss() if len(said) - 1 in no else d.accept()
+        gp.on("dialog", answer)
+        gp.goto(page.url)
+        gp.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
+        gp.select_option("#network", "mainnet")
+        gp.wait_for_function("() => document.querySelector('.fee-preset').textContent.includes('N/A')", timeout=15000)
+        gp.fill("#feeRate", str(form["rate"]))
+        gp.evaluate("""form => {
+          const put = (e, v) => {
+            if (v === 'typed e') { e.dataset.type = 'e'; v = ''; }  // needs real keys, below
+            e.value = v; e.dispatchEvent(new Event('input', { bubbles: true }));
+          };
+          const b = window._bitcoin, key = window._ECPair.makeRandom();
+          const g = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798';
+          const scripts = {
+            pkh: '76a914' + '11'.repeat(20) + '88ac', sh: 'a914' + '11'.repeat(20) + '87',
+            wpkh: '0014' + '11'.repeat(20), wsh: '0020' + '11'.repeat(32), tr: '5120' + g,
+          };
+          const address = kind => kind === '' ? '' : kind.startsWith('v2')
+            ? b.address.toBech32(new Uint8Array(parseInt(kind.slice(4)) || 32).fill(17), 2, 'bc')
+            : b.address.fromOutputScript(window._Buffer.from(scripts[kind], 'hex'), b.networks.bitcoin);
+          form.coins.forEach((sats, i) => {
+            document.getElementById('addInputButton').click();
+            const r = [...document.querySelectorAll('[data-utxo]')].pop(), f = r.querySelectorAll('input');
+            put(f[0], 'ab'.repeat(32)); put(f[1], i); put(f[2], sats);
+            put(r.querySelector('.script-input'), form.wif
+              ? window._Buffer.from(b.payments.p2wpkh({ pubkey: key.publicKey }).output).toString('hex') : scripts[form.kind]);
+            if (form.wif) put(r.querySelector('.wif-key'), key.toWIF());
+          });
+          form.to.forEach(([kind, amount], i) => {
+            if (i > 0) window._fn.addOutput();
+            const r = [...document.querySelectorAll('[data-output]')].pop();
+            put(r.querySelector('.output-address'), address(kind));
+            const wipe = r.querySelector('.output-wipe');
+            if (wipe.checked !== (amount === null)) wipe.click();
+            if (amount !== null) put(r.querySelector('.output-value'), amount);
+          });
+          if (form.preset) document.querySelector(`.tip-preset[data-pct="${form.preset}"]`).click();
+          if (form.tip !== null) put(document.getElementById('tipSats'), form.tip);
+          window._fn.setLocktimeMode('none');
+          document.getElementById('softwareSignerOverride').checked = true;
+          const create = document.getElementById('createPsbt'), run = create.onclick;
+          create.onclick = async e => { await run(e); window._createDone = true; };
+        }""", form)
+        return gp, said, no, form
+
+    def create(gp, wif=False):
+        """Clicks Create; returns the amounts of what it made, None for nothing."""
+        gp.evaluate("() => { window._createDone = false; }")
+        gp.click("#createPsbt")
+        gp.wait_for_function("() => window._createDone", timeout=15000)
+        return gp.evaluate("""wif => {
+          const shown = id => document.getElementById(id).style.display !== 'none';
+          const sats = list => list.map(o => Number(o.value));
+          const text = id => document.getElementById(id).textContent.trim();
+          const signed = shown('wifSignResult') || text('wifSignedTxHex') !== ''
+            || !document.getElementById('cardBroadcast').classList.contains('hidden');
+          if (wif && signed) return sats(window._bitcoin.Transaction.fromHex(text('wifSignedTxHex')).outs);
+          if (signed) return 'signed';
+          return shown('psbtResult') ? sats(window._bitcoin.Psbt.fromHex(text('psbtHex')).txOutputs) : null;
+        }""", wif)
+
+    for name, says, outs, form in cases:
+        gp, said, _, form = open_form(form)
+        if gp.query_selector("[data-type]"):
+            gp.locator("[data-type]").press_sequentially("e")
+        typed = gp.evaluate("() => [...document.querySelectorAll('.output-value, #tipSats')].map(e => e.value)")
+        summary = gp.text_content("#tipSummary")
+        got = create(gp, form["wif"])
+        kept = gp.evaluate("() => [...document.querySelectorAll('.output-value, #tipSats')].map(e => e.value)") == typed
+        test(f"create, {name}", got == outs and said == says and kept and form["summary"] in (None, summary),
+             f"outputs={got} said={said} kept={kept} summary={summary}")
+        gp.close()
+
+    # Create succeeded, then a second one was declined: nothing new is signed, and
+    # Broadcast still holds the first transaction and says that it is the old one
+    gp, said, no, _ = open_form(dict(wif=True, tip=0))
+    posted = []
+    gp.on("request", lambda req: posted.append(req.post_data) if req.method == "POST" else None)
+    first = create(gp, True)
+    signed = lambda: gp.evaluate("() => [window._fn.finalTxHex, document.getElementById('wifSignedTxHex').textContent]")
+    old, asked = signed(), list(said)
+    gp.click("#backToCreate")
+    gp.fill("#feeRate", "700")
+    said.clear()
+    no[:] = [0]
+    create(gp, True)
+    test("create, second WIF Create declined: nothing signed, still on the Create card",
+         first == [99780] and asked == [] and old[0] == old[1] != "" and signed() == old
+         and said == [ask_share(77000, "77.00", 700)] and gp.is_visible("#cardCreate"), f"{first} {asked} {said}")
+    said.clear()
+    gp.click('.step[data-step="2"]')
+    changed = ("The form changed after you clicked Create. Those changes are NOT in this transaction.\n\n"
+               "It will actually send:\n  #0: " + gp.input_value(".output-address") + " = 99780 sats (0.0009978 BTC)\n\n"
+               "To use the changed form, cancel and click Create again.\n\nContinue with the transaction above?")
+    gp.click("#broadcastTx")
+    gp.wait_for_timeout(300)
+    test("create, second WIF Create declined: Broadcast names the first transaction, no sends nothing",
+         gp.is_visible("#cardBroadcast") and said == [changed] and posted == [], f"{said} {posted}")
+    said.clear()
+    no.clear()
+    gp.click("#broadcastTx")
+    gp.wait_for_timeout(300)
+    test("create, second WIF Create declined: Broadcast after yes sends the first transaction",
+         said[:1] == [changed] and posted == [old[0]], f"{said} {posted}")
+    gp.close()
+
+    # The preset tip follows the coins across 294 sats, both ways
+    gp, said, _, _ = open_form(dict(coins=[29696]))
+    built = [create(gp)]
+    gp.click("#addInputButton")
+    fields = gp.locator("[data-utxo]").last.locator("input")
+    fields.nth(0).fill("cd" * 32)
+    fields.nth(1).fill("0")
+    fields.nth(2).fill("1000")
+    gp.locator("[data-utxo] .script-input").last.fill(P2WPKH_SCRIPT)
+    built.append(create(gp))
+    gp.locator("[data-utxo] .remove").last.click()
+    built.append(create(gp))
+    test("create, preset tip crosses 294 when a coin is added and removed",
+         built == [[29476], [29975, 303], [29476]] and said == [], f"{built} {said}")
+    gp.close()
+
     section("46. Vendored Dependencies (no CDN)")
     # ========================================================
     # index.html was switched from 8 pinned CDN (esm.sh/jsdelivr) ES module
@@ -3345,6 +3686,16 @@ def run_tests(page, base_url):
     test("offline: zero non-primary requests at load", non_primary == [], f"{non_primary}")
     test("offline: no page errors at load", offline_page_errors == [], f"{offline_page_errors}")
 
+    # A typed txid must not even attempt a lookup (the CSP would block it, noisily)
+    offline_csp_errors = []
+    offline_page.on("console", lambda m: offline_csp_errors.append(m.text) if m.type == "error" else None)
+    offline_page.click("#addInputButton")
+    offline_page.fill("[data-utxo] input[placeholder=txid]", "ab" * 32)
+    offline_page.press("[data-utxo] input[placeholder=txid]", "Tab")
+    offline_page.wait_for_timeout(300)
+    test("offline: typing a txid attempts no lookup", offline_csp_errors == [], f"{offline_csp_errors[:1]}")
+    offline_page.click("[data-utxo] .remove")
+
     # --- (b) window.__vendor + test hook present ---
     test("offline: window.__vendor exists", offline_page.evaluate("() => !!window.__vendor") is True)
     test("offline: window.__OFFLINE_BUILD__ is true", offline_page.evaluate("() => window.__OFFLINE_BUILD__") is True)
@@ -3394,7 +3745,7 @@ def run_tests(page, base_url):
         document.querySelector('.tip-preset[data-pct="0"]').classList.add('active');
         document.getElementById('tipSats').value = '';
     }""")
-    offline_page.fill("#feeRate", "1")
+    offline_page.fill("#feeRate", "200")
     offline_page.evaluate("() => window._fn.setLocktimeMode('none')")
     offline_page.evaluate("() => { document.getElementById('softwareSignerOverride').checked = true; }")
     offline_page.click("#createPsbt")

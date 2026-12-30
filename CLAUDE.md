@@ -215,7 +215,7 @@ addresses), every taproot input must carry it:
   reject a finalizable PSBT.
 
 ### Transaction Preview (PSBT Decoder submodule)
-`psbt-decoder/` is a **git submodule** of [ObjSal/psbt-decoder](https://github.com/ObjSal/psbt-decoder),
+`psbt-decoder/` is a **git submodule** of [ByteApps/psbt-decoder](https://github.com/ByteApps/psbt-decoder),
 pinned to a reviewed commit (run `git submodule update --init` after cloning; bump the pin
 deliberately with `git -C psbt-decoder checkout <sha>` + commit). It renders the verdict, stats
 and money-flow diagram for the transaction in a **Transaction Preview** block on both cards:
@@ -233,7 +233,7 @@ and money-flow diagram for the transaction in a **Transaction Preview** block on
   page's DOM (where WIFs live) even though it is served from the same host. The transaction goes in
   the URL `#fragment` (`decoderUrl(hex, embed)`), which browsers never send to a server. The only
   inbound message honoured is `{type:'psbt-decoder:height'}` from that frame's window, clamped to
-  160–1400 px. No decoder code runs in this page's context, so the pinned-import rule is untouched.
+  160–3000 px. No decoder code runs in this page's context, so the pinned-import rule is untouched.
 - Decoder side: `?embed=1` shows verdict + stats + money flow with the security checks collapsed
   under a clickable heading; `?network=` selects address encoding; the page posts its height after
   render/resize. The verdict says "…before broadcasting" once every input is signed.
@@ -472,13 +472,15 @@ Each output row has a value (sats) field, a small read-only percentage label bel
 - **Available sats**: `getAvailableSats()` returns `totalInput - estimatedFee` using rough vsize heuristic `ceil(10.5 + 68*nIn + 31*nOut)`. The `nOut` count includes the tip output when tip sats > 0 (via `getTipOutputCount()`).
 - **Fee rate required**: The fee rate field is collapsible with a chevron toggle and summary showing the current rate + estimated fee when collapsed.
 - **Wipe calculation**: `recalcWipeOutput()` subtracts tip sats from available balance when calculating wipe output value.
-- **Percentage warning**: If outputs don't sum to ~100% of available sats and no wipe output exists, a `confirm()` dialog warns the user. Leftover becomes extra miner fee.
+- **Output rows must be complete** (`outputRowsProblem()`): Create refuses a row with an amount but no address, or an address but no amount, and a form with no destination at all. `gatherOutputs()` skips such rows, so without the check the money went to the miner or the tip became the only output.
+- **Amounts Create refuses** (same function): an output or tip amount that is not plain digits (`parseInt` reads `1e5` as 1), an output below the dust limit of its script type (`SCRIPT_SIZES`; Bitcoin Core's `3 * (script bytes + 76)` for a witness script not listed there), and a custom tip of 1–293 sats.
+- **Amounts Create asks about** (`costlyAmountQuestions()`, one `confirm()` each): a fee rate above 1000 sat/vB; a miner fee above the estimate by more than `max(1000, min(estimate / 2, 10000))` sats (whatever the outputs do not claim goes to the miner); when neither of those asks, a fee above 25% of the inputs (a mistyped rate raises the estimate too, and Wipe always pays the estimate); a tip above 5% of the inputs. The estimate is the larger of one that sizes inputs by script type and the fee `getAvailableSats()` sets aside (68 vB for every input), which is what Wipe pays.
 
 ### Tip Section
 Collapsible section below Fee Rate with preset buttons and per-network donation addresses.
 
 - **Toggle**: Chevron + summary (e.g., "100 sats | 0.1%") when collapsed. Defaults to collapsed with 0.99% preset active.
-- **Presets**: `0.99%`, `0.5%`, `0.1%`, `No Tip` — clicking recalculates tip sats from total input. Active preset highlighted orange. Custom sats entry deselects all presets.
+- **Presets**: `0.99%`, `0.5%`, `0.1%`, `No Tip` — clicking recalculates tip sats from total input. Active preset highlighted orange. Custom sats entry deselects all presets. A preset that works out below 294 sats (dust, so nodes would not relay the transaction) becomes no tip.
 - **Per-network addresses** (`TIP_ADDRESSES` map): mainnet (`bc1q...`), testnet (`tb1q...`), regtest (`bcrt1q...`). Updated via `updateTipAddress()` on network change.
 - **Integration**: `gatherOutputs()` appends tip as an additional output when sats > 0. `getTipOutputCount()` returns 0 or 1 for vsize estimation. `recalcTipIfPreset()` auto-recalculates tip when inputs change (called from `updateOutputPercentages()`).
 - **Summary**: `updateTipSummary()` shows sats + percentage in the collapsed header.
