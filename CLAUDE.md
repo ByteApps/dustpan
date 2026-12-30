@@ -568,6 +568,8 @@ The `_test_coldcard_*` suites prefer the **Coldcard firmware's headless simulato
 physical device, via `tests/coldcard_sim.py`:
 - Checkout of [Coldcard/firmware](https://github.com/Coldcard/firmware) at `COLDCARD_FIRMWARE`
   (default `~/Projects/coldcard-firmware`), built once with `make setup && make` in `unix/`.
+  `ci/build-coldcard-sim.sh <out-dir>` builds a small one from the commit in `ci/coldcard-firmware.pin`; CI's
+  required `coldcard` job uses it for `cc-regtest` and `cc-mixed` (`run_all.py --require`: a skip fails).
 - `start_simulator(chain=…, model=…)` launches `unix/simulator.py --headless --segregate` as an
   `mk4` or `q1` (`COLDCARD_MODEL` sets the default) unless one already answers on its socket. It
   needs PySDL2 and Pillow installed, but opens no window. It switches chain over the simulator-only

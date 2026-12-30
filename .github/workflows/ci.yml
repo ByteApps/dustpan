@@ -171,6 +171,58 @@ jobs:
       - name: E2E + connect + cc-sim via run_all
         run: python3 tests/run_all.py --only e2e,connect,cc-sim
 
+  coldcard:
+    name: Coldcard firmware simulator (Mk4 + Q)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      COLDCARD_FIRMWARE: ${{ github.workspace }}/.coldcard-sim
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Restore the simulator
+        id: sim
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .coldcard-sim
+          key: coldcard-sim-${{ runner.os }}-24.04-${{ hashFiles('ci/coldcard-firmware.pin', 'ci/build-coldcard-sim.sh') }}
+      - name: Build the simulator from the pinned firmware
+        if: steps.sim.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq build-essential autoconf automake libtool libffi-dev pkg-config
+          ci/build-coldcard-sim.sh "$COLDCARD_FIRMWARE"
+      - name: Install Playwright + Chromium + Coldcard client
+        run: |
+          pip install playwright==1.66.1 embit==0.8.0 "ckcc-protocol[cli]==1.5.0" PySDL2==0.9.17 pysdl2-dll==2.32.10 pillow==12.1.1
+          python3 -m playwright install --with-deps chromium
+      - name: Download Bitcoin Core (sha256 pinned in-repo)
+        run: |
+          set -euo pipefail
+          VER="${BITCOIN_VERSION}"
+          ARCH="x86_64-linux-gnu"
+          TARBALL="bitcoin-${VER}-${ARCH}.tar.gz"
+          BASE="https://bitcoincore.org/bin/bitcoin-core-${VER}"
+          PIN="ci/bitcoin-core-${VER}-${ARCH}.sha256"
+          test -f "${PIN}"
+          curl -fsSL -o "${TARBALL}" "${BASE}/${TARBALL}"
+          # Verify against the in-repo pin only — never trust a checksum from
+          # the same host that served the tarball.
+          sha256sum -c "${PIN}"
+          tar -xzf "${TARBALL}"
+          sudo cp "bitcoin-${VER}/bin/bitcoind" "bitcoin-${VER}/bin/bitcoin-cli" /usr/local/bin/
+          bitcoind --version | head -1
+      - name: Real firmware signs Dustpan's PSBTs
+        run: python3 tests/run_all.py --only cc-regtest,cc-mixed --require
+      - name: Show the logs of a failed run
+        if: failure()
+        run: tail -n 60 tests/_logs/cc-*.log
+
   # Stable merge gate: fails if any required job failed, was cancelled, or was skipped.
   all-checks-passed:
     name: All checks passed
@@ -182,6 +234,7 @@ jobs:
       - playwright
       - offline
       - regtest
+      - coldcard
     runs-on: ubuntu-latest
     steps:
       - name: Verify every required job succeeded
@@ -194,8 +247,9 @@ jobs:
             "${{ needs.playwright.result }}"
             "${{ needs.offline.result }}"
             "${{ needs.regtest.result }}"
+            "${{ needs.coldcard.result }}"
           )
-          names=(vendor decoder server-sign playwright offline regtest)
+          names=(vendor decoder server-sign playwright offline regtest coldcard)
           failed=0
           for i in "${!results[@]}"; do
             r="${results[$i]}"

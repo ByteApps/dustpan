@@ -1,6 +1,6 @@
 # Run the Coldcard simulator suites in CI
 
-Status: DESIGNED (2026-12-29). Nothing here is built yet.
+Status: SHIPPED 2026-12-30 (designed 2026-12-29). First Linux run: 5.6 minutes with an empty cache.
 
 ## Goal
 
@@ -70,8 +70,7 @@ driver per vendor. Not investigated yet.
 
 ## Open risks
 
-- The Linux build has not been run: Docker is not running on this Mac. Step 2 on a CI branch is the first
-  real test. The firmware README documents Ubuntu 20.04 and 24.04.
+- Settled: the Linux build works on ubuntu-24.04 (2026-12-30, pull request 25).
 - `make setup` fetches every MicroPython submodule. Fetching only the needed ones should cut the
   4.5 minutes; it matters only on a cache miss.
 - Uploads above 1024 bytes per block stall the simulator on macOS. The tests use 1024; Linux may
