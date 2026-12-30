@@ -349,6 +349,100 @@ def test_credential_env():
              rc == 2 and "must be given together" in out, out[-200:])
 
 
+# A bitcoin-cli that notes how many of its kind run at the same time. Lookups of
+# a txid starting with "aa" take a while; one starting with "bb" fails like a
+# busy node, "cc" like a node that does not know the transaction.
+_COUNTING_CLI = """#!/bin/sh
+case "$*" in
+  *getblockchaininfo*) echo '{"chain": "regtest", "blocks": 1}' ;;
+  *"getrawtransaction aa"*)
+    mkdir "$CLI_DIR/$$"; ls "$CLI_DIR" | wc -l >> "$CLI_DIR.peak"; sleep 0.3; rmdir "$CLI_DIR/$$"; echo 0200 ;;
+  *"getrawtransaction bb"*) echo "error code: -9" >&2; exit 9 ;;
+  *"getrawtransaction cc"*) echo "error code: -5" >&2; exit 5 ;;
+  *) echo 0200 ;;
+esac
+"""
+
+
+def test_many_requests():
+    section("H5. Many lookups at once: bounded, and the server stays available")
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = os.path.join(tmp, "bitcoin-cli")
+        with open(fake, "w", encoding="utf-8") as f:
+            f.write(_COUNTING_CLI)
+        os.chmod(fake, 0o755)
+        running = os.path.join(tmp, "running")
+        os.mkdir(running)
+        port = free_port()
+        base = f"http://127.0.0.1:{port}"
+        # stderr is a pipe nobody reads, as when a script starts the server.
+        proc = subprocess.Popen(
+            [sys.executable, _SERVER, str(port), "--connect", "--chain", "regtest", "--rpcuser", "u", "--rpcpassword", "p"],
+            cwd=_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            env=child_env(PATH=f"{tmp}:/usr/bin:/bin", CLI_DIR=running))
+
+        def get(path, timeout):
+            started = time.monotonic()
+            try:
+                with urllib.request.urlopen(base + path, timeout=timeout) as r:
+                    status = r.status
+                    r.read()
+            except urllib.error.HTTPError as e:
+                status = e.code
+            except OSError as e:
+                status = str(e)
+            return status, time.monotonic() - started
+
+        def ask(count, prefix, parallel):
+            """count lookups, `parallel` clients. Returns (answers, slowest index.html meanwhile)."""
+            todo = [prefix + format(i, "062x") for i in range(count)]
+            answers = []
+
+            def client():
+                while todo:
+                    try:
+                        txid = todo.pop()
+                    except IndexError:
+                        return
+                    answers.append(get(f"/api/tx/{txid}/hex", 10)[0])
+            threads = [threading.Thread(target=client, daemon=True) for _ in range(parallel)]
+            for t in threads:
+                t.start()
+            slowest = 0
+            deadline = time.monotonic() + 15
+            while any(t.is_alive() for t in threads) and time.monotonic() < deadline:
+                status, took = get("/index.html", 5)
+                slowest = max(slowest, took if status == 200 else 99)
+                if slowest == 99:
+                    break
+                time.sleep(0.1)
+            return answers[:], slowest
+
+        try:
+            for _ in range(100):
+                if get("/api/health", 1)[0] == 200:
+                    break
+                time.sleep(0.1)
+            answers, slowest = ask(60, "aa", 60)
+            with open(running + ".peak", encoding="utf-8") as f:
+                peak = max(int(line) for line in f)
+            test("60 lookups at once: all answered", answers == [200] * 60, f"{answers}")
+            test("60 lookups at once: at most 8 bitcoin-cli processes, and more than one", 1 < peak <= 8, f"{peak}")
+            test("60 lookups at once: index.html is served meanwhile", slowest < 3, f"{slowest:.1f}s")
+            # 1,000 request lines are 95 KB; a pipe holds 64 KB.
+            answers, slowest = ask(1000, "dd", 40)
+            test("1,000 lookups with an unread log: all answered", answers == [200] * 1000,
+                 f"{len(answers)} {set(answers)}")
+            test("1,000 lookups with an unread log: index.html is served", slowest < 3, f"{slowest:.1f}s")
+            test("the node does not know the transaction: 404", get("/api/tx/" + "cc" * 32 + "/hex", 5)[0] == 404)
+            test("any other failure of the node: 500, so the page asks again",
+                 get("/api/tx/" + "bb" * 32 + "/hex", 5)[0] == 500)
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.stderr.close()
+
+
 def main():
     section("H1. Default bind is loopback")
     mod = load_server_module()
@@ -508,6 +602,7 @@ def main():
     test_host_and_origin(lan=False)
     test_host_and_origin(lan=True)
     test_credential_env()
+    test_many_requests()
 
     suite_finish(_pass, _fail, _failures)
 

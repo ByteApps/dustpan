@@ -39,6 +39,7 @@ import ipaddress
 import json
 import math
 import os
+import queue
 import socket
 import re
 import resource
@@ -180,6 +181,58 @@ def _static_path_allowed(url_path):
     return any(rel.startswith(p) for p in _STATIC_ALLOW_PREFIXES)
 
 
+# A page with a thousand coins asks for a thousand transactions. Requests beyond
+# this many bitcoin-cli processes wait their turn; static files do not.
+MAX_CLI_PROCESSES = 8
+_cli_slots = threading.BoundedSemaphore(MAX_CLI_PROCESSES)
+
+
+def _run_cli(cmd, args, timeout):
+    """Run one bitcoin-cli command and return its output. `args` is what an
+    error message may show: `cmd` can hold the RPC password. The timeout does
+    not include the wait for a slot."""
+    with _cli_slots:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+            raise RuntimeError(
+                f"bitcoin-cli {' '.join(args)} timed out after {timeout}s"
+            )
+
+    stdout_str = stdout.decode("utf-8", errors="replace").strip()
+    stderr_str = stderr.decode("utf-8", errors="replace").strip()
+
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"bitcoin-cli {' '.join(args)} failed (rc={proc.returncode}): "
+            f"{stderr_str}"
+        )
+    return stdout_str
+
+
+# Request lines are written by one thread, and dropped when it falls behind.
+# Written by the request itself, they stopped the whole server, index.html
+# included, once stderr was a pipe that nobody read: 64 KB, some 650 lookups.
+_log_lines = queue.Queue(maxsize=1000)
+
+
+def _write_log():
+    while True:
+        try:
+            os.write(2, _log_lines.get())
+        except OSError:
+            pass  # stderr is closed
+
+
+threading.Thread(target=_write_log, daemon=True).start()
+
+
 # ============================================================
 # Managed regtest node
 # ============================================================
@@ -227,28 +280,7 @@ class RegtestNode:
             cmd.append(f"-rpcwallet={wallet}")
         cmd.extend(args)
 
-        proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-            raise RuntimeError(
-                f"bitcoin-cli {' '.join(args)} timed out after {timeout}s"
-            )
-
-        stdout_str = stdout.decode("utf-8", errors="replace").strip()
-        stderr_str = stderr.decode("utf-8", errors="replace").strip()
-
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"bitcoin-cli {' '.join(args)} failed (rc={proc.returncode}): "
-                f"{stderr_str}"
-            )
-        return stdout_str
+        return _run_cli(cmd, args, timeout)
 
     def _cli_json(self, *args, wallet=None, timeout=30):
         """Run bitcoin-cli and parse JSON output."""
@@ -423,28 +455,7 @@ class ConnectNode:
             cmd.append(f"-rpccookiefile={self.cookie_file}")
         cmd.extend(args)
 
-        proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-            raise RuntimeError(
-                f"bitcoin-cli {' '.join(args)} timed out after {timeout}s"
-            )
-
-        stdout_str = stdout.decode("utf-8", errors="replace").strip()
-        stderr_str = stderr.decode("utf-8", errors="replace").strip()
-
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"bitcoin-cli {' '.join(args)} failed (rc={proc.returncode}): "
-                f"{stderr_str}"
-            )
-        return stdout_str
+        return _run_cli(cmd, args, timeout)
 
     def _cli_json(self, *args, timeout=30):
         return json.loads(self._cli(*args, timeout=timeout))
@@ -840,7 +851,9 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
             raw_hex = fetcher(txid)
             self._send_text(raw_hex)
         except Exception as e:
-            self._send_text(str(e), 404)
+            # 404 only when the node says so (RPC error -5): the page does not
+            # retry it, and a timeout or a busy node deserves a retry.
+            self._send_text(str(e), 404 if "error code: -5" in str(e) else 500)
 
     def _handle_broadcast(self, raw_hex):
         if _mode == "regtest":
@@ -918,12 +931,16 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def log_message(self, format, *args):
-        sys.stderr.write(f"[Server] {args[0]}\n")
+        try:
+            _log_lines.put_nowait(f"[Server] {args[0]}\n".encode("utf-8", "replace"))
+        except queue.Full:
+            pass
 
 
 class ReusableTCPServer(HTTPServer):
     allow_reuse_address = True
     allow_reuse_port = True
+    request_queue_size = 128  # with the default 5, a burst is refused
 
     def handle_error(self, request, client_address):
         # A client dropping a connection mid-transfer is routine; the default

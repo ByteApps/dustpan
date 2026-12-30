@@ -29,6 +29,15 @@
     // xpub lookup still running then must not add its rows (or a WIF) to the
     // new page: see beginLookup(). Create and the PSBT file reader compare it too.
     let pageSession = 0;
+    let sessionStop = new AbortController();  // aborted at the same moment
+    function endPageSession() {
+      pageSession++;
+      sessionStop.abort();
+      sessionStop = new AbortController();
+    }
+    // The Create that is running, or null. One left behind by a reset does not
+    // block the new page: see updateCreateButton().
+    let creating = null;  // { session, progress }
     let latestLookup = 0;
     // Call before the first await. stale(): the page was reset or the network
     // changed since. cancelled(text): reports it, unless a newer lookup
@@ -623,23 +632,82 @@
       if (rawTxCache.has(want)) return rawTxCache.get(want);
       if (window.__OFFLINE_BUILD__) throw new Error('Offline build: no network lookups');
       const base = getMempoolBaseUrl();
+      const wrongAnswer = (why) => Object.assign(new Error(why), { final: true });
       // Bounded: this is awaited inside the Create click; a stalled
       // mempool.space response used to hang creation with no feedback.
-      const resp = await fetch(`${base}/tx/${want}/hex`, { signal: AbortSignal.timeout(10000) });
-      if (!resp.ok) throw new Error(`Failed to fetch tx ${want}: ${resp.status}`);
+      const timeout = AbortSignal.timeout(10000);
+      const signal = AbortSignal.any ? AbortSignal.any([timeout, sessionStop.signal]) : timeout;
+      const resp = await fetch(`${base}/tx/${want}/hex`, { signal });
+      if (!resp.ok) {
+        throw Object.assign(new Error(`Failed to fetch tx ${want}: ${resp.status}`), {
+          final: resp.status === 404,  // asking again would not help
+          slowDown: resp.status === 429,
+          retryAfter: resp.headers.get('Retry-After'),
+        });
+      }
       const hex = (await resp.text()).trim().toLowerCase();
       if (!/^[0-9a-f]+$/.test(hex) || hex.length < 20 || hex.length % 2 !== 0) {
-        throw new Error(`Backend returned non-hex transaction for ${want}`);
+        throw wrongAnswer(`Backend returned non-hex transaction for ${want}`);
       }
       let parsed;
       try { parsed = bitcoin.Transaction.fromHex(hex); }
-      catch (e) { throw new Error(`Backend returned undecodable transaction for ${want}`); }
+      catch (e) { throw wrongAnswer(`Backend returned undecodable transaction for ${want}`); }
       const got = parsed.getId().toLowerCase();
       if (got !== want) {
-        throw new Error(`Previous-tx hash mismatch: requested ${want}, got ${got}`);
+        throw wrongAnswer(`Previous-tx hash mismatch: requested ${want}, got ${got}`);
       }
       rawTxCache.set(want, hex);
       return hex;
+    }
+
+    // ---------------- Previous transactions, many at a time ----------------
+    const TX_PARALLEL = 6;
+    const TX_RETRIES = 3;
+    let txRetryUnit = 1000;  // ms; tests shorten it
+
+    // Pause before retry number `retry` (1, 2, 3): 1, 2, 4 seconds, or what the
+    // server asked for in Retry-After (seconds or a date), at most 30 seconds.
+    function txRetryPause(retry, retryAfter) {
+      const asked = /^\d+$/.test(retryAfter || '') ? retryAfter * 1000 : Date.parse(retryAfter) - Date.now();
+      return Math.min(30000, asked > 0 ? asked : txRetryUnit * 2 ** (retry - 1));
+    }
+
+    // Fetches transactions into rawTxCache. Failures are not reported: whoever
+    // needs one looks it up with cachedPrevout(). onDone(txid) is called for each
+    // one that was fetched or given up. After TX_PARALLEL failures in a row the
+    // server is taken to be down, and the rest is not asked for.
+    async function fetchPrevTxs(txids, stopped, { retries = TX_RETRIES, onDone = () => {} } = {}) {
+      const waiting = [...new Set(txids)].filter(txid => !rawTxCache.has(txid));
+      const { signal } = sessionStop;
+      const pause = (ms) => new Promise(resolve => {
+        const timer = setTimeout(resolve, ms);
+        signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
+      let failedInARow = 0, resumeAt = 0;
+      const worker = async () => {
+        while (waiting.length && !stopped() && failedInARow < TX_PARALLEL) {
+          const txid = waiting.shift();
+          for (let attempt = 1; ; attempt++) {
+            // A 429 to one request holds back all of them.
+            while (Date.now() < resumeAt && !stopped()) await pause(resumeAt - Date.now());
+            if (stopped()) return;
+            try {
+              await fetchRawTx(txid);
+              failedInARow = 0;
+              break;
+            } catch (err) {
+              if (stopped()) return;
+              if (err.final) break;
+              if (attempt > retries) { failedInARow++; break; }
+              const ms = txRetryPause(attempt, err.retryAfter);
+              if (err.slowDown) resumeAt = Math.max(resumeAt, Date.now() + ms);
+              else await pause(ms);
+            }
+          }
+          onDone(txid);
+        }
+      };
+      await Promise.all(Array.from({ length: TX_PARALLEL }, worker));
     }
 
     function validateUtxoShape(u, expectAddress) {
@@ -668,7 +736,16 @@
     async function fetchAddressUtxos(base, address) {
       const bad = (why) => Object.assign(new Error(`Malformed response: ${why}`), { malformed: true });
       const resp = await fetch(`${base}/address/${address}/utxo`, { signal: AbortSignal.timeout(utxoFetchTimeoutMs()) });
-      if (!resp.ok) throw new Error(`API error: ${resp.status}`);
+      if (!resp.ok) {
+        // mempool.space: 400 "Too many unspent transaction outputs (>500)..."
+        const answer = resp.status === 400 ? await resp.text().catch(() => '') : '';
+        const tooMany = /too many unspent[^(]*(?:\(>\s*(\d+)\))?/i.exec(answer);
+        if (tooMany) {
+          throw Object.assign(new Error(`the address has more ${tooMany[1] ? `than ${tooMany[1]} coins, the most` : 'coins than'} ` +
+            'this server lists. Use your own node under Backend to sweep it'), { tooMany: true });
+        }
+        throw new Error(`API error: ${resp.status}`);
+      }
       let body;
       try {
         body = await resp.json();
@@ -727,14 +804,47 @@
       });
     }
 
-    async function fetchAllNonWitnessUtxos() {
-      const txids = new Set();
-      document.querySelectorAll('[data-utxo]').forEach(row => {
-        const { txid } = rowCoin(row);
-        if (txid.length === 64) txids.add(txid);
-      });
-      const promises = Array.from(txids).map(txid => fetchRawTx(txid));
-      await Promise.allSettled(promises);
+    // Any witness program (BIP 141): a version, then one push of 2 to 40 bytes.
+    function isWitnessScript(scriptHex) {
+      const bytes = scriptHex.length / 2;
+      return /^(00|5[1-9a-f]|60)([0-9a-f]{2})+$/i.test(scriptHex) &&
+        bytes >= 4 && bytes <= 42 && parseInt(scriptHex.slice(2, 4), 16) === bytes - 2;
+    }
+
+    // True when the user can type the row's txid, output index, amount or script.
+    // addFetchedInput() keeps those four in hidden fields.
+    function isEditableRow(row) {
+      return Array.from(row.querySelectorAll('input')).slice(0, 4).some(input => input.type !== 'hidden');
+    }
+
+    // Create's lookup of previous transactions, only for the coins that need it:
+    //  - any script but native SegWit and Taproot: the signer needs it (nested
+    //    SegWit can do without, but a device then trusts the amount);
+    //  - rows the user can type, which checkPrevoutsAgree() compares with it.
+    // A looked-up native SegWit or Taproot row has a script made from its address,
+    // and its signature covers the amount, so a wrong one makes an invalid
+    // transaction. (P2WPKH signs only its own amount: see CLAUDE.md, "Previous
+    // Transactions".)
+    async function fetchAllNonWitnessUtxos(onProgress = () => {}) {
+      const session = pageSession;
+      const asked = new Set();
+      for (;;) {  // again for rows added during the wait
+        const coins = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'))
+          .filter(row => isEditableRow(row) || !isWitnessScript(row.querySelectorAll('input')[3].value.trim()))
+          .map(row => rowCoin(row).txid);
+        const missing = coins.filter(txid => txid.length === 64 && !rawTxCache.has(txid) && !asked.has(txid));
+        if (!missing.length) return;
+        missing.forEach(txid => asked.add(txid));
+        let checked = coins.length - missing.length;
+        onProgress(checked, coins.length);
+        await fetchPrevTxs(missing, () => pageSession !== session, {
+          onDone: (txid) => {
+            checked += missing.filter(t => t === txid).length;
+            onProgress(checked, coins.length);
+          },
+        });
+        if (pageSession !== session) return;
+      }
     }
 
     function getSelectedNetwork() {
@@ -1090,14 +1200,14 @@
         }
         added = true;
 
-        statusEl.textContent = `Added ${utxos.length} UTXO(s). Fetching full transactions...` + skipNote;
+        // A head start for Create, which retries what fails here.
+        if (!isWitnessScript(scriptPubKey)) {
+          statusEl.textContent = `Added ${utxos.length} UTXO(s). Fetching full transactions...` + skipNote;
+          await fetchPrevTxs(utxos.map(u => u.txid), lookup.stale, { retries: 0 });
+          if (lookup.stale()) return;  // the rows added above are already gone
+        }
 
-        // Fetch raw txs for nonWitnessUtxo
-        const txids = new Set(utxos.map(u => u.txid));
-        await Promise.allSettled(Array.from(txids).map(txid => fetchRawTx(txid)));
-        if (lookup.stale()) return;  // the rows added above are already gone
-
-        statusEl.textContent = `Added ${utxos.length} UTXO(s) with full transaction data.` + skipNote;
+        statusEl.textContent = `Added ${utxos.length} UTXO(s).` + skipNote;
         clearFetchInputIfStill(address);
         updateFeeCalc();
         updateOutputPercentages();
@@ -1291,7 +1401,7 @@
         } catch (err) {
           // A timed-out node scan already took minutes; do not repeat it unasked.
           const slowScan = serverConnectMode && err.name === 'TimeoutError';
-          if (err.malformed || slowScan || attempt >= HD_RETRIES) throw err;
+          if (err.malformed || err.tooMany || slowScan || attempt >= HD_RETRIES) throw err;
           await new Promise(r => setTimeout(r, HD_RETRY_DELAY));
         }
       }
@@ -1420,9 +1530,9 @@
         }
         // Previous transactions, before any row is added: this is the last
         // await, so an import is either cancelled whole or added whole.
-        if (!stopped()) {
-          const txids = new Set(found.flatMap(f => f.utxos.map(u => u.txid)));
-          await Promise.allSettled(Array.from(txids).map(txid => fetchRawTx(txid)));
+        // Only nested SegWit uses them, and Create retries what fails here.
+        if (!stopped() && hd.type === 'p2sh-p2wpkh') {
+          await fetchPrevTxs(found.flatMap(f => f.utxos.map(u => u.txid)), stopped, { retries: 0 });
         }
         // Rows are labelled from `hd` (key, type, path) and the selected
         // network. If either changed during the lookups, these results belong
@@ -1560,7 +1670,6 @@
       statusEl.textContent = 'Fetching UTXOs from WIF...';
 
       const lookup = beginLookup();
-      let added = false;
       try {
         // Look up and validate BOTH address types before adding anything.
         const results = [];
@@ -1593,7 +1702,6 @@
 
         let totalUtxoCount = 0;
         let totalSatsFound = 0;
-        const allTxids = new Set();
 
         for (const { addr, type, utxos } of results) {
           if (utxos.length > 0) {
@@ -1614,7 +1722,6 @@
 
             for (const utxo of utxos) {
               addFetchedInput(utxo.txid, utxo.vout, utxo.value, scriptPubKey, addr, null, wif);
-              allTxids.add(utxo.txid);
               totalUtxoCount++;
               totalSatsFound += utxo.value;
             }
@@ -1626,21 +1733,13 @@
           return;
         }
 
-        added = true;
-        statusEl.textContent = `Found ${totalUtxoCount} UTXO(s). Fetching full transactions...` + skipNote;
-        await Promise.allSettled(Array.from(allTxids).map(txid => fetchRawTx(txid)));
-        if (lookup.stale()) return;  // the rows added above are already gone
-
         const totalBtc = (totalSatsFound / 1e8).toFixed(8).replace(/\.?0+$/, '');
         statusEl.textContent = `Added ${totalUtxoCount} UTXO(s) (${totalBtc} BTC) from WIF.` + skipNote;
         updateFeeCalc();
         updateOutputPercentages();
         updateStepLayout();
       } catch (err) {
-        if (lookup.stale()) {
-          if (!added) lookup.cancelled(LOOKUP_CANCELLED);
-          return;
-        }
+        if (lookup.stale()) return lookup.cancelled(LOOKUP_CANCELLED);
         statusEl.textContent = 'Error: ' + err.message;
       }
     }
@@ -1944,15 +2043,23 @@
       }
 
       // Update Create button text
-      const createBtn = document.getElementById('createPsbt');
-      createBtn.textContent = wifMode ? 'Create, Sign & Finalize' : 'Create PSBT';
+      updateCreateButton();
 
       // Reset to step 1
       setStep(1);
     }
 
+    // One Create at a time; while it looks coins up, the button shows how far it is.
+    function updateCreateButton() {
+      const running = creating && creating.session === pageSession ? creating : null;
+      const button = document.getElementById('createPsbt');
+      button.disabled = !!running;
+      button.textContent = (running && running.progress) ||
+        (allUtxosHaveWif() ? 'Create, Sign & Finalize' : 'Create PSBT');
+    }
+
     function resetAll() {
-      pageSession++;  // running lookups must not add rows to the new page
+      endPageSession();  // running lookups must not add rows to the new page
       // Drop the keys while the rows can still be found, then the rows
       const utxoContainer = document.getElementById('utxoContainer');
       utxoContainer.querySelectorAll('[data-utxo]').forEach(clearRowWif);
@@ -2556,13 +2663,8 @@
     function scriptSizes(scriptHex) {
       const known = SCRIPT_SIZES.find(([re]) => re.test(scriptHex));
       const [, dustLimit, inputVsize] = known || OTHER_SCRIPT;
-      // Bitcoin Core's rule for a witness script the table lacks: a version
-      // (0 to 16), then one push of the remaining 2 to 40 bytes.
-      const bytes = scriptHex.length / 2;
-      if (!known && /^(00|5[1-9a-f]|60)([0-9a-f]{2})+$/i.test(scriptHex) &&
-          bytes >= 4 && bytes <= 42 && parseInt(scriptHex.slice(2, 4), 16) === bytes - 2) {
-        return { dustLimit: 3 * (bytes + 76), inputVsize };
-      }
+      // Bitcoin Core's rule for a witness script the table lacks.
+      if (!known && isWitnessScript(scriptHex)) return { dustLimit: 3 * (scriptHex.length / 2 + 76), inputVsize };
       return { dustLimit, inputVsize };
     }
 
@@ -2573,26 +2675,52 @@
       catch { return 31; }
     }
 
-    // Size in vB of the transaction the form describes, by script type, with
-    // the longest signatures. The page's fee, Wipe and Create's questions all
-    // use this one number.
-    function estimateVsize() {
-      const rows = Array.from(document.querySelectorAll('[data-utxo]'));
+    // Size in vB of each coin on the page as an input, by script type, with the
+    // longest signature.
+    function coinVsizes() {
+      const rows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
       const scripts = rows.map(row => row.querySelectorAll('input')[3].value.trim());
+      const isLegacy = script => /^76a914/i.test(script);
+      const mixed = !scripts.every(isLegacy);
+      return rows.map((row, i) => {
+        if (!scripts[i]) return 68;
+        const { inputVsize } = scriptSizes(scripts[i]);
+        if (!isLegacy(scripts[i])) return inputVsize;
+        // Next to a SegWit input, a P2PKH input carries an empty witness: 1/4 vB.
+        // An uncompressed key (its WIF has 51 characters, not 52) is 32 bytes longer.
+        return inputVsize + (mixed ? 0.25 : 0) + (getRowWif(row).length === 51 ? 32 : 0);
+      });
+    }
+
+    // Size in vB of the transaction the form describes. The page's fee, Wipe and
+    // Create's questions all use this one number.
+    function estimateVsize(coins = coinVsizes()) {
       const addresses = Array.from(document.querySelectorAll('#outputContainer [data-output] .output-address'))
         .map(input => input.value.trim());
       const nOut = Math.max(1, addresses.length) + getTipOutputCount();
       let vsize = 10.5 + 31 * (nOut - addresses.length);  // the tip is P2WPKH
       // Above 252, a count of inputs or outputs takes 3 bytes instead of 1.
-      vsize += (scripts.length > 252 ? 2 : 0) + (nOut > 252 ? 2 : 0);
-      for (const script of scripts) vsize += script ? scriptSizes(script).inputVsize : 68;
+      vsize += (coins.length > 252 ? 2 : 0) + (nOut > 252 ? 2 : 0);
+      for (const size of coins) vsize += size;
       for (const address of addresses) vsize += outputVsize(address);
-      // Next to a SegWit input, a P2PKH input carries an empty witness: 1/4 vB.
-      const legacy = rows.filter((row, i) => /^76a914/i.test(scripts[i]));
-      if (legacy.length < rows.length) vsize += legacy.length / 4;
-      // An uncompressed key (its WIF has 51 characters, not 52) is 32 bytes longer.
-      vsize += 32 * legacy.filter(row => (getRowWif(row) || '').length === 51).length;
       return Math.ceil(vsize);
+    }
+
+    // Nodes do not relay a larger transaction (400,000 weight units), so Create
+    // refuses it before it looks anything up, builds or signs.
+    const MAX_RELAY_VSIZE = 100000;
+    function tooLargeProblem() {
+      const coins = coinVsizes();
+      const vsize = estimateVsize(coins);
+      if (vsize <= MAX_RELAY_VSIZE) return null;
+      const n = x => x.toLocaleString('en-US');
+      const size = `The transaction would be about ${n(vsize)} vB. Nodes do not relay more than ${n(MAX_RELAY_VSIZE)} vB.\n\n`;
+      // Smallest coins first: then removing this many is enough whichever they are.
+      const smallest = coins.sort((a, b) => a - b);
+      let remove = 0;
+      for (let excess = vsize - MAX_RELAY_VSIZE; excess > 0 && remove < smallest.length; remove++) excess -= smallest[remove];
+      if (remove >= smallest.length) return size + 'The outputs alone are too many. Pay some of them in a second transaction.';
+      return size + `Remove about ${n(remove)} of the ${n(coins.length)} coins, and sweep those in a second transaction.`;
     }
 
     // 0 for an invalid address: createPsbtFromInputs() reports that one.
@@ -3227,6 +3355,19 @@
       return derItems(stack);
     }
 
+    // The output a PSBT input spends according to the previous transaction in the
+    // PSBT; null without one, or when it is unreadable or another transaction.
+    // This is the only place a P2PKH input has its amount and script.
+    function nonWitnessPrevout(psbt, index) {
+      const { nonWitnessUtxo } = psbt.data.inputs[index];
+      if (!nonWitnessUtxo) return null;
+      const txIn = psbt.txInputs[index];
+      try {
+        const prev = bitcoin.Transaction.fromBuffer(Buffer.from(nonWitnessUtxo));
+        return Buffer.compare(Buffer.from(prev.getHash()), Buffer.from(txIn.hash)) === 0 ? prev.outs[txIn.index] || null : null;
+      } catch (e) { return null; }
+    }
+
     // Prevout script hex per outpoint: a PSBT's own UTXO data, overridden by
     // the page's rows.
     function prevoutScripts(psbt) {
@@ -3235,14 +3376,8 @@
         psbt.data.inputs.forEach((inp, i) => {
           const txIn = psbt.txInputs[i];
           const txid = Buffer.from(txIn.hash).reverse().toString('hex');
-          let script = inp.witnessUtxo ? inp.witnessUtxo.script : null;
-          if (inp.nonWitnessUtxo) {
-            try {
-              const prev = bitcoin.Transaction.fromBuffer(Buffer.from(inp.nonWitnessUtxo));
-              if (prev.getId() === txid && prev.outs[txIn.index]) script = prev.outs[txIn.index].script;
-            } catch (e) { /* unreadable: keep witnessUtxo */ }
-          }
-          if (script) map.set(`${txid}:${txIn.index}`, Buffer.from(script).toString('hex'));
+          const prevout = nonWitnessPrevout(psbt, i) || inp.witnessUtxo;
+          if (prevout) map.set(`${txid}:${txIn.index}`, Buffer.from(prevout.script).toString('hex'));
         });
       }
       rowScriptsByOutpoint().forEach((spk, outpoint) => map.set(outpoint, spk));
@@ -3386,7 +3521,8 @@
     function signInputWithWif(psbt, index, wif, network) {
       const kp = ECPair.fromWIF(wif, network);
       const input = psbt.data.inputs[index];
-      const spk = input && input.witnessUtxo ? Buffer.from(input.witnessUtxo.script).toString('hex') : '';
+      const prevout = input && (input.witnessUtxo || nonWitnessPrevout(psbt, index));
+      const spk = prevout ? Buffer.from(prevout.script).toString('hex') : '';
 
       // Decide taproot the way bitcoinjs does: from the prevout script when
       // we have it, else from the taproot-only fields. A third-party PSBT
@@ -3471,18 +3607,18 @@
           hash:      u.txid,
           index:     u.vout,
           sequence:  0xfffffffd,               // RBF
-          witnessUtxo: {
-            script: hexToBytes(u.scriptPubKey),
-            value:  BigInt(u.value),
-          },
         };
+        // Built for every row: throws on a script or amount that is no such thing.
+        const witnessUtxo = { script: hexToBytes(u.scriptPubKey), value: BigInt(u.value) };
 
-        // Add nonWitnessUtxo if cached — but only for non-native-segwit inputs.
-        // Native segwit (P2WPKH 0014, P2TR 5120, P2WSH 0020) needs only witnessUtxo.
-        // Including nonWitnessUtxo on segwit inputs can cause some HW wallets
-        // (e.g. Coldcard Q) to incorrectly sign as legacy P2PKH.
+        // Native SegWit and Taproot carry only witnessUtxo: a previous transaction
+        // there can make some HW wallets (e.g. Coldcard Q) sign as legacy P2PKH.
+        // P2SH may be nested SegWit and carries both. Anything else (P2PKH) carries
+        // only its previous transaction: BIP 174 keeps witnessUtxo for witness
+        // inputs, and Sparrow refuses the whole PSBT otherwise.
         const spk = u.scriptPubKey.toLowerCase();
-        const isNativeSegwit = spk.startsWith('0014') || spk.startsWith('5120') || spk.startsWith('0020');
+        const isNativeSegwit = isWitnessScript(spk);
+        if (isNativeSegwit || isP2shScript(spk)) inputData.witnessUtxo = witnessUtxo;
         const rawHex = rawTxCache.get(u.txid);
         if (rawHex && !isNativeSegwit) {
           inputData.nonWitnessUtxo = Buffer.from(rawHex, 'hex');
@@ -3759,6 +3895,30 @@
       } catch (e) { return undefined; }
     }
 
+    // Coins no signer can sign without their previous transaction: neither SegWit
+    // nor nested SegWit with a known redeemScript. A Coldcard and Sparrow refuse the
+    // whole PSBT when one lacks it, so Create refuses first.
+    function missingPrevTxProblem(utxos) {
+      const network = getSelectedNetwork();
+      const missing = utxos.map((u, i) => ({ ...u, name: `Input #${i + 1}` })).filter(u =>
+        !isWitnessScript(u.scriptPubKey) && !cachedPrevout(u.txid, u.vout) &&
+        // A key of another coin has its own message, in createPsbtFromInputs().
+        !(u.pubkey && isSingleKeyScript(u.scriptPubKey) && !pubkeyMatchesScript(u.pubkey, u.scriptPubKey, network)) &&
+        !p2shP2wpkhRedeemScript(inputPubkey(u, network), u.scriptPubKey, network));
+      if (!missing.length) return null;
+      const names = missing.slice(0, 3).map(u => u.name).join(', ') +
+        (missing.length > 3 ? ` and ${missing.length - 3} more` : '');
+      const nested = missing.some(u => isP2shScript(u.scriptPubKey))
+        ? '\n\nA nested SegWit coin (its address starts with 3 or 2) does not need it once its private key or public key is known.' : '';
+      if (window.__OFFLINE_BUILD__) {
+        return `${missing.length} legacy coin(s) need their previous transaction, which this offline build ` +
+          `cannot look up: ${names}.\n\nCreate the PSBT with the online page, then sign it here.${nested}`;
+      }
+      return `${missing.length} legacy coin(s) cannot be signed without their previous transaction, ` +
+        `and it could not be fetched: ${names}.\n\nNothing was created. Try again in a moment. If it keeps failing, ` +
+        `the server does not know these transactions (your own node needs txindex=1).${nested}`;
+    }
+
     // Every amount and script known for one coin must agree: the page's rows,
     // each PSBT's witnessUtxo, its previous transaction when that has the right
     // txid, and the one this page fetched. Without a PSBT it checks the rows,
@@ -3789,14 +3949,8 @@
           const addOut = (from, o) =>
             add(outpoint, from, BigInt(o.value), Buffer.from(o.script).toString('hex'));
           if (inp.witnessUtxo) addOut('the PSBT (witnessUtxo)', inp.witnessUtxo);
-          if (inp.nonWitnessUtxo) {
-            let out = null;
-            try {
-              const prev = bitcoin.Transaction.fromBuffer(Buffer.from(inp.nonWitnessUtxo));
-              if (prev.getId() === txid) out = prev.outs[txIn.index];
-            } catch (e) { /* unreadable: nothing known from it */ }
-            if (out) addOut('the previous transaction in the PSBT', out);
-          }
+          const out = nonWitnessPrevout(psbt, i);
+          if (out) addOut('the previous transaction in the PSBT', out);
         });
       }
       const lines = [];
@@ -3832,13 +3986,8 @@
         const inp = psbt.data.inputs[i];
         const txid = Buffer.from(txIn.hash).reverse().toString('hex');
         const outpoint = `${txid}:${txIn.index}`;
-        let value;
-        if (inp.nonWitnessUtxo) {
-          try {
-            const prev = bitcoin.Transaction.fromBuffer(Buffer.from(inp.nonWitnessUtxo));
-            if (prev.getId() === txid) value = Number(prev.outs[txIn.index].value);
-          } catch (e) { /* unreadable: next source */ }
-        }
+        const out = nonWitnessPrevout(psbt, i);
+        let value = out ? Number(out.value) : undefined;
         if (value === undefined && rows.get(outpoint) >= 0) value = rows.get(outpoint);
         if (value === undefined && inp.witnessUtxo) {
           value = Number(inp.witnessUtxo.value);
@@ -4110,7 +4259,25 @@
       }
     };
 
+    // The largest PSBT a Coldcard Mk4 or Q takes (MAX_TXN_LEN_MK4 in its firmware).
+    const COLDCARD_MAX_PSBT = 2 * 1024 * 1024;
+
     document.getElementById('createPsbt').onclick = async () => {
+      if (creating && creating.session === pageSession) return;
+      const mine = creating = { session: pageSession, progress: '' };
+      updateCreateButton();
+      try {
+        await createTransaction((checked, total) => {
+          mine.progress = `Checking coins: ${checked} of ${total}`;
+          updateCreateButton();
+        });
+      } finally {
+        if (creating === mine) creating = null;
+        updateCreateButton();
+      }
+    };
+
+    async function createTransaction(onProgress) {
       // After every await below: a reset or network switch since the click means
       // the form now belongs to a new page. Stop without a word; going on would
       // create, or even sign, a transaction nobody asked for.
@@ -4118,22 +4285,20 @@
       let kept = false;  // this click has replaced lastPsbt
       try {
         // Before the waits only to answer at once; the check after them decides.
-        const typo = inputRowsProblem();
+        const typo = inputRowsProblem() || tooLargeProblem();
         if (typo) return alert(typo);
         // Both waits come before the form is read. Everything after them is
         // synchronous, so the form cannot change under a Create in progress.
-        // Attempt to fetch any missing raw transactions for nonWitnessUtxo.
-        // Offline build: no network to fetch from -- legacy (P2PKH/nested)
-        // inputs that need nonWitnessUtxo must already carry it (e.g. a PSBT
-        // built elsewhere and uploaded); native segwit inputs are unaffected.
+        // Offline build: no network to fetch from. missingPrevTxProblem() below
+        // refuses the coins that cannot do without.
         if (!window.__OFFLINE_BUILD__) {
-          await fetchAllNonWitnessUtxos().catch(() => {});
+          await fetchAllNonWitnessUtxos(onProgress).catch(() => {});
           if (pageSession !== session) return;
         }
         await refreshTipHeightIfStale();
         if (pageSession !== session) return;
 
-        const inputsProblem = inputRowsProblem();
+        const inputsProblem = inputRowsProblem() || tooLargeProblem();
         if (inputsProblem) return alert(inputsProblem);
         const utxoRows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
         const utxos = gatherInputs();
@@ -4175,6 +4340,8 @@
         // transaction just fetched.
         const rowsErr = checkPrevoutsAgree();
         if (rowsErr) throw new Error(rowsErr);
+        const noPrevTx = missingPrevTxProblem(utxos);
+        if (noPrevTx) return alert(noPrevTx);
 
         const feeRateVal = parseFloat(document.getElementById('feeRate').value);
         if (!feeRateVal || feeRateVal <= 0) return alert('Enter a fee rate.');
@@ -4207,6 +4374,13 @@
         const psbt = createPsbtFromInputs(utxos, outputs, 0, '', lt.value);
         const prevoutErr = checkPrevoutsAgree(psbt);
         if (prevoutErr) throw new Error(prevoutErr);
+        if (!allUtxosHaveWif()) {  // else it is signed here and no device sees it
+          const bytes = psbt.toBuffer().length;
+          if (bytes > COLDCARD_MAX_PSBT && !confirm(
+            `This PSBT is ${(bytes / 1048576).toFixed(1)} MB. A Coldcard accepts at most 2 MB and will refuse it.\n\n` +
+            'Every legacy or nested SegWit coin carries its whole previous transaction. Fewer of those coins per ' +
+            'transaction make the file smaller. Software wallets can still sign it.\n\nContinue anyway?')) return;
+        }
         document.getElementById('feeCalc').textContent = `Transaction fee: ${fee} sats`;
 
         kept = true;
@@ -4304,7 +4478,7 @@
         }
         alert('Error creating PSBT: ' + e.message);
       }
-    };
+    }
 
     // Navigation: Next to Broadcast step
     document.getElementById('nextToSign').addEventListener('click', () => {
@@ -5027,7 +5201,8 @@
       }
       if (changed) {
         previousNetwork = e.target.value;
-        pageSession++;  // running lookups belong to the old network
+        endPageSession();  // running lookups belong to the old network
+        updateCreateButton();
         clearHdOrigins();  // derived addresses belong to one network
         rawTxCache.clear();
       }
@@ -5052,7 +5227,7 @@
       const utxos = document.querySelectorAll('[data-utxo]');
       const totalIn = Array.from(utxos).reduce((s, r) => s + (+r.querySelectorAll('input')[2].value || 0), 0);
 
-      let feeText = '';
+      let feeText = '', tooLarge = '';
       let estFee = 0;
       if (totalIn > 0 && feeRateSat > 0) {
         const vsize = estimateVsize();
@@ -5065,6 +5240,8 @@
         // Money no output claims goes to the miner on top of the estimate.
         const unassigned = totalIn - totalOut - estFee;
         if (unassigned > 0) feeText += ` | Unassigned: ${sats(unassigned)} sats`;
+        tooLarge = vsize > MAX_RELAY_VSIZE ? ' | too large to send' : '';
+        feeText += tooLarge;
       } else if (totalIn > 0) {
         feeText = '(enter fee rate to estimate fee)';
       }
@@ -5085,7 +5262,7 @@
             text += ` (${feeRateSat} sat/vB`;
             if (estFee) text += `, ~${estFee} sats`;
             if (feePct) text += ` | ${feePct}%`;
-            text += ')';
+            text += ')' + tooLarge;
           }
           summary.textContent = text;
         } else if (feeRateSat > 0) {
@@ -5097,6 +5274,7 @@
           if (speedLabel) text += `${speedLabel} (${feeRateSat} sat/vB)`;
           else text += `${feeRateSat} sat/vB`;
           if (feePct) text += ` | ${feePct}%`;
+          text += tooLarge;
           summary.textContent = text;
         } else {
           summary.textContent = '';
@@ -5155,7 +5333,8 @@
         hexToBytes, estimateVirtualSize, createPsbtFromInputs, getSelectedNetwork,
         toXOnly, isTaprootScript, taprootInternalKey, signInputWithWif, isInputSigned,
         isP2shScript, inputPubkey, p2shP2wpkhRedeemScript, clearFetchInputIfStill,
-        getMempoolBaseUrl, fetchRawTx, fetchAllNonWitnessUtxos, fetchUtxos,
+        getMempoolBaseUrl, fetchRawTx, fetchAllNonWitnessUtxos, fetchUtxos, txRetryPause, isEditableRow,
+        coinVsizes, tooLargeProblem,
         fetchFeeRates, rawTxCache,
         colourField, addInput, addFetchedInput, addOutput, updateFeeCalc,
         normalizeExtendedKey, getRelativePath, derivePublicKeyFromXpub,
@@ -5208,6 +5387,7 @@
         validateLocktime, getSelectedLocktime, getLocktimeMode, setLocktimeMode,
         fetchTipHeight, updateLocktimeSummary, locktimeIsFuture, resetLocktime,
         get tipHeight() { return tipHeight; },
+        set txRetryUnit(ms) { txRetryUnit = ms; },
         set tipHeight(v) { tipHeight = v; tipHeightFetchedAt = Date.now(); },
         get locktimeAuto() { return locktimeAuto; },
         // Step wizard
