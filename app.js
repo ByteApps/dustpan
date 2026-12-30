@@ -34,11 +34,15 @@
       pageSession++;
       sessionStop.abort();
       sessionStop = new AbortController();
+      stopQrScanner();
+      stopFetchQrScanner();
+      outputVsizes.clear();
     }
     // The Create that is running, or null. One left behind by a reset does not
     // block the new page: see updateCreateButton().
     let creating = null;  // { session, progress }
     let latestLookup = 0;
+    const outputVsizes = new Map();  // "network|address" -> vB, see outputVsize()
     // Call before the first await. stale(): the page was reset or the network
     // changed since. cancelled(text): reports it, unless a newer lookup
     // already owns the status line. The network is compared by the select's
@@ -207,6 +211,11 @@
       });
     }
 
+    function blankCanvas(id) {
+      const canvas = document.getElementById(id);
+      canvas.width = canvas.height = 0;  // whoever draws next sets the size
+    }
+
     // Camera scanner functions
     async function startQrScanner() {
       const area = document.getElementById('qrScannerArea');
@@ -216,18 +225,26 @@
       document.getElementById('qrProgressBarContainer').style.display = 'none';
       document.getElementById('qrProgressBar').style.width = '0%';
       progress.textContent = 'Starting camera...';
+      const session = pageSession;
+      let stream = null;
       try {
-        scannerStream = await navigator.mediaDevices.getUserMedia({
+        stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'environment' }
         });
-        video.srcObject = scannerStream;
+        // The page was reset, or another scan began, while the browser asked for
+        // permission: release this camera at once.
+        if (pageSession !== session || scannerStream) return stream.getTracks().forEach(t => t.stop());
+        scannerStream = stream;
+        video.srcObject = stream;
         await video.play();
+        if (scannerStream !== stream) return;  // stopped meanwhile
         area.style.display = '';
         progress.textContent = 'Point camera at QR code...';
         scanFrame();
       } catch (err) {
+        if (pageSession !== session || (stream && scannerStream !== stream)) return;
+        stopQrScanner();
         progress.textContent = '';
-        area.style.display = 'none';
         alert('Camera access denied or unavailable: ' + err.message);
       }
     }
@@ -244,6 +261,7 @@
       const video = document.getElementById('qrVideo');
       video.srcObject = null;
       document.getElementById('qrScannerArea').style.display = 'none';
+      blankCanvas('qrScanCanvas');
       document.getElementById('scanQrBtn').textContent = '\u{1F4F7} Scan QR Code';
       bbqrParts = [];
     }
@@ -424,18 +442,24 @@
       const video = document.getElementById('fetchQrVideo');
       const progress = document.getElementById('fetchScanProgress');
       progress.textContent = 'Starting camera...';
+      const session = pageSession;
+      let stream = null;
       try {
-        fetchScannerStream = await navigator.mediaDevices.getUserMedia({
+        stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'environment' }
         });
-        video.srcObject = fetchScannerStream;
+        if (pageSession !== session || fetchScannerStream) return stream.getTracks().forEach(t => t.stop());
+        fetchScannerStream = stream;
+        video.srcObject = stream;
         await video.play();
+        if (fetchScannerStream !== stream) return;  // stopped meanwhile
         area.style.display = '';
         progress.textContent = 'Point camera at QR code...';
         fetchScanFrame();
       } catch (err) {
+        if (pageSession !== session || (stream && fetchScannerStream !== stream)) return;
+        stopFetchQrScanner();
         progress.textContent = '';
-        area.style.display = 'none';
         document.getElementById('fetchStatus').textContent = 'Camera access denied: ' + err.message;
       }
     }
@@ -451,6 +475,7 @@
       }
       const video = document.getElementById('fetchQrVideo');
       video.srcObject = null;
+      blankCanvas('fetchQrScanCanvas');  // its last frame can show a private key
       document.getElementById('fetchScannerArea').style.display = 'none';
     }
 
@@ -675,15 +700,17 @@
     // Fetches transactions into rawTxCache. Failures are not reported: whoever
     // needs one looks it up with cachedPrevout(). onDone(txid) is called for each
     // one that was fetched or given up. After TX_PARALLEL failures in a row the
-    // server is taken to be down, and the rest is not asked for.
-    async function fetchPrevTxs(txids, stopped, { retries = TX_RETRIES, onDone = () => {} } = {}) {
+    // server is taken to be down, and the rest is not asked for. onStall(true) after
+    // the third failed attempt in a row, onStall(false) at the next answer; a 429 is
+    // an answer.
+    async function fetchPrevTxs(txids, stopped, { retries = TX_RETRIES, onDone = () => {}, onStall = () => {} } = {}) {
       const waiting = [...new Set(txids)].filter(txid => !rawTxCache.has(txid));
       const { signal } = sessionStop;
       const pause = (ms) => new Promise(resolve => {
         const timer = setTimeout(resolve, ms);
         signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
       });
-      let failedInARow = 0, resumeAt = 0;
+      let failedInARow = 0, unanswered = 0, resumeAt = 0;
       const worker = async () => {
         while (waiting.length && !stopped() && failedInARow < TX_PARALLEL) {
           const txid = waiting.shift();
@@ -694,9 +721,17 @@
             try {
               await fetchRawTx(txid);
               failedInARow = 0;
+              if (unanswered >= 3) onStall(false);
+              unanswered = 0;
               break;
             } catch (err) {
               if (stopped()) return;
+              if (!err.final && !err.slowDown) {
+                if (++unanswered === 3) onStall(true);
+              } else {
+                if (unanswered >= 3) onStall(false);
+                unanswered = 0;
+              }
               if (err.final) break;
               if (attempt > retries) { failedInARow++; break; }
               const ms = txRetryPause(attempt, err.retryAfter);
@@ -817,31 +852,64 @@
       return Array.from(row.querySelectorAll('input')).slice(0, 4).some(input => input.type !== 'hidden');
     }
 
+    // A P2WPKH (or nested) signature covers only its own coin's amount. A server that
+    // lies about a different coin in each of two signings could join the good halves
+    // into one valid transaction with a huge fee. So when two or more such coins are
+    // signed with keys on this page, their previous transactions are compared too.
+    // Above 50 transactions that would take too long, and the check is left out.
+    const CROSS_CHECK_MAX_TXS = 50;
+    function crossCheckedTxids(utxos) {
+      const signedHere = utxos.filter(u => u.wif &&
+        (/^0014[0-9a-f]{40}$/i.test(u.scriptPubKey) || isP2shScript(u.scriptPubKey.toLowerCase())));
+      const txids = new Set(signedHere.map(u => u.txid));
+      return signedHere.length >= 2 && txids.size <= CROSS_CHECK_MAX_TXS ? txids : new Set();
+    }
+
+    // The question Create asks when mempool.space did not return those, or null.
+    // Your own node may simply lack txindex, so there it goes on without asking.
+    function uncheckedAmountsQuestion(utxos) {
+      if (window.__OFFLINE_BUILD__ || !getMempoolBaseUrl().startsWith('https://mempool.space/')) return null;
+      const crossChecked = crossCheckedTxids(utxos);
+      const names = utxos.map((u, i) => crossChecked.has(u.txid) && !rawTxCache.has(u.txid) ? `Input #${i + 1}` : null).filter(Boolean);
+      if (!names.length) return null;
+      return 'mempool.space listed these coins but does not return their transactions, so their amounts ' +
+        `could not be checked: ${shortList(names)}.\n\n` +
+        'If an amount is wrong, the miner fee could be much higher than shown. Trying again in a moment is safer.';
+    }
+
+    function shortList(names) {
+      return names.slice(0, 3).join(', ') + (names.length > 3 ? ` and ${names.length - 3} more` : '');
+    }
+
     // Create's lookup of previous transactions, only for the coins that need it:
     //  - any script but native SegWit and Taproot: the signer needs it (nested
     //    SegWit can do without, but a device then trusts the amount);
     //  - rows the user can type, which checkPrevoutsAgree() compares with it.
     // A looked-up native SegWit or Taproot row has a script made from its address,
     // and its signature covers the amount, so a wrong one makes an invalid
-    // transaction. (P2WPKH signs only its own amount: see CLAUDE.md, "Previous
-    // Transactions".)
+    // transaction. But P2WPKH signs only its own amount, so several such coins
+    // signed here are looked up too: see crossCheckedTxids().
     async function fetchAllNonWitnessUtxos(onProgress = () => {}) {
       const session = pageSession;
       const asked = new Set();
       for (;;) {  // again for rows added during the wait
-        const coins = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'))
-          .filter(row => isEditableRow(row) || !isWitnessScript(row.querySelectorAll('input')[3].value.trim()))
-          .map(row => rowCoin(row).txid);
+        const rows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
+        const inputs = gatherInputs();
+        const crossChecked = crossCheckedTxids(inputs);
+        const coins = inputs.filter((u, i) =>
+          isEditableRow(rows[i]) || !isWitnessScript(u.scriptPubKey) || crossChecked.has(u.txid)).map(u => u.txid);
         const missing = coins.filter(txid => txid.length === 64 && !rawTxCache.has(txid) && !asked.has(txid));
         if (!missing.length) return;
         missing.forEach(txid => asked.add(txid));
-        let checked = coins.length - missing.length;
-        onProgress(checked, coins.length);
+        let checked = coins.length - missing.length, stalled = false;
+        const report = () => onProgress(checked, coins.length, stalled);
+        report();
         await fetchPrevTxs(missing, () => pageSession !== session, {
           onDone: (txid) => {
             checked += missing.filter(t => t === txid).length;
-            onProgress(checked, coins.length);
+            report();
           },
+          onStall: (now) => { stalled = now; report(); },
         });
         if (pageSession !== session) return;
       }
@@ -958,13 +1026,19 @@
     // Loads the saved override (if any) for the currently selected network
     // into the input -- called at init and on every network switch.
     function loadBackendForNetwork() {
+      backendAttempt++;
       const net = document.getElementById('network').value;
       document.getElementById('backendUrl').value = getBackendOverride(net) || '';
       document.getElementById('backendStatus').textContent = '';
       updateBackendSummary();
     }
 
+    // Bumped by everything that sets the Backend box. A probe that answers after
+    // that belongs to another network or address and must not say or save anything.
+    let backendAttempt = 0;
+
     async function applyBackendOverride() {
+      const attempt = ++backendAttempt;
       const net = document.getElementById('network').value;
       const input = document.getElementById('backendUrl');
       const statusEl = document.getElementById('backendStatus');
@@ -982,6 +1056,7 @@
 
       statusEl.textContent = 'Checking backend...';
       const probe = await probeBackendUrl(validated.url);
+      if (attempt !== backendAttempt) return;
       if (probe.error) { statusEl.textContent = `Not saved -- ${probe.error}`; return; }
 
       setBackendOverride(net, validated.url);
@@ -992,6 +1067,7 @@
     }
 
     function resetBackendOverride() {
+      backendAttempt++;
       const net = document.getElementById('network').value;
       setBackendOverride(net, null);
       document.getElementById('backendUrl').value = '';
@@ -2076,18 +2152,15 @@
       document.getElementById('fetchStatus').textContent = '';
       // Clear PSBT state
       lastPsbt = null;
-      finalPsbt = null;
-      finalTxHex = null;
+      dropFinalTransaction();
       clearIntent();
       clearHdOrigins();
       hidePsbtResult();
-      document.getElementById('wifSignResult').style.display = 'none';
+      document.getElementById('psbtHex').textContent = '';
       // Clear accumulator and list
       psbtAccumulator.length = 0;
       renderPsbtList();
       // Clear results
-      renderTxPreview('finalTxPreview', null);
-      document.getElementById('combinedResult').innerText = '';
       document.getElementById('broadcastResult').innerText = '';
       // Reset fee rate and re-fetch defaults (auto-selects slow)
       document.getElementById('feeRate').value = '';
@@ -2671,8 +2744,15 @@
     // 8 bytes of amount, 1 of script length, then the script. 31 (P2WPKH) while
     // the address is empty or invalid.
     function outputVsize(address) {
-      try { return 9 + bitcoin.address.toOutputScript(address, getSelectedNetwork()).length; }
-      catch { return 31; }
+      if (!address) return 31;
+      // Decoding is slow, and every added row sizes all the others again.
+      const key = `${document.getElementById('network').value}|${address}`;
+      if (!outputVsizes.has(key)) {
+        let vsize = 31;
+        try { vsize = 9 + bitcoin.address.toOutputScript(address, getSelectedNetwork()).length; } catch { /* invalid */ }
+        outputVsizes.set(key, vsize);
+      }
+      return outputVsizes.get(key);
     }
 
     // Size in vB of each coin on the page as an input, by script type, with the
@@ -3110,14 +3190,8 @@
     function checkPsbtFinalizedInputs(psbt) {
       const bad = [];
       psbt.data.inputs.forEach((inp, i) => {
-        let spk = '';
-        if (inp.witnessUtxo) spk = Buffer.from(inp.witnessUtxo.script).toString('hex');
-        else if (inp.nonWitnessUtxo) {
-          try {
-            const prev = bitcoin.Transaction.fromBuffer(Buffer.from(inp.nonWitnessUtxo));
-            spk = Buffer.from(prev.outs[psbt.txInputs[i].index].script).toString('hex');
-          } catch (e) { /* unknown */ }
-        }
+        const prevout = nonWitnessPrevout(psbt, i) || inp.witnessUtxo;
+        const spk = prevout ? Buffer.from(prevout.script).toString('hex') : '';
         if (!isWitnessProgramScript(spk)) return;
         if (inp.finalScriptSig && inp.finalScriptSig.length > 0) {
           const txid = Buffer.from(psbt.txInputs[i].hash).reverse().toString('hex');
@@ -3829,7 +3903,7 @@
     function formatIntentOuts(outs) {
       return outs.map((o, i) => {
         const btc = (o.value / 1e8).toFixed(8).replace(/\.?0+$/, '');
-        return `  #${i}: ${o.address || o.scriptHex.slice(0, 20) + '…'} = ${o.value} sats (${btc} BTC)`;
+        return `  #${i + 1}: ${o.address || o.scriptHex.slice(0, 20) + '…'} = ${o.value} sats (${btc} BTC)`;
       }).join('\n');
     }
 
@@ -3878,7 +3952,7 @@
         if (got.outs[i].scriptHex !== want.outs[i].scriptHex || Number(got.outs[i].value) !== Number(want.outs[i].value)) {
           return {
             ok: false,
-            error: `Output #${i} does not match the transaction you created.\n\nIntended:\n${formatIntentOuts(want.outs)}\n\nGot:\n${formatIntentOuts(got.outs)}`,
+            error: `Output #${i + 1} does not match the transaction you created.\n\nIntended:\n${formatIntentOuts(want.outs)}\n\nGot:\n${formatIntentOuts(got.outs)}`,
           };
         }
       }
@@ -3897,19 +3971,39 @@
 
     // Coins no signer can sign without their previous transaction: neither SegWit
     // nor nested SegWit with a known redeemScript. A Coldcard and Sparrow refuse the
-    // whole PSBT when one lacks it, so Create refuses first.
-    function missingPrevTxProblem(utxos) {
+    // whole PSBT when one lacks it, so Create refuses first. Bitcoin Core is the
+    // exception: it adds the previous transactions of its own wallet. So with the
+    // software-signer box ticked, a coin without a key here is only asked about.
+    function coinsMissingPrevTx(utxos) {
       const network = getSelectedNetwork();
-      const missing = utxos.map((u, i) => ({ ...u, name: `Input #${i + 1}` })).filter(u =>
+      return utxos.map((u, i) => ({ ...u, name: `Input #${i + 1}` })).filter(u =>
         !isWitnessScript(u.scriptPubKey) && !cachedPrevout(u.txid, u.vout) &&
         // A key of another coin has its own message, in createPsbtFromInputs().
         !(u.pubkey && isSingleKeyScript(u.scriptPubKey) && !pubkeyMatchesScript(u.pubkey, u.scriptPubKey, network)) &&
         !p2shP2wpkhRedeemScript(inputPubkey(u, network), u.scriptPubKey, network));
-      if (!missing.length) return null;
-      const names = missing.slice(0, 3).map(u => u.name).join(', ') +
-        (missing.length > 3 ? ` and ${missing.length - 3} more` : '');
-      const nested = missing.some(u => isP2shScript(u.scriptPubKey))
+    }
+
+    function nestedHint(coins) {
+      return coins.some(u => isP2shScript(u.scriptPubKey))
         ? '\n\nA nested SegWit coin (its address starts with 3 or 2) does not need it once its private key or public key is known.' : '';
+    }
+
+    function missingPrevTxQuestion(utxos) {
+      const missing = coinsMissingPrevTx(utxos);
+      if (!missing.length) return null;
+      return `${missing.length} legacy coin(s) would go into the PSBT without their previous transaction, ` +
+        `which ${window.__OFFLINE_BUILD__ ? 'this offline build cannot look up' : 'could not be fetched'}: ` +
+        `${shortList(missing.map(u => u.name))}.\n\n` +
+        'Bitcoin Core can still sign: it fills it in itself. A hardware wallet and Sparrow will not accept the file.' +
+        nestedHint(missing);
+    }
+
+    function missingPrevTxProblem(utxos) {
+      const softwareSigner = document.getElementById('softwareSignerOverride').checked;
+      const missing = coinsMissingPrevTx(utxos).filter(u => u.wif || !softwareSigner);
+      if (!missing.length) return null;
+      const names = shortList(missing.map(u => u.name));
+      const nested = nestedHint(missing);
       if (window.__OFFLINE_BUILD__) {
         return `${missing.length} legacy coin(s) need their previous transaction, which this offline build ` +
           `cannot look up: ${names}.\n\nCreate the PSBT with the online page, then sign it here.${nested}`;
@@ -4130,6 +4224,7 @@
     function renderTxPreview(containerId, hex) {
       const box = document.getElementById(containerId);
       if (!box) return;
+      if (containerId === 'finalTxPreview') hideFinalTxQr();  // it showed the earlier transaction
       if (!hex) { box.style.display = 'none'; box.innerHTML = ''; return; }
       // A new final transaction: a confirmed TXID belongs to the earlier one. Any
       // other message (rejected, outcome unknown) stays to be acted on. A preview
@@ -4193,16 +4288,31 @@
       });
     });
 
+    // The final transaction and everything on the page that shows it. What a
+    // broadcast answered stays: an unknown outcome still has to be acted on.
+    function dropFinalTransaction() {
+      finalPsbt = null;
+      finalTxHex = null;
+      renderTxPreview('finalTxPreview', null);  // hides its QR code too
+      document.getElementById('combinedResult').innerText = '';
+      document.getElementById('wifSignResult').style.display = 'none';
+      document.getElementById('wifSignedTxHex').textContent = '';
+    }
+
+    function hideFinalTxQr() {
+      document.getElementById('finalTxQrDisplay').style.display = 'none';
+      if (window._finalQrInterval) { clearInterval(window._finalQrInterval); window._finalQrInterval = null; }
+      blankCanvas('finalTxQrCanvas');
+      document.getElementById('showFinalTxQr').textContent = 'Show QR Code';
+    }
+
     // A new PSBT after a confirmed broadcast: take the sent transaction off the
     // Broadcast card. Without its TXID it would look ready to broadcast; with it,
     // "Sent to the network" would seem to be about the new one. A transaction
     // that was rejected, or whose outcome is unknown, stays.
     function forgetSentTransaction() {
       if (!broadcastConfirmed()) return;
-      finalPsbt = null;
-      finalTxHex = null;
-      renderTxPreview('finalTxPreview', null);
-      document.getElementById('combinedResult').innerText = '';
+      dropFinalTransaction();
       document.getElementById('broadcastResult').innerText = '';
       document.getElementById('broadcastSection').style.display = 'none';  // until the next Combine
     }
@@ -4212,6 +4322,8 @@
       document.getElementById('psbtResult').style.display = 'none';
       document.getElementById('showQrPsbt').textContent = 'Show QR Code (Air-gap signing)';
       if (window._qrInterval) { clearInterval(window._qrInterval); window._qrInterval = null; }
+      document.getElementById('qrDisplay').style.display = 'none';
+      blankCanvas('psbtQrCanvas');
     }
 
     document.getElementById('downloadPsbt').onclick = () => {
@@ -4267,8 +4379,8 @@
       const mine = creating = { session: pageSession, progress: '' };
       updateCreateButton();
       try {
-        await createTransaction((checked, total) => {
-          mine.progress = `Checking coins: ${checked} of ${total}`;
+        await createTransaction((checked, total, stalled) => {
+          mine.progress = stalled ? 'Server not answering, retrying…' : `Checking coins: ${checked} of ${total}`;
           updateCreateButton();
         });
       } finally {
@@ -4342,6 +4454,9 @@
         if (rowsErr) throw new Error(rowsErr);
         const noPrevTx = missingPrevTxProblem(utxos);
         if (noPrevTx) return alert(noPrevTx);
+        for (const question of [missingPrevTxQuestion(utxos), uncheckedAmountsQuestion(utxos)]) {
+          if (question && !confirm(`${question}\n\nContinue anyway?`)) return;
+        }
 
         const feeRateVal = parseFloat(document.getElementById('feeRate').value);
         if (!feeRateVal || feeRateVal <= 0) return alert('Enter a fee rate.');
@@ -4423,6 +4538,7 @@
           document.getElementById('psbtResult').style.display = 'none';
           document.getElementById('wifSignResult').style.display = '';
           document.getElementById('wifSignedTxHex').textContent = finalTxHex;
+          document.getElementById('combinedResult').innerText = '';  // an earlier transaction
           renderFinalPreview();
 
           // Jump to broadcast
@@ -4445,6 +4561,9 @@
         if (window._qrInterval) { clearInterval(window._qrInterval); window._qrInterval = null; }
         document.getElementById('wifSignResult').style.display = 'none';
         forgetSentTransaction();
+        // Hidden while every coin had its key; a broadcast drops the keys without
+        // updateStepLayout(), which would hide the TXID.
+        document.getElementById('combineSection').style.display = '';
         // Show the result before the preview iframe work so a decoder/preview
         // failure cannot leave a successful PSBT invisible to the user.
         document.getElementById('psbtResult').style.display = '';
@@ -4466,15 +4585,13 @@
         }
       } catch (e) {
         if (kept) {
-          // Drop the failed PSBT and its intent. An earlier finalized
-          // transaction goes too: its own intent is already gone, so Broadcast
-          // could no longer check it.
+          // Drop the failed PSBT and its intent. An earlier unsent transaction
+          // goes too, with all that shows it: its own intent is already gone, so
+          // Broadcast could no longer check it. One that was sent stays.
           lastPsbt = null;
-          finalPsbt = null;
-          finalTxHex = null;
+          if (!broadcastConfirmed()) dropFinalTransaction();
           clearIntent();
           hidePsbtResult();
-          document.getElementById('wifSignResult').style.display = 'none';
         }
         alert('Error creating PSBT: ' + e.message);
       }
@@ -4710,10 +4827,16 @@
       // A reset or network switch does not stop the POST. Its late answer must
       // not touch the new page (rows, keys, intent, result), but money may have
       // moved, so the outcome is still told, in an alert only.
+      // The same goes for a Create (or Combine) meanwhile: the keys and the intent
+      // may then belong to the new transaction, even if this one is still shown.
       const session = pageSession;
-      const sentTxid = bitcoin.Transaction.fromHex(finalTxHex).getId();
-      const tellLate = (outcome) =>
-        alert(`TXID:\n${sentTxid}\n\nThe transaction sent before the page was reset or the network changed ${outcome}`);
+      const sentHex = finalTxHex, sentIntent = intentSnapshot;
+      const sentRows = document.querySelectorAll('#utxoContainer [data-utxo]');
+      const stillShown = () => pageSession === session && finalTxHex === sentHex && !creating &&
+        (intentSnapshot === sentIntent || !intentSnapshot);  // null: this one was already reported sent
+      const sentTxid = bitcoin.Transaction.fromHex(sentHex).getId();
+      const tellLate = (outcome) => alert(`TXID:\n${sentTxid}\n\nThe transaction sent before ` +
+        `${pageSession !== session ? 'the page was reset or the network changed' : 'you made another one'} ${outcome}`);
       const unknownOutcome = (reason) =>
         'may or may not have been broadcast: its outcome is unknown. ' +
         `Look up its TXID before spending the same coins again.\n\n${reason}`;
@@ -4722,7 +4845,7 @@
         const response = await fetch(broadcastUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain' },
-          body: finalTxHex
+          body: sentHex
         });
 
         const body = (await response.text()).trim();
@@ -4733,11 +4856,16 @@
         const otherTxid = isTxid && body.toLowerCase() !== sentTxid
           ? `The node answered with the TXID of another transaction: ${body}` : '';
 
-        if (pageSession !== session) {
+        if (!stillShown()) {
           const said = body.length > 300 ? body.slice(0, 300) + '…' : body;
           if (!response.ok) return tellLate(`was REJECTED (HTTP ${response.status}):\n\n${said}`);
           if (!isTxid) return tellLate(unknownOutcome(`The node did not return a TXID. It said: ${said}`));
           if (otherTxid) return tellLate(unknownOutcome(otherTxid));
+          // A new PSBT leaves this one on the Broadcast card, as if unsent.
+          if (pageSession === session && finalTxHex === sentHex) {
+            dropFinalTransaction();
+            document.getElementById('broadcastSection').style.display = 'none';
+          }
           return tellLate('was broadcast.');
         }
 
@@ -4765,14 +4893,15 @@
         }
 
         document.getElementById('broadcastResult').innerText = "Broadcasted TXID:\n" + sentTxid;
-        // Drop keys only after a successful broadcast.
-        document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
+        // Drop keys only after a successful broadcast. Rows added since keep theirs.
+        sentRows.forEach(row => {
           clearRowWif(row);
           syncWifUi(row);
         });
         clearIntent();
+        updateCreateButton();
       } catch (err) {
-        if (pageSession !== session) return tellLate(unknownOutcome(`The request failed: ${err.message}`));
+        if (!stillShown()) return tellLate(unknownOutcome(`The request failed: ${err.message}`));
         alert("Broadcast failed: " + err.message);
       }
     };

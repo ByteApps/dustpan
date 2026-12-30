@@ -66,7 +66,8 @@ pattern as Fee Rate/Tip/Lock Time) sits near the network dropdown.
   across mempool.space and esplora) → on success, save + report the tip height; on failure, do
   **not** save, and report why. A CSP-blocked fetch rejects with a `TypeError` before any request
   leaves the page — that specific case gets the same why/how explanation as origin rejection,
-  since it means something bypassed `validateBackendOrigin()`'s pre-check. An empty input resets
+  since it means something bypassed `validateBackendOrigin()`'s pre-check. An answer that comes after a network
+  switch, a Reset or another Apply is dropped (`backendAttempt`). An empty input resets
   to default (`resetBackendOverride()`, also wired to the Reset button).
 - **`getMempoolBaseUrl()`** checks the override first; only when unset does regtest+serverMode's
   `/api` apply. Every other endpoint the app calls (`/address/:a/utxo`, `/tx/:id/hex`, `POST /tx`,
@@ -177,7 +178,7 @@ Called on init and whenever UTXOs change (add/remove/fetch/WIF entry).
 
 **Clickable steps**: Step circles have `cursor: pointer`. Clicking step 1 (Create) shows a `confirm()` warning about losing unsaved progress, then calls `resetAll()` to clear all page state. Clicking step 2 (Broadcast) navigates directly.
 
-**`resetAll()`**: Clears all page state — removes UTXOs, resets outputs to one default row, clears fetch input/status, nullifies `lastPsbt`/`finalPsbt`/`finalTxHex`, clears PSBT accumulator, hides results, resets to step 1 / Create card.
+**`resetAll()`**: Clears all page state — removes UTXOs, resets outputs to one default row, clears fetch input/status, nullifies `lastPsbt`/`finalPsbt`/`finalTxHex`, clears PSBT accumulator, hides results, empties every hidden field and canvas that held a transaction (`#psbtHex`, `#wifSignedTxHex`, both QR codes), resets to step 1 / Create card.
 
 **Network switch warning**: When switching networks while UTXOs or PSBTs exist, a `confirm()` dialog warns about clearing all data. If accepted, calls `resetAll()`. If cancelled, reverts the dropdown to `previousNetwork`. The `previousNetwork` variable tracks the current network.
 
@@ -275,7 +276,8 @@ assets. Guard-by-guard:
   hint when offline and the height is still unknown.
 - **No previous-transaction lookup.** Create skips `fetchAllNonWitnessUtxos()`. Coins that cannot be
   signed without one (P2PKH, P2SH of unknown kind) are refused, and the message sends the user to the
-  online page; nested SegWit with a known key goes through.
+  online page (asked about instead for a software signer, see "Previous Transactions"); nested SegWit with a
+  known key goes through.
 - **Fetch UI hidden.** `#utxoFetchGroup` (the address/xpub/WIF input, its 📷 scanner, and the
   "Fetch Unspent" button) is hidden; `#offlineFetchHint` explains manual entry (`+ Add Input`) or
   building the PSBT elsewhere. Manual add, WIF entry, and PSBT upload/scan/combine/sign are
@@ -430,17 +432,24 @@ origin is left out entirely.
 - **Which are asked for** (`fetchAllNonWitnessUtxos()` at Create, `fetchPrevTxs()` for any list): coins whose
   script is not native SegWit or Taproot (`isWitnessScript()`), and rows the user can type (`isEditableRow()`),
   which `checkPrevoutsAgree()` compares. A looked-up native row has all four fields hidden and is not asked for.
-  Its signature covers the amount, so a wrong one makes an invalid transaction. What that gives up: a P2WPKH
-  signature covers only its own input's amount, so a backend that lies about a different coin in each of two
-  otherwise identical Creates could combine the two into one valid transaction with a higher fee. The old
-  comparison did not stop such a backend either, because a failed lookup was ignored. Taproot covers all amounts.
+  Its signature covers the amount, so a wrong one makes an invalid transaction.
+- **Several P2WPKH coins signed here** (`crossCheckedTxids()`): a P2WPKH signature covers only its own input's
+  amount, so a backend that lies about a different coin in each of two otherwise identical signings could join
+  them into one valid transaction with a huge fee. So with two or more WIF rows of P2WPKH or P2SH script, from at
+  most 50 distinct transactions, those are looked up too and `checkPrevoutsAgree()` refuses a contradiction.
+  When mempool.space does not return one, Create asks once (`uncheckedAmountsQuestion()`); a custom backend,
+  `server.py` and the offline build go on without asking. Above 50 the check is left out, silently. Taproot
+  covers all amounts.
 - **How**: 6 at a time, up to 3 retries after 1, 2 and 4 s; a 429 holds back all of them, for `Retry-After` when
   the browser can read it (30 s at most). 404 and undecodable answers are not retried. Six failures in a row end
   the lookups. A bump of `pageSession` aborts them (`endPageSession()`). The lookup after a fetch of legacy or
   nested coins does not retry; Create does. Tests set `window._fn.txRetryUnit = 1`.
-- **One Create at a time** (`creating`): the button is disabled and reads "Checking coins: 120 of 670".
+- **One Create at a time** (`creating`): the button is disabled and reads "Checking coins: 120 of 670",
+  or "Server not answering, retrying…" after three failed attempts in a row (a 404 or 429 is an answer).
 - **Refusal** (`missingPrevTxProblem()`): a coin that is neither SegWit nor nested SegWit with a known
-  redeemScript never goes into a PSBT without its previous transaction.
+  redeemScript never goes into a PSBT without its previous transaction. One exception, asked about
+  (`missingPrevTxQuestion()`): the software-signer box is ticked and the coin has no WIF, because Bitcoin Core
+  fills it in itself. A hardware wallet and Sparrow do not accept such a file.
 - **PSBT fields**: native SegWit and Taproot carry `witnessUtxo` only, P2SH both, P2PKH and anything else
   `nonWitnessUtxo` only (BIP 174; Sparrow refuses a `witnessUtxo` there). So a reader needs
   `nonWitnessPrevout()` as well as `witnessUtxo`, never the latter alone.
@@ -473,8 +482,13 @@ origin is left out entirely.
 - Messages count inputs from 1 ("Input #1"). bitcoinjs counts from 0: `countingFromOne()` corrects its errors.
 - Create does its network waits before it reads the form; everything after them is synchronous.
 - Broadcast shows the locally computed TXID. Another TXID from the node means "outcome unknown", and
-  the keys stay. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).
-- `pageSession` is bumped by `resetAll()` and by a real network change. Work still running then must add
+  the keys stay. If the page was reset or another transaction was created or combined during the send, the
+  answer is told in an alert only and changes no key or intent. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).
+- **One transaction on the Broadcast card** (`dropFinalTransaction()`): a one-click Create clears an older
+  combined one; a Create that fails after the PSBT was built removes an earlier unsent transaction together with
+  its card; a sent one stays with its TXID until the next Create succeeds.
+- Messages count inputs and outputs from 1.
+- `pageSession` is bumped by `resetAll()` and by a real network change, which also stops both camera scanners. Work still running then must add
   nothing to the page (`beginLookup()`), or a WIF could reappear after a reset.
 
 ### Key-Origin Rule at Create (WIF or xfp + path + pubkey)
@@ -515,7 +529,7 @@ bitcoinjs-lib only recognizes `'` (apostrophe) for hardened BIP32 path segments.
 Each output row has a value (sats) field, a small read-only percentage label below it, and a Wipe checkbox.
 - **Percentage label**: `updateOutputPercentages()` displays `sats / totalInput * 100` as a small `<small>` label below the sats input. Purely informational — not editable.
 - **Wipe output**: Only one output can have Wipe checked. The wipe row's value is auto-calculated as `available - sumOfOtherOutputs`. Its value field is disabled.
-- **Transaction size**: `estimateVsize()` is the only size estimate: Wipe, the fee line, the relay limit and Create's questions all use it (`coinVsizes()` gives the size per coin). Inputs by script type (`SCRIPT_SIZES`; 68 while the script is empty), outputs by script length (31 while the address is empty or invalid), with the longest signatures, so Wipe never pays less than the chosen rate. A P2PKH row whose WIF is for an uncompressed key counts 32 vB more.
+- **Transaction size**: `estimateVsize()` is the only size estimate: Wipe, the fee line, the relay limit and Create's questions all use it (`coinVsizes()` gives the size per coin). Inputs by script type (`SCRIPT_SIZES`; 68 while the script is empty), outputs by script length (31 while the address is empty or invalid; `outputVsize()` remembers each address, decoding is slow), with the longest signatures, so Wipe never pays less than the chosen rate. A P2PKH row whose WIF is for an uncompressed key counts 32 vB more.
 - **Available sats**: `getAvailableSats()` returns `totalInput - estimatedFee`.
 - **Fee line** (`updateFeeCalc()`): "Unassigned" appears only for money beyond the estimated fee that no output claims.
 - **Fee rate required**: The fee rate field is collapsible with a chevron toggle and summary showing the current rate + estimated fee when collapsed.

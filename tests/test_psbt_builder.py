@@ -3662,7 +3662,7 @@ def run_tests(page, base_url):
     said.clear()
     gp.click('.step[data-step="2"]')
     changed = ("The form changed after you clicked Create. Those changes are NOT in this transaction.\n\n"
-               "It will actually send:\n  #0: " + gp.input_value(".output-address") + " = 99780 sats (0.0009978 BTC)\n\n"
+               "It will actually send:\n  #1: " + gp.input_value(".output-address") + " = 99780 sats (0.0009978 BTC)\n\n"
                "To use the changed form, cancel and click Create again.\n\nContinue with the transaction above?")
     gp.click("#broadcastTx")
     gp.wait_for_timeout(300)
