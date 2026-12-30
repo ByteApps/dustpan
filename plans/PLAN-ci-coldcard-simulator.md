@@ -77,7 +77,7 @@ driver per vendor. Not investigated yet.
 - Uploads above 1024 bytes per block stall the simulator on macOS. The tests use 1024; Linux may
   behave differently.
 
-## Also worth doing
+## Already in place
 
-`main` has no branch protection, so `all-checks-passed` is not enforced. Require it in the
-repository settings (owner's step).
+A repository rule on `main` requires `All checks passed`, so adding `coldcard` to that job (step 5)
+is enough to make it block merging.
