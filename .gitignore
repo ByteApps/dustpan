@@ -157,3 +157,4 @@ server/__pycache__/
 
 # tools/build-offline.py output (dustpan-offline.html + .sha256) -- built, not committed
 dist/
+.coldcard-sim/

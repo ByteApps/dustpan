@@ -203,8 +203,12 @@ def main():
     ap.add_argument("--testnet4", action="store_true",
                     help="include the suites that broadcast on real testnet4 (funds return to the WIF)")
     ap.add_argument("--only", help="comma-separated suite names to run")
+    ap.add_argument("--require", action="store_true",
+                    help="with --only: a selected suite that would be skipped fails instead (for CI)")
     ap.add_argument("--list", action="store_true", help="print the plan and exit")
     args = ap.parse_args()
+    if args.require and not args.only:
+        ap.error("--require needs --only")
 
     suites, phases = build_plan(args)
     if args.list:
@@ -230,6 +234,12 @@ def main():
             th.join()
         for s in runnable:
             print(f"  {s.status} {s.name}: {s.detail} [{s.seconds:.0f}s]")
+
+    if args.require:
+        for name in args.only.split(","):
+            if suites[name].status == "SKIP":
+                suites[name].status = "FAIL"
+                suites[name].detail = f"required, but would be skipped: {suites[name].detail}"
 
     print(f"\n{'=' * 64}")
     worst = 0
