@@ -439,9 +439,11 @@ origin is left out entirely.
   amount, so a backend that lies about a different coin in each of two otherwise identical signings could join
   them into one valid transaction with a huge fee. So with two or more WIF rows of P2WPKH or P2SH script, from at
   most 50 distinct transactions, those are looked up too and `checkPrevoutsAgree()` refuses a contradiction.
-  When mempool.space does not return one, Create asks once (`uncheckedAmountsQuestion()`); a custom backend,
-  `server.py` and the offline build go on without asking. Above 50 the check is left out, silently. Taproot
+  When mempool.space does not return one, or there are more than 50 (then none is asked for), Create asks, and says
+  which of the two it is; a custom backend, `server.py` and the offline build go on without asking. Taproot
   covers all amounts.
+- **One question** (`prevTxQuestion()`): amounts not compared and legacy coins without their previous transaction (see
+  "Refusal") are the same fact for the user, so they share one `confirm()`.
 - **How**: 6 at a time, up to 3 retries after 1, 2 and 4 s; a 429 holds back all of them, for `Retry-After` when
   the browser can read it (30 s at most). 404 and undecodable answers are not retried. Six failures in a row end
   the lookups. A bump of `pageSession` aborts them (`endPageSession()`). The lookup after a fetch of legacy or
@@ -450,7 +452,7 @@ origin is left out entirely.
   or "Server not answering, retrying…" after three failed attempts in a row (a 404 or 429 is an answer).
 - **Refusal** (`missingPrevTxProblem()`): a coin that is neither SegWit nor nested SegWit with a known
   redeemScript never goes into a PSBT without its previous transaction. One exception, asked about
-  (`missingPrevTxQuestion()`): the software-signer box is ticked and the coin has no WIF, because Bitcoin Core
+  (`prevTxQuestion()`): the software-signer box is ticked and the coin has no WIF, because Bitcoin Core
   fills it in itself. A hardware wallet and Sparrow do not accept such a file.
 - **PSBT fields**: native SegWit and Taproot carry `witnessUtxo` only, P2SH both, P2PKH and anything else
   `nonWitnessUtxo` only (BIP 174; Sparrow refuses a `witnessUtxo` there). So a reader needs
@@ -484,7 +486,8 @@ origin is left out entirely.
 - Messages count inputs from 1 ("Input #1"). bitcoinjs counts from 0: `countingFromOne()` corrects its errors.
 - Create does its network waits before it reads the form; everything after them is synchronous.
 - Above 50 coins the clicked button says "Signing 1,468 coins, please wait…" ("Creating…" for a PSBT). `afterPaint()` waits for that to show, 200 ms at most: in Create as the last wait before the form is read, in Combine (`combining`) before anything is read or asked. Never wait between a question and signing.
-- **A Broadcast click made before the final transaction was painted is ignored** (`clickedTooEarly()`), and so is one within 700 ms after it when the work took over 500 ms: clicks made during a freeze arrive afterwards. Everything that puts a final transaction on the page calls `finalTransactionShown(started)`. Tests must wait before they click Broadcast after slow work.
+- **Broadcast is disabled until the final transaction has been on the screen for 700 ms**, however fast the work was: otherwise the second click of a double-click on Create, or one made during a freeze, sends it. Everything that puts a final transaction on the page calls `finalTransactionShown()`; `showCard('cardBroadcast')` does too, and so does the answer to a POST. `clickedTooEarly()` is the second line of defence. Tests click with Playwright, which waits for an enabled button; `element.click()` in the page does nothing on a disabled one.
+- **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms and from `sends`, the transactions whose POST is not answered yet ("Broadcasting…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
 - Broadcast shows the locally computed TXID. Another TXID from the node means "outcome unknown", and
   the keys stay. If the page was reset or another transaction was created or combined during the send, the
   answer is told in an alert only and changes no key or intent. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).
@@ -533,7 +536,7 @@ bitcoinjs-lib only recognizes `'` (apostrophe) for hardened BIP32 path segments.
 Each output row has a value (sats) field, a small read-only percentage label below it, and a Wipe checkbox.
 - **Percentage label**: `updateOutputPercentages()` displays `sats / totalInput * 100` as a small `<small>` label below the sats input. Purely informational — not editable.
 - **Wipe output**: Only one output can have Wipe checked. The wipe row's value is auto-calculated as `available - sumOfOtherOutputs`. Its value field is disabled.
-- **Transaction size**: `estimateVsize()` is the only size estimate: Wipe, the fee line, the relay limit and Create's questions all use it (`coinVsizes()` gives the size per coin). Inputs by script type (`SCRIPT_SIZES`; 68 while the script is empty), outputs by script length (31 while the address is empty or invalid; `outputVsize()` remembers each address, decoding is slow), with the longest signatures, so Wipe never pays less than the chosen rate. A P2PKH row whose WIF is for an uncompressed key counts 32 vB more.
+- **Transaction size**: `estimateVsize()` is the only size estimate: Wipe, the fee line, the relay limit and Create's questions all use it (`coinVsizes()` gives the size per coin). Inputs by script type (`SCRIPT_SIZES`; 68 while the script is empty), outputs by script length (31 while the address is empty or invalid; `outputVsize()` remembers each valid address, decoding is slow, and never other text, which could be a key), with the longest signatures, so Wipe never pays less than the chosen rate. A P2PKH row whose WIF is for an uncompressed key counts 32 vB more.
 - **Available sats**: `getAvailableSats()` returns `totalInput - estimatedFee`.
 - **Fee line** (`updateFeeCalc()`): "Unassigned" appears only for money beyond the estimated fee that no output claims.
 - **Fee rate required**: The fee rate field is collapsible with a chevron toggle and summary showing the current rate + estimated fee when collapsed.
