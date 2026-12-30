@@ -310,7 +310,7 @@ The merge gate job is named exactly **`All checks passed`**. It fails if any req
 | Suite | Why excluded |
 |-------|----------------|
 | `comparison` (`test_core_tx_comparison.py`) | Needs the private companion `prime/ui-automation/node-env.sh` Pi node |
-| `cc-regtest` / `cc-testnet4` / `cc-website` | Need Coldcard firmware simulator (`COLDCARD_FIRMWARE`) or a physical MK4 |
+| `cc-regtest` / `cc-mixed` / `cc-testnet4` / `cc-website` | Need Coldcard firmware simulator (`COLDCARD_FIRMWARE`) or a physical MK4 |
 | `test_testnet4_e2e.py` | Needs a funded `TESTNET4_WIF` (real testnet4 coins) |
 | Interactive Coldcard volume tests | Need a mounted COLDCARD disk / human interaction |
 
