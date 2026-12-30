@@ -541,7 +541,8 @@ def run_tests(page, base_url, cli, server_url):
          len(page.query_selector_all("[data-utxo]")) == 2)
 
     # Add output and create PSBT
-    page.fill("#feeRate", "1")
+    # Fee rate matching the 100,000 sat fee, or Create asks about it
+    page.fill("#feeRate", "561")
     page.evaluate(f"""() => {{
         window._fn.addOutput(null, "{addr_recip2}", {SERIAL_SEND});
     }}""")
@@ -735,7 +736,8 @@ def run_tests(page, base_url, cli, server_url):
     section("16. Create PSBT via UI (Taproot)")
     # ========================================================
 
-    page.fill("#feeRate", "1")
+    # Fee rate matching the 100,000 sat fee, or Create asks about it
+    page.fill("#feeRate", "632")
     page.evaluate(f"""() => {{
         window._fn.addOutput(null, "{addr_tr_recip}", {TR_SEND});
     }}""")
@@ -919,7 +921,8 @@ def run_tests(page, base_url, cli, server_url):
     test("taproot serial: 2 input rows fetched",
          len(page.query_selector_all("[data-utxo]")) == 2)
 
-    page.fill("#feeRate", "1")
+    # Fee rate matching the 100,000 sat fee, or Create asks about it
+    page.fill("#feeRate", "632")
     page.evaluate(f"""() => {{
         window._fn.addOutput(null, "{addr_trs_recip}", {TRS_SEND});
     }}""")
@@ -1148,8 +1151,8 @@ def run_tests(page, base_url, cli, server_url):
 
     all_dialogs.clear()
 
-    # Set fee rate
-    page.fill("#feeRate", "1")
+    # Fee rate matching the 100,000 sat fee (110 vB), or Create asks about it
+    page.fill("#feeRate", "909")
     time.sleep(0.5)
 
     # Add output

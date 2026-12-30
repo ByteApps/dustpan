@@ -2369,10 +2369,48 @@
       return outputs;
     }
 
+    // [script, standard dust limit in sats, size of an input spending it in vB]
+    const SCRIPT_SIZES = [
+      [/^76a914.{40}88ac$/i, 546, 148],  // P2PKH
+      [/^a914.{40}87$/i,     540, 91],   // P2SH, spent as P2SH-P2WPKH
+      [/^0014.{40}$/i,       294, 68],   // P2WPKH
+      [/^5120.{64}$/i,       330, 58],   // P2TR
+    ];
+    const OTHER_SCRIPT = [null, 330, 148];  // P2WSH, unknown witness versions
+    const TIP_DUST_LIMIT = 294;             // every tip address is P2WPKH
+
+    function scriptSizes(scriptHex) {
+      const [, dustLimit, inputVsize] = SCRIPT_SIZES.find(([re]) => re.test(scriptHex)) || OTHER_SCRIPT;
+      return { dustLimit, inputVsize };
+    }
+
+    // 0 for an invalid address: createPsbtFromInputs() reports that one.
+    function dustLimitFor(address) {
+      try {
+        const script = bitcoin.address.toOutputScript(address, getSelectedNetwork());
+        return scriptSizes(Buffer.from(script).toString('hex')).dustLimit;
+      } catch { return 0; }
+    }
+
+    // parseInt() reads 1e5 as 1 and 1.5 as 1, so only plain digits are safe. A
+    // number field holding text it cannot parse reports '' and sets badInput.
+    function isBadAmount(input) {
+      const v = input.value.trim();
+      return input.validity.badInput || (v !== '' && !/^\d+$/.test(v));
+    }
+
     // gatherOutputs() skips a row that lacks an address or an amount, and the
     // skipped money would go to the miner, or leave the tip as the only output.
     // So Create refuses such a row. A completely empty row is harmless.
+    // It also refuses amounts that would be misread, and outputs so small that
+    // nodes would not relay the transaction.
     function outputRowsProblem() {
+      const tipInput = document.getElementById('tipSats');
+      const amounts = Array.from(document.querySelectorAll('#outputContainer [data-output] .output-value'));
+      const bad = amounts.findIndex(isBadAmount);
+      if (bad >= 0 || isBadAmount(tipInput)) {
+        return `${bad >= 0 ? `Output #${bad + 1}` : 'Tip'}: the amount must be a whole number of sats, digits only.`;
+      }
       const rows = Array.from(document.querySelectorAll('#outputContainer [data-output]')).map((r, i) => ({
         n: i + 1,
         address: r.querySelector('.output-address').value.trim(),
@@ -2386,7 +2424,52 @@
           'Enter an amount, lower the tip or fee rate, or remove the output.';
       }
       if (!rows.some(r => r.address)) return 'Add at least one output with address and value.';
+      for (const r of rows.filter(r => r.address)) {
+        const limit = dustLimitFor(r.address);
+        if (r.value < limit) {
+          return `Output #${r.n} would receive ${r.value} sats, below the ${limit} sat minimum for its address type. ` +
+            'Nodes would not relay the transaction. Raise the amount or remove the output.';
+        }
+      }
+      const tipSats = parseInt(tipInput.value) || 0;
+      if (tipSats > 0 && tipSats < TIP_DUST_LIMIT) {
+        return `Tip: ${tipSats} sats is below the ${TIP_DUST_LIMIT} sat minimum. ` +
+          'Nodes would not relay the transaction. Raise the tip or choose No Tip.';
+      }
       return null;
+    }
+
+    // Amounts that are valid but look like a mistake. Returns the questions to
+    // ask before Create; `fee` is what the transaction would really pay.
+    function costlyAmountQuestions(utxos, totalIn, fee) {
+      const questions = [];
+      const pct = sats => (sats / totalIn * 100).toFixed(2);
+      const feeRate = parseFloat(document.getElementById('feeRate').value);
+      if (feeRate > 1000) {
+        questions.push(`The fee rate is ${feeRate} sat/vB, which is unusually high. ` +
+          `The miner fee would be ${fee} sats (${pct(fee)}% of the inputs).`);
+      }
+      // The larger of two estimates. By input type, because the flat 68 vB of
+      // getAvailableSats() would call a correct P2PKH fee too high. And the fee
+      // getAvailableSats() sets aside, which the page shows and Wipe pays: for
+      // Taproot it is the higher one, and nothing is unassigned.
+      const nOut = Math.max(1, document.querySelectorAll('[data-output]').length) + getTipOutputCount();
+      const inputsVsize = utxos.reduce((s, u) => s + scriptSizes(u.scriptPubKey).inputVsize, 0);
+      const estimate = Math.max(Math.ceil(feeRate * Math.ceil(10.5 + inputsVsize + 31 * nOut)),
+        totalIn - getAvailableSats());
+      // Whatever the outputs do not claim goes to the miner.
+      if (fee - estimate > Math.max(1000, Math.min(estimate / 2, 10000))) {
+        const wiping = document.querySelector('#outputContainer .output-wipe:checked');
+        questions.push(`The miner fee would be ${fee} sats (${pct(fee)}% of the inputs), ` +
+          `but your fee rate needs about ${estimate}.\n\n` +
+          'Anything not assigned to an output goes to the miner.' +
+          (wiping ? '' : ' To keep it, tick Wipe on an output.'));
+      }
+      const tipSats = parseInt(document.getElementById('tipSats').value) || 0;
+      if (tipSats * 20 > totalIn) {
+        questions.push(`The tip is ${tipSats} sats, ${pct(tipSats)}% of the inputs.`);
+      }
+      return questions;
     }
 
     function recalcTipIfPreset() {
@@ -2396,7 +2479,8 @@
       const totalIn = Array.from(document.querySelectorAll('[data-utxo]'))
         .reduce((s, r) => s + (+r.querySelectorAll('input')[2].value || 0), 0);
       const tipSats = Math.floor(totalIn * pct / 100);
-      document.getElementById('tipSats').value = tipSats || '';
+      // A tip below the dust limit would keep the whole transaction from relaying.
+      document.getElementById('tipSats').value = tipSats >= TIP_DUST_LIMIT ? tipSats : '';
       updateTipSummary();
     }
 
@@ -3823,14 +3907,8 @@
         const totalOut = outputs.reduce((s, o) => s + o.value, 0);
         const fee = totalIn - totalOut;
         if (fee < 0) return alert('Outputs exceed inputs! Reduce output amounts.');
-        // Whatever the outputs do not claim goes to the miner.
-        const expectedFee = totalIn - getAvailableSats();
-        if (fee - expectedFee > Math.max(1000, expectedFee / 2)) {
-          const ok = confirm(
-            `The miner fee would be ${fee} sats (${(fee / totalIn * 100).toFixed(2)}% of the inputs), ` +
-            `but your fee rate needs about ${expectedFee}.\n\n` +
-            `Anything not assigned to an output goes to the miner. To keep it, tick Wipe on an output.\n\nContinue anyway?`);
-          if (!ok) return;
+        for (const question of costlyAmountQuestions(utxos, totalIn, fee)) {
+          if (!confirm(`${question}\n\nContinue anyway?`)) return;
         }
 
         const lt = validateLocktime();

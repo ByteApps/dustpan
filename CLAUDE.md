@@ -473,13 +473,14 @@ Each output row has a value (sats) field, a small read-only percentage label bel
 - **Fee rate required**: The fee rate field is collapsible with a chevron toggle and summary showing the current rate + estimated fee when collapsed.
 - **Wipe calculation**: `recalcWipeOutput()` subtracts tip sats from available balance when calculating wipe output value.
 - **Output rows must be complete** (`outputRowsProblem()`): Create refuses a row with an amount but no address, or an address but no amount, and a form with no destination at all. `gatherOutputs()` skips such rows, so without the check the money went to the miner or the tip became the only output.
-- **Leftover warning**: whatever the outputs do not claim becomes miner fee. Create asks via `confirm()` when the fee exceeds the estimate by more than 1000 sats and by more than half.
+- **Amounts Create refuses** (same function): an output or tip amount that is not plain digits (`parseInt` reads `1e5` as 1), an output below the dust limit of its script type (`SCRIPT_SIZES`), and a custom tip of 1–293 sats.
+- **Amounts Create asks about** (`costlyAmountQuestions()`, one `confirm()` each): a fee rate above 1000 sat/vB; a miner fee above the estimate by more than `max(1000, min(estimate / 2, 10000))` sats (whatever the outputs do not claim goes to the miner); a tip above 5% of the inputs. The estimate is the larger of one that sizes inputs by script type and the fee `getAvailableSats()` sets aside (68 vB for every input), which is what Wipe pays.
 
 ### Tip Section
 Collapsible section below Fee Rate with preset buttons and per-network donation addresses.
 
 - **Toggle**: Chevron + summary (e.g., "100 sats | 0.1%") when collapsed. Defaults to collapsed with 0.99% preset active.
-- **Presets**: `0.99%`, `0.5%`, `0.1%`, `No Tip` — clicking recalculates tip sats from total input. Active preset highlighted orange. Custom sats entry deselects all presets.
+- **Presets**: `0.99%`, `0.5%`, `0.1%`, `No Tip` — clicking recalculates tip sats from total input. Active preset highlighted orange. Custom sats entry deselects all presets. A preset that works out below 294 sats (dust, so nodes would not relay the transaction) becomes no tip.
 - **Per-network addresses** (`TIP_ADDRESSES` map): mainnet (`bc1q...`), testnet (`tb1q...`), regtest (`bcrt1q...`). Updated via `updateTipAddress()` on network change.
 - **Integration**: `gatherOutputs()` appends tip as an additional output when sats > 0. `getTipOutputCount()` returns 0 or 1 for vsize estimation. `recalcTipIfPreset()` auto-recalculates tip when inputs change (called from `updateOutputPercentages()`).
 - **Summary**: `updateTipSummary()` shows sats + percentage in the collapsed header.
