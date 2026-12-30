@@ -116,6 +116,15 @@ def test(name, condition, detail=""):
         _failures.append(name)
 
 
+def psbt_shown(page):
+    """Wait for Create's PSBT; the check after it reports a failure. Not time.sleep():
+    the mocked routes answer only while Playwright is waiting, and Create waits for them."""
+    try:
+        page.wait_for_selector("#psbtResult", state="visible", timeout=10000)
+    except Exception:
+        pass
+
+
 def section(title):
     print(f"\n{'='*60}")
     print(f"  {title}")
@@ -682,7 +691,7 @@ def run_tests(page, base_url):
 
     # Click Create PSBT and verify results area appears
     page.click("#createPsbt")
-    time.sleep(1)
+    psbt_shown(page)
     test("PSBT result area visible", page.is_visible("#psbtResult"))
 
     # Verify PSBT hex is shown
@@ -756,7 +765,7 @@ def run_tests(page, base_url):
     page.fill("#feeRate", "1")
 
     page.click("#createPsbt")
-    time.sleep(1)
+    psbt_shown(page)
     test("implicit fee PSBT result visible", page.is_visible("#psbtResult"))
 
     with page.expect_download() as download_info:
@@ -1281,7 +1290,7 @@ def run_tests(page, base_url):
     page.locator("#feeRate").dispatch_event("input")
     _all_dialogs.clear()
     page.click("#createPsbt")
-    time.sleep(3)
+    psbt_shown(page)
     # Result should be visible
     vis_before = page.evaluate("() => document.getElementById('psbtResult').style.display")
 
@@ -2002,7 +2011,7 @@ def run_tests(page, base_url):
     page.fill("#feeRate", "1")
     _all_dialogs.clear()
     page.click("#createPsbt")
-    time.sleep(1)
+    psbt_shown(page)
     test("address-fetched P2TR: no taproot warning dialog at create",
          not any('taproot' in d.lower() for d in _all_dialogs), f"got {_all_dialogs}")
     try:
