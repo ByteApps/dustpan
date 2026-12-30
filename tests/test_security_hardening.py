@@ -2316,7 +2316,17 @@ def large_sections(browser, base):
     n = int(said.group(1).replace(",", "")) if said else 0
     test("1,500 P2WPKH coins: refused before anything is asked or signed", vsize == 102044 and made() == NOTHING and not asked()
          and [t for t, _ in dialogs] == ["alert"] and "102,044 vB" in text() and "100,000 vB" in text() and n > 0, f"{vsize} {dialogs}")
-    test("the fee line says so beforehand", "too large to send" in line, line)
+    test("the fee line says so beforehand", line.startswith("Estimated fee: ") and "(102,044 vB, " in line
+         and line.endswith(" \u2014 too large to send"), line)
+    test("the alert starts with what to do", text().startswith("Remove about "), text())
+    shown = page.evaluate("""() => ['feeCalc', 'feeRateSummary'].map(id => { const el = document.getElementById(id),
+      warning = el.querySelector('.too-large'), probe = document.body.appendChild(document.createElement('i'));
+      probe.style.color = 'var(--danger)';
+      const red = !!warning && getComputedStyle(warning).color === getComputedStyle(probe).color; probe.remove();
+      return [el.textContent, warning && warning.textContent, red]; })""")
+    test("line and summary: the warning alone is in the danger colour, after a dash",
+         all(t.endswith(" \u2014 too large to send") and w == "too large to send" and red for t, w, red in shown), f"{shown}")
+    test("thousands separators in the collapsed summary", re.match(r"~\d{1,3}(,\d{3})+ sats \u2022 ", shown[1][0]), shown[1][0])
     left = page.evaluate("""(n) => { const F = window._fn, at = () => F.estimateVsize() <= 100000, res = [];
       const drop = k => { [...document.querySelectorAll('#utxoContainer [data-utxo]')].slice(0, k).forEach(r => r.remove()); };
       drop(n - 1); res.push(at()); drop(1); res.push(at()); F.updateOutputPercentages();
@@ -2334,7 +2344,7 @@ def large_sections(browser, base):
     page.evaluate("() => { const a = document.querySelector('#outputContainer .output-address').value;"
                   " document.querySelectorAll('#outputContainer .output-address').forEach(i => { i.value = a; }); }")
     create()
-    test("too many outputs: says that, not to remove coins", "outputs alone are too many" in text() and "Remove about" not in text()
+    test("too many outputs: says that, not to remove coins", text().startswith("Pay some of the outputs") and "outputs alone are too many" in text() and "Remove about" not in text()
          and made() == NOTHING, f"{dialogs}")
 
     # ----------------------------------------------------------
@@ -2350,7 +2360,8 @@ def large_sections(browser, base):
         create()
         said = [m for t, m in dialogs if t == "confirm"]
         test(f"35 coins of one 68 KB transaction, answer {ok}: one question, {'shown' if ok else 'nothing kept'}",
-             len(said) == len(dialogs) == 1 and "2.3 MB" in said[0] and "Coldcard" in said[0] and "Software wallets" in said[0]
+             len(said) == len(dialogs) == 1 and said[0].startswith("A Coldcard will refuse this file.") and "2.3 MB" in said[0]
+             and "at most 2 MB" in said[0] and "Software wallets" in said[0] and said[0].endswith("or OK to continue anyway.")
              and made() == (UNSIGNED if ok else NOTHING) and page.is_visible("#psbtResult") is ok, f"{made()} {dialogs}")
     sweep(FAT.replace("COUNT", "30"))
     create()
@@ -2469,8 +2480,21 @@ def large_sections(browser, base):
     for txid, rt in srv["held"]:
         rt.fulfill(status=200, headers={"Access-Control-Allow-Origin": "*"}, body=srv["txs"][txid])
     page.wait_for_timeout(500)
-    test("three lookups failed: the button says so, then goes on", ready and label == "Server not answering, retrying\u2026"
+    test("three lookups failed: the button says so, then goes on", ready and label == "mempool.space: no answer, retrying\u2026"
          and page.text_content("#createPsbt") == "Create, Sign & Finalize" and made()[2] is True, f"{label} {dialogs}")
+    page.evaluate("() => window._fn.setBackendOverride('testnet', 'http://127.0.0.1:9/api')")
+    sweep("T.coins('p2pkh', 1)", True)
+    srv["tx"] = lambda txid, n: (500, {}, "down") if n < 4 else None
+    page.click("#createPsbt")
+    page.wait_for_timeout(500)
+    label = page.text_content("#createPsbt")
+    ready = len(srv["held"]) == 1
+    for txid, rt in srv["held"]:
+        rt.fulfill(status=200, headers={"Access-Control-Allow-Origin": "*"}, body=srv["txs"][txid])
+    page.wait_for_timeout(500)
+    test("the same with your own node", ready and label == "Your node: no answer, retrying\u2026" and made()[2] is True,
+         f"{label} {dialogs}")
+    page.evaluate("() => window._fn.setBackendOverride('testnet', null)")
 
     # ----------------------------------------------------------
     section("Large J. A legacy coin without its transaction, for Bitcoin Core only")
@@ -2830,7 +2854,7 @@ def large_sections(browser, base):
     settle(CREATE)
     first = page.evaluate("() => T.first")
     test("Create, 51 keys: said, and painted, before the first signature",
-         first == ["Signing 51 coins, please wait…", True, True] and made() == [51, False, True] and not dialogs, f"{first} {made()} {dialogs}")
+         first == ["Signing 51 coins…", True, True] and made() == [51, False, True] and not dialogs, f"{first} {made()} {dialogs}")
     test("Create: the button is back after it", button(CREATE) == [ONE_CLICK, False], f"{button(CREATE)}")
 
     sweep("T.coins('p2tr', 51)", True)
@@ -2841,7 +2865,7 @@ def large_sections(browser, base):
     release(CREATE)
     paid = page.evaluate("""() => [5100000 - Number(window._fn.lastPsbt.txOutputs[0].value), Math.ceil(window._fn.estimateVsize() * 3),
       window._fn.formChangedSinceCreate()]""")
-    test("Create, clicked twice in the wait: each coin is signed once", waiting == [["Signing 51 coins, please wait…", True], NOTHING, []]
+    test("Create, clicked twice in the wait: each coin is signed once", waiting == [["Signing 51 coins…", True], NOTHING, []]
          and made() == [51, False, True] and not dialogs, f"{waiting} {made()} {dialogs}")
     test("Create reads the form after the wait: the fee typed meanwhile is the one paid", abs(paid[0] - paid[1]) <= 1 and paid[2] is False, f"{paid}")
 
@@ -2910,7 +2934,7 @@ def large_sections(browser, base):
     settle(COMBINE)
     first = page.evaluate("() => T.first")
     test("Combine, 50 keys here: said, and painted, before the first signature",
-         first == ["Signing 50 coins, please wait…", True, True] and made() == [50, False, True] and not dialogs, f"{first} {made()} {dialogs}")
+         first == ["Signing 50 coins…", True, True] and made() == [50, False, True] and not dialogs, f"{first} {made()} {dialogs}")
     test("Combine: the button is back after it", button(COMBINE) == IDLE, f"{button(COMBINE)}")
     # The same file once more while the finished transaction is being sent
     srv["posts"].clear()
@@ -2936,7 +2960,7 @@ def large_sections(browser, base):
     accept[0] = False
     release(COMBINE)
     test("Combine, clicked twice and the form edited in the wait: asked once, after it; refused, no key is used",
-         waiting == [["Signing 50 coins, please wait…", True], 0, []] and [t for t, _ in dialogs] == ["confirm"]
+         waiting == [["Signing 50 coins…", True], 0, []] and [t for t, _ in dialogs] == ["confirm"]
          and signed() == 0 and tx() is None and button(COMBINE) == IDLE, f"{waiting} {signed()} {dialogs} {button(COMBINE)}")
     accept[0] = True
     start(COMBINE)
@@ -2965,8 +2989,14 @@ def large_sections(browser, base):
     waiting = button(CREATE)
     page.evaluate("() => window._fn.resetAll()")
     release(CREATE)
-    test("Create, 1,001 keys: how long it takes", waiting == ["Signing 1,001 coins, please wait… (about a minute)", True]
+    test("Create, 1,001 keys: how long it takes", waiting == ["Signing 1,001 coins, about a minute…", True]
          and made() == NOTHING, f"{waiting} {dialogs}")
+    for coins, want in ((1, "Signing 1 coin…"), (200, "Signing 200 coins…"), (201, "Signing 201 coins, about 10 seconds…"),
+                        (434, "Signing 434 coins, about 10 seconds…"), (435, "Signing 435 coins, about 30 seconds…"),
+                        (978, "Signing 978 coins, about 30 seconds…"), (979, "Signing 979 coins, about a minute…"),
+                        (1630, "Signing 1,630 coins, about a minute…"), (1631, "Signing 1,631 coins, over a minute…")):
+        got = page.evaluate("(n) => window._fn.signingLabel(n)", coins)
+        test(f"signing label, {coins:,} coins", got == want, got)
     # ----------------------------------------------------------
     section("Large N. One POST at a time, and a Broadcast button that always comes back")
     # ----------------------------------------------------------
@@ -3371,15 +3401,16 @@ def click_sections(browser, base):
         on.wait_for_function("() => !/^Checking/.test(document.getElementById('backendStatus').textContent)", timeout=15000)
         return on.text_content("#backendStatus")
 
+    HINT = ("Not saved -- Could not reach your node. Check that it is running.\nChrome: allow access to the local network when it asks, then try again.\n"
+            "Safari: not possible from an https:// page; run Dustpan from your own computer.")
     page = open_page(secure + "/index.html")
     for url in ("http://127.0.0.1:9/api", "http://localhost:9/api"):
         said = apply(page, url)
-        test(f"https page, {url}, no answer: Safari, Chrome and running it yourself", said.startswith("Not saved -- Safari does not")
-             and "Chrome asks for permission" in said and "from your own computer" in said and "security policy" in said, said)
+        test(f"https page, {url}, no answer: what to do in Chrome and Safari, nothing else", said == HINT, said)
     page.evaluate("""() => { window.REAL_FETCH = window.fetch;
       window.fetch = () => Promise.reject(new DOMException('signal timed out', 'TimeoutError')); }""")
     said = apply(page, "http://127.0.0.1:9/api")
-    test("the same when the request is held until it times out", "Safari does not" in said and "within 10 seconds" in said, said)
+    test("the same when the request is held until it times out", said == HINT, said)
     page.evaluate("() => { window.fetch = async () => new Response('no', { status: 502 }); }")
     said = apply(page, "http://127.0.0.1:9/api")
     test("control: a node that answers with an error", "HTTP 502" in said and "Safari" not in said, said)

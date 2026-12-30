@@ -166,6 +166,14 @@ python3 server/server.py 8000 --connect --chain testnet4 \
 
 Instead of the flags, credentials can come from `DUSTPAN_RPCUSER` / `DUSTPAN_RPCPASSWORD` (or `BITCOIN_RPC_USER` / `BITCOIN_RPC_PASSWORD`), which keeps the password out of the process list. Both a user and a password are required, and a flag beats the variable. These variables are read only with `--connect`, and are ignored when `--rpccookie` is given.
 
+By default `/api` answers only the page this server serves (same host and port), and programs that are not browsers. A page from anywhere else in your browser, for example Dustpan served by another web server on port 3000 with its [Backend](#use-your-own-node) set to `http://127.0.0.1:8000/api`, gets `403`. To admit it, start with `--allow-origin ORIGIN`:
+
+```bash
+python3 server/server.py 8000 --connect --allow-origin http://localhost:3000
+```
+
+That page can then use all of `/api`, including address lookups and broadcasting through your node, so name only a page you trust. `ORIGIN` must match what the browser sends exactly: scheme, host and port, with no path, trailing slash or wildcard (`localhost` and `127.0.0.1` count as different origins here). Repeat the flag to admit more than one.
+
 The server listens on `127.0.0.1` only. Adding `--lan` (with or without `--connect` / `--regtest`) listens on all interfaces, with no authentication, so use it only on a network you trust. Open the page by the machine's IP address (e.g. `http://192.168.1.20:8000/`) or `localhost`: other host names, including `.local` ones, are refused to block DNS rebinding.
 
 Then open `http://localhost:8000/index.html` -- the frontend detects the bridge via `/api/health` (`mode: "connect"`) and auto-selects the bridged chain's network, same as `--regtest` auto-selects regtest.

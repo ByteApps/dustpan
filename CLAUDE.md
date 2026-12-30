@@ -69,7 +69,7 @@ pattern as Fee Rate/Tip/Lock Time) sits near the network dropdown.
   since it means something bypassed `validateBackendOrigin()`'s pre-check. An answer that comes after a network
   switch, a Reset or another Apply is dropped (`backendAttempt`). An empty input resets
   to default (`resetBackendOverride()`, also wired to the Reset button).
-- **An https page and a node on `http://localhost`**: Safari refuses this and Chrome asks for permission first, so `localNodeHint()` puts that before the probe's error when nothing answered.
+- **An https page and a node on `http://localhost`**: Safari refuses this and Chrome asks for permission first, so when nothing answered `localNodeHint()` says what to do in each, in place of the probe's error.
 - **JSON answers that need a reason** are read with `text()` and `JSON.parse()`: in Safari `response.json()` does not throw a `SyntaxError`.
 - **`getMempoolBaseUrl()`** checks the override first; only when unset does regtest+serverMode's
   `/api` apply. Every other endpoint the app calls (`/address/:a/utxo`, `/tx/:id/hex`, `POST /tx`,
@@ -449,7 +449,7 @@ origin is left out entirely.
   the lookups. A bump of `pageSession` aborts them (`endPageSession()`). The lookup after a fetch of legacy or
   nested coins does not retry; Create does. Tests set `window._fn.txRetryUnit = 1`.
 - **One Create at a time** (`creating`): the button is disabled and reads "Checking coins: 120 of 670",
-  or "Server not answering, retrying…" after three failed attempts in a row (a 404 or 429 is an answer).
+  or "mempool.space: no answer, retrying…" ("Your node: …" for any other backend) after three failed attempts in a row (a 404 or 429 is an answer).
 - **Refusal** (`missingPrevTxProblem()`): a coin that is neither SegWit nor nested SegWit with a known
   redeemScript never goes into a PSBT without its previous transaction. One exception, asked about
   (`prevTxQuestion()`): the software-signer box is ticked and the coin has no WIF, because Bitcoin Core
@@ -460,7 +460,7 @@ origin is left out entirely.
 
 ### Size Limits
 - **100,000 vB** (`tooLargeProblem()`): nodes relay nothing larger, so Create refuses, before any lookup, and says
-  how many coins to remove. The fee line and its summary end in "too large to send". No override.
+  how many coins to remove. The fee line and its summary end in " — too large to send" (`.too-large`). No override.
 - **2 MB PSBT** (`COLDCARD_MAX_PSBT`, the firmware's `MAX_TXN_LEN_MK4`): Create asks before it shows a larger one.
   Legacy and nested coins each carry their whole previous transaction.
 
@@ -485,7 +485,7 @@ origin is left out entirely.
   was rejected, or whose outcome is unknown, stays.
 - Messages count inputs from 1 ("Input #1"). bitcoinjs counts from 0: `countingFromOne()` corrects its errors.
 - Create does its network waits before it reads the form; everything after them is synchronous.
-- Above 50 coins the clicked button says "Signing 1,468 coins, please wait…" ("Creating…" for a PSBT). `afterPaint()` waits for that to show, 200 ms at most: in Create as the last wait before the form is read, in Combine (`combining`) before anything is read or asked. Never wait between a question and signing.
+- Above 50 coins the clicked button says "Signing 60 coins…" ("Creating…" for a PSBT); above 200 `signingLabel()` adds a rough time ("Signing 1,468 coins, about a minute…"). `afterPaint()` waits for that to show, 200 ms at most: in Create as the last wait before the form is read, in Combine (`combining`) before anything is read or asked. Never wait between a question and signing.
 - **Broadcast is disabled until the final transaction has been on the screen for 700 ms**, however fast the work was: otherwise the second click of a double-click on Create, or one made during a freeze, sends it. Everything that puts a final transaction on the page calls `finalTransactionShown()`; `showCard('cardBroadcast')` does too, and so does the answer to a POST. `clickedTooEarly()` is the second line of defence. Tests click with Playwright, which waits for an enabled button; `element.click()` in the page does nothing on a disabled one.
 - **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms and from `sends`, the transactions whose POST is not answered yet ("Broadcasting…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
 - Broadcast shows the locally computed TXID. Another TXID from the node means "outcome unknown", and

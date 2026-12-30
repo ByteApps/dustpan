@@ -782,8 +782,8 @@
         const answer = resp.status === 400 ? await resp.text().catch(() => '') : '';
         const tooMany = /too many unspent[^(]*(?:\(>\s*(\d+)\))?/i.exec(answer);
         if (tooMany) {
-          throw Object.assign(new Error(`the address has more ${tooMany[1] ? `than ${tooMany[1]} coins, the most` : 'coins than'} ` +
-            'this server lists. Use your own node under Backend to sweep it'), { tooMany: true });
+          throw Object.assign(new Error(`this address has ${tooMany[1] ? `more than ${tooMany[1]} coins, too many` : 'too many coins'} ` +
+            'for this server to list; to sweep it, use your own node under Backend'), { tooMany: true });
         }
         throw new Error(`API error: ${resp.status}`);
       }
@@ -1021,8 +1021,9 @@
     function localNodeHint(base) {
       const u = new URL(base);
       if (location.protocol !== 'https:' || u.protocol !== 'http:' || !/^(localhost|127\.0\.0\.1)$/.test(u.hostname)) return '';
-      return 'Safari does not let an https:// page connect to a node on http://. Chrome asks for permission to ' +
-        'reach the local network: allow it and try again. Or run Dustpan from your own computer.\n\n';
+      return 'Could not reach your node. Check that it is running.\n' +
+        'Chrome: allow access to the local network when it asks, then try again.\n' +
+        'Safari: not possible from an https:// page; run Dustpan from your own computer.';
     }
 
     // Accepts only: same-origin ('self'), https://mempool.space (any path),
@@ -1062,10 +1063,10 @@
         return { height };
       } catch (e) {
         if (e instanceof TypeError) {
-          return { error: `${localNodeHint(base)}Request blocked before it left the page. ${BACKEND_BLOCKED_EXPLANATION}` };
+          return { error: localNodeHint(base) || `Request blocked before it left the page. ${BACKEND_BLOCKED_EXPLANATION}` };
         }
         if (e.name === 'TimeoutError' || e.name === 'AbortError') {
-          return { error: `${localNodeHint(base)}Backend did not respond within 10 seconds.` };
+          return { error: localNodeHint(base) || 'Backend did not respond within 10 seconds.' };
         }
         return { error: `Could not reach backend: ${e.message || e}` };
       }
@@ -2200,13 +2201,23 @@
       button.textContent = running ? running.progress : 'Combine & Finalize';
     }
 
+    // For a short label: a backend other than mempool.space is this computer or
+    // this page's own server.
+    function serverName() {
+      return new URL(getMempoolBaseUrl(), location.href).hostname === 'mempool.space' ? 'mempool.space' : 'Your node';
+    }
+
     // Signing freezes the page: 1,468 coins took 68 s. With more coins than this
     // the clicked button says so first.
     const BUSY_LABEL_COINS = 50;
 
     function signingLabel(coins) {
-      return `Signing ${coins.toLocaleString('en-US')} coin${coins === 1 ? '' : 's'}, please wait…` +
-        (coins > 1000 ? ' (about a minute)' : '');
+      const label = `Signing ${coins.toLocaleString('en-US')} coin${coins === 1 ? '' : 's'}`;
+      if (coins <= 200) return `${label}…`;
+      const seconds = coins * 0.046;  // measured on a Mac; a phone may be slower
+      const time = seconds < 20 ? 'about 10 seconds' : seconds < 45 ? 'about 30 seconds'
+        : seconds <= 75 ? 'about a minute' : 'over a minute';
+      return `${label}, ${time}…`;
     }
 
     // Resolves once the browser has painted, or after 200 ms: a tab that gets
@@ -2914,13 +2925,13 @@
       const vsize = estimateVsize(coins);
       if (vsize <= MAX_RELAY_VSIZE) return null;
       const n = x => x.toLocaleString('en-US');
-      const size = `The transaction would be about ${n(vsize)} vB. Nodes do not relay more than ${n(MAX_RELAY_VSIZE)} vB.\n\n`;
+      const size = `The transaction would be about ${n(vsize)} vB. Nodes do not relay more than ${n(MAX_RELAY_VSIZE)} vB.`;
       // Smallest coins first: then removing this many is enough whichever they are.
       const smallest = coins.sort((a, b) => a - b);
       let remove = 0;
       for (let excess = vsize - MAX_RELAY_VSIZE; excess > 0 && remove < smallest.length; remove++) excess -= smallest[remove];
-      if (remove >= smallest.length) return size + 'The outputs alone are too many. Pay some of them in a second transaction.';
-      return size + `Remove about ${n(remove)} of the ${n(coins.length)} coins, and sweep those in a second transaction.`;
+      if (remove >= smallest.length) return `Pay some of the outputs in a second transaction. The outputs alone are too many.\n\n${size}`;
+      return `Remove about ${n(remove)} of the ${n(coins.length)} coins, and sweep those in a second transaction.\n\n${size}`;
     }
 
     // 0 for an invalid address: createPsbtFromInputs() reports that one.
@@ -4532,7 +4543,7 @@
         // refuses the coins that cannot do without.
         if (!window.__OFFLINE_BUILD__) {
           await fetchAllNonWitnessUtxos((checked, total, stalled) => showProgress(
-            stalled ? 'Server not answering, retrying…' : `Checking coins: ${checked} of ${total}`)).catch(() => {});
+            stalled ? `${serverName()}: no answer, retrying…` : `Checking coins: ${checked} of ${total}`)).catch(() => {});
           if (pageSession !== session) return;
         }
         await refreshTipHeightIfStale();
@@ -4625,11 +4636,12 @@
         if (!allUtxosHaveWif()) {  // else it is signed here and no device sees it
           const bytes = psbt.toBuffer().length;
           if (bytes > COLDCARD_MAX_PSBT && !confirm(
-            `This PSBT is ${(bytes / 1048576).toFixed(1)} MB. A Coldcard accepts at most 2 MB and will refuse it.\n\n` +
+            `A Coldcard will refuse this file. The PSBT is ${(bytes / 1048576).toFixed(1)} MB, and a Coldcard accepts at most 2 MB.\n\n` +
             'Every legacy or nested SegWit coin carries its whole previous transaction. Fewer of those coins per ' +
-            'transaction make the file smaller. Software wallets can still sign it.\n\nContinue anyway?')) return;
+            'transaction make the file smaller. Software wallets can still sign it.\n\n' +
+            'Press Cancel and put fewer of those coins in this transaction, or OK to continue anyway.')) return;
         }
-        document.getElementById('feeCalc').textContent = `Transaction fee: ${fee} sats`;
+        document.getElementById('feeCalc').textContent = `Transaction fee: ${fee.toLocaleString('en-US')} sats`;
 
         kept = true;
         lastPsbt = psbt;
@@ -5524,27 +5536,35 @@
       const utxos = document.querySelectorAll('[data-utxo]');
       const totalIn = Array.from(utxos).reduce((s, r) => s + (+r.querySelectorAll('input')[2].value || 0), 0);
 
-      let feeText = '', tooLarge = '';
+      let feeText = '', tooLarge = false;
       let estFee = 0;
+      const sats = n => n.toLocaleString('en-US');  // vB too
+      // The warning is a span of its own, for its colour.
+      const show = (el, text) => {
+        el.textContent = text;
+        if (!tooLarge) return;
+        const warning = document.createElement('span');
+        warning.className = 'too-large';
+        warning.textContent = 'too large to send';
+        el.append(' — ', warning);
+      };
       if (totalIn > 0 && feeRateSat > 0) {
         const vsize = estimateVsize();
         estFee = Math.ceil(feeRateSat * vsize);
         const totalOut = Array.from(document.querySelectorAll('#outputContainer [data-output]'))
           .reduce((s, r) => s + (parseInt(r.querySelector('.output-value').value) || 0), 0)
           + (parseInt(document.getElementById('tipSats').value) || 0);
-        const sats = n => n.toLocaleString('en-US');
-        feeText = `Estimated fee: ${sats(estFee)} sats (${vsize} vB, ${(estFee / totalIn * 100).toFixed(2)}%)`;
+        feeText = `Estimated fee: ${sats(estFee)} sats (${sats(vsize)} vB, ${(estFee / totalIn * 100).toFixed(2)}%)`;
         // Money no output claims goes to the miner on top of the estimate.
         const unassigned = totalIn - totalOut - estFee;
         if (unassigned > 0) feeText += ` | Unassigned: ${sats(unassigned)} sats`;
-        tooLarge = vsize > MAX_RELAY_VSIZE ? ' | too large to send' : '';
-        feeText += tooLarge;
+        tooLarge = vsize > MAX_RELAY_VSIZE;
       } else if (totalIn > 0) {
         feeText = '(enter fee rate to estimate fee)';
       }
 
       const feeCalc = document.getElementById('feeCalc');
-      feeCalc.textContent = feeText;
+      show(feeCalc, feeText);
       feeCalc.style.display = feeText ? '' : 'none';
 
       // Update collapsed summary: "~110 sats • Slow (1 sat/vB) | 0.02%"
@@ -5557,22 +5577,21 @@
           if (feeRateSat > 0) {
             const feePct = (totalIn > 0 && estFee) ? (estFee / totalIn * 100).toFixed(2) : '';
             text += ` (${feeRateSat} sat/vB`;
-            if (estFee) text += `, ~${estFee} sats`;
+            if (estFee) text += `, ~${sats(estFee)} sats`;
             if (feePct) text += ` | ${feePct}%`;
-            text += ')' + tooLarge;
+            text += ')';
           }
-          summary.textContent = text;
+          show(summary, text);
         } else if (feeRateSat > 0) {
           const activeBtn = document.querySelector('.fee-preset.active');
           const speedLabel = activeBtn ? activeBtn.dataset.speed.charAt(0).toUpperCase() + activeBtn.dataset.speed.slice(1) : '';
           const feePct = (totalIn > 0 && estFee) ? (estFee / totalIn * 100).toFixed(2) : '';
           let text = '';
-          if (estFee) text += `~${estFee} sats \u2022 `;
+          if (estFee) text += `~${sats(estFee)} sats \u2022 `;
           if (speedLabel) text += `${speedLabel} (${feeRateSat} sat/vB)`;
           else text += `${feeRateSat} sat/vB`;
           if (feePct) text += ` | ${feePct}%`;
-          text += tooLarge;
-          summary.textContent = text;
+          show(summary, text);
         } else {
           summary.textContent = '';
         }
@@ -5631,7 +5650,7 @@
         toXOnly, isTaprootScript, taprootInternalKey, signInputWithWif, isInputSigned,
         isP2shScript, inputPubkey, p2shP2wpkhRedeemScript, clearFetchInputIfStill,
         getMempoolBaseUrl, fetchRawTx, fetchAllNonWitnessUtxos, fetchUtxos, txRetryPause, isEditableRow,
-        coinVsizes, tooLargeProblem,
+        coinVsizes, tooLargeProblem, signingLabel,
         fetchFeeRates, rawTxCache,
         colourField, addInput, addFetchedInput, addOutput, updateFeeCalc,
         normalizeExtendedKey, getRelativePath, derivePublicKeyFromXpub,
