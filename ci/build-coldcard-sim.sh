@@ -8,6 +8,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 [ $# -ge 1 ] || { echo "usage: $0 <out-dir> [commit]" >&2; exit 2; }
 out="$1"
+case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
 rev="${2:-$(cat "$here/coldcard-firmware.pin")}"
 [ ! -e "$out" ] || { echo "$out already exists" >&2; exit 2; }
 src="$(mktemp -d)"
@@ -22,19 +23,22 @@ git -C "$src" submodule update -q --init \
   external/ckcc-protocol external/libngu external/micropython external/mpy-qr
 git -C "$src/external/libngu" submodule update -q --init
 
-# The warning flags newer GCC needs, from the firmware's README (Ubuntu 24.04).
+# Newer compilers warn about the bundled MicroPython, and its build treats that
+# as an error. Both lists are from the firmware's README.
 flags=""
 if [ "$(uname)" = Linux ]; then
   flags="-Wno-error=dangling-pointer -Wno-error=enum-int-mismatch"
+elif [ "$(uname)" = Darwin ]; then
+  flags="-Wno-unused-but-set-variable -Wno-array-bounds -Wno-error=unknown-warning-option -Wno-error=deprecated-non-prototype -Wno-error=bitwise-instead-of-logical -Wno-unterminated-string-initialization -Wno-gnu-folding-constant"
 fi
 make -C "$src/external/micropython/mpy-cross" CFLAGS_EXTRA="$flags"
-make -C "$src/unix" setup CFLAGS_EXTRA="$flags"
-make -C "$src/unix" ngu-setup
-make -C "$src/unix" CFLAGS_EXTRA="$flags"
+cd "$src/unix"  # its Makefile uses $(PWD), so "make -C" does not work here
+make setup CFLAGS_EXTRA="$flags"
+make ngu-setup
+make CFLAGS_EXTRA="$flags"
 
 mkdir -p "$out/unix"
 cp -RL "$src/shared" "$out/shared"
-cd "$src/unix"
 cp -L coldcard-mpy "$out/unix/coldcard-mpy"
 cp -RL simulator.py bare.py sim_boot.py variant work ./*-images "$out/unix/"
 test -x "$out/unix/coldcard-mpy"
