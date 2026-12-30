@@ -8,9 +8,11 @@ to the app origin, and that secret/dotfiles are not served.
 from __future__ import annotations
 
 import argparse
+import http.client
 import importlib.util
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -18,6 +20,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from _suite_exit import finish as suite_finish
@@ -59,18 +62,33 @@ def free_port():
         return s.getsockname()[1]
 
 
-def start_server_proc(extra_args, port=None):
+CRED_VARS = ("DUSTPAN_RPCUSER", "DUSTPAN_RPCPASSWORD",
+             "BITCOIN_RPC_USER", "BITCOIN_RPC_PASSWORD")
+
+
+def child_env(**extra):
+    """The caller's environment minus every RPC credential var, plus extra."""
+    env = {k: v for k, v in os.environ.items() if k not in CRED_VARS}
+    env.update(extra)
+    return env
+
+
+def start_server_proc(extra_args, port=None, env=None):
     port = port or free_port()
     cmd = [sys.executable, _SERVER, str(port), *extra_args]
+    # A file, not a pipe: nothing drains it while requests are being logged.
+    log = tempfile.TemporaryFile(mode="w+")
     proc = subprocess.Popen(
-        cmd, cwd=_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        cmd, cwd=_ROOT, env=env or child_env(), stdout=log,
+        stderr=subprocess.STDOUT, text=True
     )
     base = f"http://127.0.0.1:{port}"
     deadline = time.time() + 15
     last_err = None
     while time.time() < deadline:
         if proc.poll() is not None:
-            out = proc.stdout.read() if proc.stdout else ""
+            log.seek(0)
+            out = log.read()
             raise RuntimeError(f"server exited early: {out}")
         try:
             with urllib.request.urlopen(base + "/api/health", timeout=1) as r:
@@ -99,6 +117,236 @@ def http_req(url, method="GET", headers=None, data=None):
             return r.status, dict(r.headers), r.read()
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read()
+
+
+def stop_server(proc):
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def raw_req(port, path, host, origin=None, method="GET"):
+    """One request to 127.0.0.1 with exactly these Host / Origin headers
+    (host=None sends no Host). Returns (status, CORS header, body)."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        if host is not None:
+            conn.putheader("Host", host)
+        if origin is not None:
+            conn.putheader("Origin", origin)
+        body = b"00" if method == "POST" else b""
+        conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body)
+        r = conn.getresponse()
+        return r.status, r.headers.get("Access-Control-Allow-Origin"), r.read()
+    finally:
+        conn.close()
+
+
+def test_qr_scanner_allowlist():
+    section("H2. QR scanner page is served; the rest of tools/ is not")
+    proc = None
+    try:
+        proc, port, base = start_server_proc([])
+        test("setup: tools/sign-psbt.py exists on disk",
+             os.path.isfile(os.path.join(_ROOT, "tools", "sign-psbt.py")))
+        page = ""
+        for method in ("GET", "HEAD"):
+            for path in ("/tools/qr-scanner.html", "/tools/qr-scanner.js"):
+                st, _, body = http_req(base + path, method=method)
+                test(f"{method} {path} is served", st == 200, f"status={st}")
+                if method == "GET" and path.endswith(".html"):
+                    page = body.decode("utf-8", errors="replace")
+            for path in ("/tools/sign-psbt.py", "/tools/build-offline.py",
+                         "/tools/", "/tools/qr-scanner.html/../sign-psbt.py"):
+                st, _, _ = raw_req(port, path, f"127.0.0.1:{port}", method=method)
+                test(f"{method} {path} is 404", st == 404, f"status={st}")
+        assets = re.findall(r'(?:src|href)="([^"#]+)"', page)
+        test("setup: the scanner page references assets", bool(assets), assets)
+        for ref in assets:
+            url = urllib.parse.urljoin(base + "/tools/qr-scanner.html", ref)
+            st, _, _ = http_req(url)
+            test(f"scanner asset {ref} loads", st == 200, f"status={st}")
+    finally:
+        stop_server(proc)
+
+
+def test_host_and_origin(lan):
+    mode = "--lan" if lan else "default"
+    section(f"H3. Host / Origin checks ({mode})")
+    proc = None
+    try:
+        proc, port, _ = start_server_proc(["--lan"] if lan else [])
+        local = f"http://127.0.0.1:{port}"
+
+        def accepted(label, host, origin):
+            st, cors, body = raw_req(port, "/api/tx", host, origin, "POST")
+            # Static mode: 503 means the request got past both checks.
+            test(f"{mode}: POST accepted, {label}", st == 503 and cors == origin,
+                 f"status={st} cors={cors!r} body={body[:60]!r}")
+            st, cors, _ = raw_req(port, "/api/tx", host, origin, "OPTIONS")
+            test(f"{mode}: OPTIONS accepted, {label}", st == 204 and cors == origin,
+                 f"status={st} cors={cors!r}")
+
+        def refused(label, host, origin):
+            for method in ("POST", "OPTIONS"):
+                st, cors, _ = raw_req(port, "/api/tx", host, origin, method)
+                test(f"{mode}: {method} refused, {label}",
+                     st in (400, 403) and cors not in (origin, "*"),
+                     f"status={st} cors={cors!r}")
+
+        def bad_host(label, host):
+            for method, path in (("GET", "/api/health"), ("GET", "/index.html"),
+                                 ("HEAD", "/index.html"), ("OPTIONS", "/api/tx"),
+                                 ("POST", "/api/tx")):
+                st, _, _ = raw_req(port, path, host, None, method)
+                test(f"{mode}: {method} {path} refused, {label}", st == 400,
+                     f"status={st}")
+
+        accepted("loopback IP", f"127.0.0.1:{port}", local)
+        accepted("localhost", f"localhost:{port}", f"http://localhost:{port}")
+        accepted("bracketed ::1", f"[::1]:{port}", f"http://[::1]:{port}")
+        accepted("loopback Origin on another port", f"127.0.0.1:{port}",
+                 "http://localhost:5173")
+        refused("Origin null", f"127.0.0.1:{port}", "null")
+        refused("foreign Origin", f"127.0.0.1:{port}", "https://evil.example")
+        refused("Origin with userinfo", f"127.0.0.1:{port}",
+                f"http://evil.example@127.0.0.1:{port}")
+
+        # DNS rebinding: the attacker's name resolves to this server, so Host
+        # and Origin agree with each other.
+        bad_host("rebound DNS name", f"evil.example:{port}")
+        refused("rebound DNS name with matching Origin",
+                f"evil.example:{port}", f"http://evil.example:{port}")
+        bad_host("no Host header", None)
+        bad_host("malformed Host", "127.0.0.1:80:80")
+        bad_host("bracketed non-IPv6", "[evil.example]:80")
+
+        lan_pairs = (("IPv4", f"192.168.77.5:{port}"), ("IPv6", f"[fd00::1]:{port}"))
+        if not lan:
+            for label, host in lan_pairs:
+                bad_host(f"LAN {label}", host)
+                refused(f"LAN {label} same-origin", host, f"http://{host}")
+            return
+        for label, host in lan_pairs:
+            accepted(f"LAN {label} same-origin", host, f"http://{host}")
+            st, _, _ = raw_req(port, "/index.html", host)
+            test(f"--lan: GET index.html by {label}", st == 200, f"status={st}")
+            refused(f"LAN {label}, https Origin", host, f"https://{host}")
+        refused("same IP, different port", f"192.168.77.5:{port}",
+                f"http://192.168.77.5:{port + 1}")
+        refused("same IP, Origin without port", f"192.168.77.5:{port}",
+                "http://192.168.77.5")
+        refused("different IP", f"192.168.77.5:{port}",
+                f"http://192.168.77.6:{port}")
+        refused("LAN Host, Origin null", f"192.168.77.5:{port}", "null")
+        _, cors, _ = raw_req(port, "/api/health", f"192.168.77.5:{port}")
+        test("--lan: CORS fallback is loopback, not 0.0.0.0 or *", cors == local,
+             f"got {cors!r}")
+    finally:
+        stop_server(proc)
+
+
+_FAKE_CLI = """#!{python}
+import json, os, sys
+with open(os.environ["FAKE_CLI_LOG"], "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + chr(10))
+print(json.dumps({{"chain": "regtest", "blocks": 1}}))
+"""
+
+
+def test_credential_env():
+    section("H4. RPC credential env vars are for --connect only")
+    with tempfile.TemporaryDirectory() as tmp:
+        empty = os.path.join(tmp, "empty")
+        os.mkdir(empty)
+        fake = os.path.join(tmp, "bitcoin-cli")
+        with open(fake, "w", encoding="utf-8") as f:
+            f.write(_FAKE_CLI.format(python=sys.executable))
+        os.chmod(fake, 0o755)
+
+        def run_to_exit(args, **env):
+            # Empty PATH: --regtest / --connect that get past argument parsing
+            # stop at "not found in PATH" instead of starting anything.
+            try:
+                r = subprocess.run(
+                    [sys.executable, _SERVER, str(free_port()), *args],
+                    cwd=_ROOT, env=child_env(PATH=empty, **env),
+                    capture_output=True, text=True, timeout=15)
+            except subprocess.TimeoutExpired:
+                return None, "still running"
+            return r.returncode, r.stdout + r.stderr
+
+        rc, out = run_to_exit(["--regtest"])
+        test("setup: clean-env --regtest gets past argument parsing",
+             rc == 1 and "'bitcoind' not found" in out, out[-200:])
+
+        for var in CRED_VARS:
+            proc = None
+            try:
+                proc, _, _ = start_server_proc([], env=child_env(**{var: "x"}))
+                test(f"static mode starts with {var} set", True)
+            except RuntimeError as e:
+                test(f"static mode starts with {var} set", False, str(e)[-200:])
+            finally:
+                stop_server(proc)
+            rc, out = run_to_exit(["--regtest"], **{var: "x"})
+            test(f"--regtest ignores {var}",
+                 rc == 1 and "'bitcoind' not found" in out, out[-200:])
+
+        for flags in (["--rpcuser", "u"], ["--rpcpassword", "p"],
+                      ["--rpccookie", "c"], ["--chain", "regtest"]):
+            for extra in ([], ["--regtest"]):
+                rc, out = run_to_exit(flags + extra)
+                test(f"{flags[0]} without --connect errors {extra}",
+                     rc == 2 and "require --connect" in out, out[-200:])
+
+        def connect_argv(args, **env):
+            """Start --connect against the fake bitcoin-cli and return the
+            argv it was given (None if the server refused to start)."""
+            log = os.path.join(tmp, "cli.log")
+            if os.path.exists(log):
+                os.remove(log)
+            proc = None
+            try:
+                proc, _, _ = start_server_proc(
+                    ["--connect", "--chain", "regtest", *args],
+                    env=child_env(PATH=tmp, FAKE_CLI_LOG=log, **env))
+                with open(log, encoding="utf-8") as f:
+                    return json.loads(f.readline())
+            except RuntimeError:
+                return None
+            finally:
+                stop_server(proc)
+
+        def creds(argv):
+            if argv is None:
+                return None
+            return [a for a in argv
+                    if a.startswith(("-rpcuser=", "-rpcpassword=", "-rpccookiefile="))]
+
+        cookie = ["--rpccookie", os.path.join(tmp, "my.cookie")]
+        by_cookie = [f"-rpccookiefile={cookie[1]}"]
+        pair = ["-rpcuser=eu", "-rpcpassword=ep"]
+        for prefix in ("DUSTPAN_RPC", "BITCOIN_RPC_"):
+            u, p = prefix + "USER", prefix + "PASSWORD"
+            got = creds(connect_argv([], **{u: "eu", p: "ep"}))
+            test(f"--connect uses {u} / {p}", got == pair, got)
+            for env in ({u: "eu"}, {p: "ep"}, {u: "eu", p: "ep"}):
+                got = creds(connect_argv(cookie, **env))
+                test(f"--rpccookie ignores env {'+'.join(env)}", got == by_cookie, got)
+
+        got = creds(connect_argv(["--rpcuser", "fu", "--rpcpassword", "fp"],
+                                 DUSTPAN_RPCUSER="eu", DUSTPAN_RPCPASSWORD="ep"))
+        test("explicit flags beat env",
+             got == ["-rpcuser=fu", "-rpcpassword=fp"], got)
+        rc, out = run_to_exit(["--connect"], DUSTPAN_RPCUSER="eu")
+        test("--connect with only a user (no cookie flag) still errors",
+             rc == 2 and "must be given together" in out, out[-200:])
 
 
 def main():
@@ -255,6 +503,11 @@ def main():
         "default bind described as localhost/127.0.0.1 in help or code",
         "127.0.0.1" in help_out or "localhost" in help_out.lower(),
     )
+
+    test_qr_scanner_allowlist()
+    test_host_and_origin(lan=False)
+    test_host_and_origin(lan=True)
+    test_credential_env()
 
     suite_finish(_pass, _fail, _failures)
 

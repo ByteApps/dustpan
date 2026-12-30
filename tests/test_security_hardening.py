@@ -7,6 +7,7 @@ These assert post-hardening behavior. Against unfixed main they must fail.
 from __future__ import annotations
 
 import http.server
+import json
 import os
 import socket
 import sys
@@ -17,6 +18,7 @@ import traceback
 from playwright.sync_api import sync_playwright
 
 from _suite_exit import finish as suite_finish
+from _txid import txid_of
 
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_TEST_DIR)
@@ -48,7 +50,9 @@ def free_port():
         return s.getsockname()[1]
 
 
-class QuietHTTPServer(http.server.HTTPServer):
+class QuietHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
         if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
@@ -61,6 +65,1689 @@ def start_http(port):
     httpd = QuietHTTPServer(("127.0.0.1", port), handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
+
+
+# In-page helpers for the signing-policy sections: throwaway keys, one-output
+# previous transactions, and REAL signatures of any sighash type.
+SIGNING_HELPERS_JS = r"""() => {
+  const F = window._fn, B = window._Buffer, btc = window._bitcoin;
+  const T = window.T = {};
+  const hex = b => B.from(b).toString('hex');
+  let n = 1;
+  T.key = (type) => {
+    const net = F.getSelectedNetwork();
+    const kp = window._ECPair.makeRandom({ network: net });
+    const pubkey = B.from(kp.publicKey);
+    const wpkh = btc.payments.p2wpkh({ pubkey, network: net });
+    const pay = type === 'p2wpkh' ? wpkh
+      : type === 'p2sh-p2wpkh' ? btc.payments.p2sh({ redeem: wpkh, network: net })
+      : type === 'p2pkh' ? btc.payments.p2pkh({ pubkey, network: net })
+      : btc.payments.p2tr({ internalPubkey: F.toXOnly(pubkey), network: net });
+    const prev = new btc.Transaction();
+    prev.version = 2;
+    prev.addInput(B.alloc(32, n++), 0);
+    prev.addOutput(pay.output, 100000n);
+    return { type, kp, pubkey, pay, address: pay.address, spk: hex(pay.output),
+             redeem: type === 'p2sh-p2wpkh' ? B.from(wpkh.output) : null, prev, txid: prev.getId(), vout: 0 };
+  };
+  T.addRow = (k, wif) => F.addFetchedInput(k.txid, 0, 100000, k.spk, k.address, null, wif ? k.kp.toWIF() : null);
+  // Sign input i of a Psbt with sighash t (0 = Taproot DEFAULT). The
+  // sighashType field needed to produce it is dropped again unless keepField.
+  T.sign = (psbt, i, k, t, keepField) => {
+    const upd = {};
+    const inp = psbt.data.inputs[i];
+    if (t) upd.sighashType = t;
+    if (k.type === 'p2tr' && !inp.tapInternalKey) upd.tapInternalKey = F.toXOnly(k.pubkey);
+    if (k.type === 'p2sh-p2wpkh' && !inp.redeemScript) upd.redeemScript = k.redeem;
+    if (Object.keys(upd).length) psbt.updateInput(i, upd);
+    const signer = k.type === 'p2tr'
+      ? k.kp.tweak(btc.crypto.taggedHash('TapTweak', F.toXOnly(k.pubkey))) : k.kp;
+    psbt.signInput(i, signer, [t]);
+    if (!keepField) delete inp.sighashType;
+    return psbt;
+  };
+  // Standalone 1-in/1-out PSBT spending k.
+  T.psbt = (k) => {
+    const psbt = new btc.Psbt({ network: F.getSelectedNetwork() });
+    const inp = { hash: k.txid, index: 0, sequence: 0xfffffffd };
+    if (k.type === 'p2pkh') inp.nonWitnessUtxo = k.prev.toBuffer();
+    else inp.witnessUtxo = { script: k.pay.output, value: 100000n };
+    psbt.addInput(inp);
+    psbt.addOutput({ address: T.key('p2wpkh').address, value: 90000n });
+    return psbt;
+  };
+  T.finalHex = (psbt) => { psbt.finalizeAllInputs(); return psbt.extractTransaction().toHex(); };
+  // Overwrites the sighash byte of an ECDSA partialSig (for types no library will sign).
+  T.forgeByte = (psbt, i, byte) => {
+    const sig = B.from(psbt.data.inputs[i].partialSig[0].signature);
+    sig[sig.length - 1] = byte;
+    psbt.data.inputs[i].partialSig[0].signature = sig;
+    return psbt;
+  };
+  T.upload = (psbt) => F.addPsbtToList('signed.psbt', 'file', new Uint8Array(psbt.toBuffer()));
+  T.created = () => btc.Psbt.fromHex(document.getElementById('psbtHex').textContent.trim(), { network: F.getSelectedNetwork() });
+  // Fill the Create form: rows as [key, withWif], one fixed output, no tip.
+  T.form = (rows, value) => {
+    F.resetAll();
+    document.getElementById('utxoContainer').innerHTML = '';
+    document.getElementById('outputContainer').innerHTML = '';
+    document.querySelector('.tip-preset[data-pct="0"]').click();
+    rows.forEach(([k, wif]) => T.addRow(k, wif));
+    T.dest = T.key('p2wpkh').address;
+    F.addOutput(null, T.dest, value || 90000);
+    document.getElementById('feeRate').value = '1';
+    F.updateOutputPercentages();
+  };
+  // Count WIF signing without changing it.
+  T.signCalls = 0;
+  const proto = btc.Psbt.prototype, realSign = proto.signInput;
+  T.realSign = realSign;
+  T.countSigning = () => { T.signCalls = 0; proto.signInput = function (...a) { T.signCalls++; return realSign.apply(this, a); }; };
+  T.stopCounting = () => { proto.signInput = realSign; };
+}"""
+
+
+def signing_sections(browser, base):
+    """Output metadata, sighash policy, HD origin registry, form edits (A-D)."""
+    state = {"tip": 900000, "accept": True, "posts": [], "utxos": {}, "hold": False, "held": [],
+             "hold_tx": False, "held_tx": [], "hold_tip": False, "held_tip": [],
+             "hold_post": False, "held_post": []}
+    dialogs: list[tuple[str, str]] = []
+    page = browser.new_context().new_page()
+    page.add_init_script("window.__TEST_MODE__ = true;")
+
+    def on_dialog(d):
+        dialogs.append((d.type, d.message))
+        d.accept() if state["accept"] else d.dismiss()
+
+    page.on("dialog", on_dialog)
+
+    def route(rt, req):
+        """Hermetic: only the local static server is real."""
+        url = req.url
+        if req.method == "POST" and url.endswith("/tx"):
+            state["posts"].append(req.post_data)
+            if state["hold_post"]:
+                state["held_post"].append(rt)
+                return None
+            return rt.fulfill(status=200, content_type="text/plain", body=txid_of(req.post_data))
+        if url.endswith("/blocks/tip/height"):
+            if state["hold_tip"]:
+                state["held_tip"].append(rt)
+                return None
+            return rt.fulfill(status=200, content_type="text/plain", body=str(state["tip"]))
+        if state["hold_tx"] and "/tx/" in url and url.endswith("/hex"):
+            state["held_tx"].append(rt)
+            return None
+        if "/address/" in url and url.endswith("/utxo"):
+            addr = url.split("/address/")[1].split("/")[0]
+            if state["hold"]:  # answered later, by release()
+                state["held"].append((addr, rt))
+                return None
+            return rt.fulfill(status=200, content_type="application/json",
+                              body=json.dumps(state["utxos"].get(addr, [])))
+        if url.startswith(base.rsplit("/", 1)[0]) or url.startswith(("data:", "blob:")):
+            return rt.continue_()
+        return rt.abort()
+
+    page.route("**/*", route)
+    page.goto(base)
+    page.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=20000)
+    page.select_option("#network", "testnet")
+    page.wait_for_function("() => window._fn.tipHeight === 900000", timeout=10000)
+    page.evaluate(SIGNING_HELPERS_JS)
+
+    def text():
+        return "\n".join(m for _, m in dialogs)
+
+    def confirms():
+        return [m for t, m in dialogs if t == "confirm"]
+
+    def click(sel):
+        """Real button click; waits until its async handler has settled."""
+        dialogs.clear()
+        page.click(sel)
+        page.wait_for_timeout(400)
+
+    def create():
+        click("#createPsbt")
+
+    def to_broadcast():
+        page.click("#nextToSign")
+
+    def final_hex():
+        return page.evaluate("() => window._fn.finalTxHex")
+
+    # ----------------------------------------------------------
+    section("Signing A. Output key-origin metadata is complete or absent")
+    # ----------------------------------------------------------
+    a = page.evaluate(
+        """() => {
+          const F = window._fn, B = window._Buffer, hex = b => b ? B.from(b).toString('hex') : null;
+          const origin = { xfp: 'aabbccdd', derivationPath: "m/49'/1'/0'/1/3" };
+          const run = (k, extra) => {
+            const psbt = F.createPsbtFromInputs(
+              [{ txid: '11'.repeat(32), vout: 0, value: 100000, scriptPubKey: T.key('p2wpkh').spk }],
+              [{ address: k.address, value: 90000, ...origin, pubkey: hex(k.pubkey), ...extra }], 0, '');
+            const o = window._bitcoin.Psbt.fromHex(psbt.toHex()).data.outputs[0];  // as a device reads it
+            const d = (o.bip32Derivation || [])[0], t = (o.tapBip32Derivation || [])[0];
+            return {
+              fields: Object.keys(o).filter(f => f !== 'unknownKeyVals').sort(),
+              redeemMatches: o.redeemScript
+                ? hex(window._bitcoin.crypto.hash160(o.redeemScript)) === k.spk.slice(4, 44) : null,
+              xfp: hex((d || t || {}).masterFingerprint), path: (d || t || {}).path,
+              pubOk: d ? hex(d.pubkey) === hex(k.pubkey) : null,
+            };
+          };
+          const other = hex(T.key('p2wpkh').pubkey);
+          // A P2SH output that is not P2SH-P2WPKH, with a claimed origin.
+          const msig = T.key('p2wpkh');
+          msig.pay = window._bitcoin.payments.p2sh({ hash: B.alloc(20, 7), network: F.getSelectedNetwork() });
+          msig.address = msig.pay.address; msig.spk = hex(msig.pay.output);
+          const res = { };
+          for (const type of ['p2sh-p2wpkh', 'p2wpkh', 'p2tr']) {
+            const k = T.key(type);
+            res[type] = run(k, {});
+            res[type + ' wrong pubkey'] = run(k, { pubkey: other });
+            res[type + ' bad fingerprint'] = run(k, { xfp: 'aabbccdz' });
+            res[type + ' no fingerprint'] = run(k, { xfp: '' });
+            res[type + ' relative path'] = run(k, { derivationPath: '0/5' });
+          }
+          res['foreign p2sh'] = run(msig, {});
+          return res;
+        }"""
+    )
+    n = a["p2sh-p2wpkh"]
+    test("P2SH-P2WPKH output: bip32Derivation comes with a redeemScript",
+         n["fields"] == ["bip32Derivation", "redeemScript"], f"{n}")
+    test("P2SH-P2WPKH output: hash160(redeemScript) matches the scriptPubKey", n["redeemMatches"] is True, f"{n}")
+    test("P2SH-P2WPKH output: fingerprint, path and pubkey are the given ones",
+         n["xfp"] == "aabbccdd" and n["path"] == "m/49'/1'/0'/1/3" and n["pubOk"] is True, f"{n}")
+    test("P2WPKH output: bip32Derivation only", a["p2wpkh"]["fields"] == ["bip32Derivation"]
+         and a["p2wpkh"]["xfp"] == "aabbccdd" and a["p2wpkh"]["pubOk"] is True, f"{a['p2wpkh']}")
+    test("P2TR output: tapInternalKey + tapBip32Derivation only",
+         a["p2tr"]["fields"] == ["tapBip32Derivation", "tapInternalKey"] and a["p2tr"]["xfp"] == "aabbccdd",
+         f"{a['p2tr']}")
+    for name, r in a.items():
+        if name not in ("p2sh-p2wpkh", "p2wpkh", "p2tr"):
+            test(f"{name}: output is completely bare", r["fields"] == [], f"{r}")
+    # A failure inside the redeemScript step must not leave the derivation behind.
+    r = page.evaluate(
+        """() => {
+          const k = T.key('p2sh-p2wpkh'), F = window._fn;
+          const o = { address: k.address, value: 1, xfp: 'aabbccdd', derivationPath: "m/49'/1'/0'/1/3",
+                      pubkey: window._Buffer.from(k.pubkey).toString('hex') };
+          const net = F.getSelectedNetwork();
+          const good = F.outputOriginFields(o, net);
+          return { good: Object.keys(good || {}).sort(), badPath: F.outputOriginFields({ ...o, derivationPath: 'm/x' }, net) };
+        }"""
+    )
+    test("outputOriginFields: all fields or null",
+         r["good"] == ["bip32Derivation", "redeemScript"] and r["badPath"] is None, f"{r}")
+
+    # ----------------------------------------------------------
+    section("Signing B1. Sighash checkers: every type, place and script")
+    # ----------------------------------------------------------
+    FLAGS = {0x01: "SIGHASH_ALL (", 0x02: "SIGHASH_NONE (", 0x03: "SIGHASH_SINGLE (",
+             0x81: "SIGHASH_ALL|ANYONECANPAY", 0x82: "SIGHASH_NONE|ANYONECANPAY",
+             0x83: "SIGHASH_SINGLE|ANYONECANPAY", 0x00: "SIGHASH_DEFAULT"}
+    m = page.evaluate(
+        """() => {
+          const F = window._fn, B = window._Buffer, hex = b => B.from(b).toString('hex'), out = [];
+          for (const type of ['p2wpkh', 'p2sh-p2wpkh', 'p2pkh', 'p2tr']) {
+            for (const t of [0x01, 0x02, 0x03, 0x81, 0x82, 0x83, 0x00]) {
+              const k = T.key(type);
+              // No library signs or finalizes ECDSA with 0x00: forge that byte.
+              const forge = t === 0 && type !== 'p2tr';
+              const make = () => T.sign(T.psbt(k), 0, k, forge ? 1 : t);
+              const finalize = (p) => {
+                const sig = forge ? hex(p.data.inputs[0].partialSig[0].signature) : null;
+                p.finalizeAllInputs();
+                const i0 = p.data.inputs[0];
+                for (const f of forge ? ['finalScriptSig', 'finalScriptWitness'] : []) {
+                  if (i0[f]) i0[f] = B.from(hex(i0[f]).replace(sig, sig.slice(0, -2) + '00'), 'hex');
+                }
+                return p;
+              };
+              document.getElementById('utxoContainer').innerHTML = '';
+              const partial = F.checkPsbtSighashes(forge ? T.forgeByte(make(), 0, 0) : make());
+              const fin = finalize(make());
+              const final = F.checkPsbtSighashes(fin);
+              const raw = fin.extractTransaction().toHex();
+              const rawUnknown = F.checkFinalTxSighashes(raw);
+              T.addRow(k, false);
+              const rawKnown = F.checkFinalTxSighashes(raw);
+              out.push({ type, t, outpoint: k.txid + ':0', partial, final, rawUnknown, rawKnown });
+            }
+          }
+          document.getElementById('utxoContainer').innerHTML = '';
+          return out;
+        }"""
+    )
+    test("matrix covers 4 script types x 7 sighash bytes", len(m) == 28)
+    for r in m:
+        allowed = r["t"] == 0x01 or (r["t"] == 0 and r["type"] == "p2tr")
+        places = ("partial", "final", "rawUnknown", "rawKnown")
+        if allowed:
+            ok = all(r[p] is None for p in places)
+        else:
+            ok = all(r[p] and f"input 0 ({r['outpoint']})" in r[p] and FLAGS[r["t"]] in r[p]
+                     and "does not lock in the whole transaction" in r[p]
+                     and "Sign again with the default sighash (ALL)" in r[p] for p in places)
+        test(f"{r['type']} 0x{r['t']:02x}: {'accepted' if allowed else 'rejected and named'} in PSBT, final PSBT, raw tx",
+             ok, f"{r}")
+
+    r = page.evaluate(
+        """() => {
+          const F = window._fn, B = window._Buffer, btc = window._bitcoin, c = F.checkPsbtSighashes;
+          const w = T.key('p2wpkh'), t = T.key('p2tr'), res = {};
+          // Set directly (updateInput refuses 0) and re-parse, as an upload would be.
+          const field = (k, v) => { const p = T.psbt(k); p.data.inputs[0].sighashType = v;
+                                    return c(btc.Psbt.fromHex(p.toHex(), { network: F.getSelectedNetwork() })); };
+          res.unsigned = c(T.psbt(w));
+          res.f = [1, 0, 2, 0x81].map(v => field(w, v));
+          res.ft = [1, 0, 2, 0x81].map(v => field(t, v));
+          // Schnorr signature + explicit 0x00 byte
+          const p = T.sign(T.psbt(t), 0, t, 0);
+          p.data.inputs[0].tapKeySig = B.concat([B.from(p.data.inputs[0].tapKeySig), B.from([0])]);
+          res.schnorr65zero = c(p);
+          // Script path: a real leaf <xonly> CHECKSIG and its control block
+          const xonly = B.from(F.toXOnly(t.pubkey));
+          const leaf = B.concat([B.from([0x20]), xonly, B.from([0xac])]);
+          const schnorr = B.from(t.kp.signSchnorr(B.alloc(32, 9)));
+          const sig = byte => byte ? B.concat([schnorr, B.from([byte])]) : schnorr;
+          const control = B.concat([B.from([0xc0]), xonly]);
+          const q = T.psbt(t);
+          const tss = byte => { q.data.inputs[0].tapScriptSig = [{ pubkey: xonly, leafHash: B.alloc(32, 1), signature: sig(byte) }]; return c(q); };
+          res.tapScriptSig = [tss(0), tss(1), tss(0x81), tss(0x02)];
+          const raw = (witness, script) => {
+            const tx = new btc.Transaction(); tx.version = 2;
+            tx.addInput(B.alloc(32, 5), 0, 0xfffffffd, script);
+            tx.addOutput(w.pay.output, 1000n);
+            if (witness) tx.setWitness(0, witness);
+            return F.checkFinalTxSighashes(tx.toHex());
+          };
+          const annex = B.from([0x50, 1, 2]);
+          res.keypathAnnex = [raw([sig(0), annex]), raw([sig(1), annex]), raw([sig(0x83), annex])];
+          res.scriptPath = [raw([sig(0), leaf, control]), raw([sig(1), leaf, control]), raw([sig(0x81), leaf, control])];
+          // Leaf script that is itself 65 bytes, and 65-byte DATA in a hash-lock leaf: not signatures
+          const hashLeaf = B.concat([B.from([0xa8, 0x20]), B.alloc(32, 3), B.from([0x88, 0x20]), xonly, B.from([0xac])]);
+          res.legitScriptPath = [raw([sig(0), B.alloc(65, 2), control]), raw([sig(0), sig(0x81), hashLeaf, control]),
+                                 raw([sig(0), leaf, B.concat([control, B.alloc(32, 0x81)])])];
+          // P2WSH 1-of-2 multisig, real ECDSA signatures
+          const der = byte => { const s = T.sign(T.psbt(w), 0, w, 1); return B.from(T.forgeByte(s, 0, byte).data.inputs[0].partialSig[0].signature); };
+          const ms = B.concat([B.from([0x51, 0x21]), w.pubkey, B.from([0x21]), t.pubkey, B.from([0x52, 0xae])]);
+          const e = B.alloc(0);
+          res.p2wsh = [raw([e, der(1), ms]), raw([e, der(0x81), ms])];
+          const push = b => B.concat([B.from(b.length > 75 ? [0x4c, b.length] : [b.length]), b]);
+          res.p2sh = [raw(null, B.concat([B.from([0]), push(der(1)), push(ms)])), raw(null, B.concat([B.from([0]), push(der(3)), push(ms)]))];
+          // P2WSH hash lock: preimage and script are data
+          res.p2wshData = raw([B.alloc(32, 0x81), B.concat([B.from([0xa8, 0x20]), B.alloc(32, 3), B.from([0x87])])]);
+          res.empty = raw(null, undefined);
+          res.undecodable = F.checkFinalTxSighashes('deadbeef');
+          // A false prevout claim (says P2WSH, really key-path Taproot) must not skip the check
+          const lie = T.sign(T.psbt(t), 0, t, 0x81); lie.finalizeAllInputs();
+          lie.data.inputs[0].witnessUtxo = { script: B.concat([B.from([0, 0x20]), B.alloc(32, 4)]), value: 100000n };
+          res.lie = c(lie);
+          const junk = T.sign(T.psbt(w), 0, w, 1); junk.data.inputs[0].partialSig[0].signature = B.alloc(71, 1);
+          res.junk = c(junk);
+          return res;
+        }"""
+    )
+    test("unsigned PSBT: nothing to reject", r["unsigned"] is None, f"{r['unsigned']}")
+    test("declared sighashType on ECDSA input: only ALL allowed",
+         r["f"][0] is None and all(r["f"][1:]) and "SIGHASH_NONE" in r["f"][2] and "ANYONECANPAY" in r["f"][3], f"{r['f']}")
+    test("declared sighashType on Taproot input: DEFAULT and ALL allowed",
+         r["ft"][0] is None and r["ft"][1] is None and all(r["ft"][2:]), f"{r['ft']}")
+    test("65-byte Schnorr signature ending 0x00 rejected", bool(r["schnorr65zero"]), f"{r['schnorr65zero']}")
+    test("tapScriptSig: DEFAULT/ALL accepted, 0x81/0x02 rejected",
+         r["tapScriptSig"][:2] == [None, None] and all(r["tapScriptSig"][2:]), f"{r['tapScriptSig']}")
+    test("taproot key path with annex: signature still judged",
+         r["keypathAnnex"][:2] == [None, None] and bool(r["keypathAnnex"][2]), f"{r['keypathAnnex']}")
+    test("taproot script path, signature-only leaf: DEFAULT/ALL accepted, 0x81 rejected",
+         r["scriptPath"][:2] == [None, None] and bool(r["scriptPath"][2]), f"{r['scriptPath']}")
+    test("taproot script path: leaf script, control block and hash-lock data are not signatures",
+         r["legitScriptPath"] == [None, None, None], f"{r['legitScriptPath']}")
+    test("P2WSH multisig: ALL accepted, 0x81 rejected", r["p2wsh"][0] is None and bool(r["p2wsh"][1]), f"{r['p2wsh']}")
+    test("legacy P2SH multisig: ALL accepted, SINGLE rejected", r["p2sh"][0] is None and bool(r["p2sh"][1]), f"{r['p2sh']}")
+    test("P2WSH hash lock data accepted", r["p2wshData"] is None, f"{r['p2wshData']}")
+    test("input without any signature: not a sighash problem", r["empty"] is None, f"{r['empty']}")
+    test("undecodable hex left to the decode step", r["undecodable"] is None, f"{r['undecodable']}")
+    test("false prevout claim is rejected, not skipped", bool(r["lie"]), f"{r['lie']}")
+    test("unreadable ECDSA signature rejected", "cannot be read" in (r["junk"] or ""), f"{r['junk']}")
+
+    # ----------------------------------------------------------
+    section("Signing B2. Sighash policy through the real buttons")
+    # ----------------------------------------------------------
+    def create_unsigned(kind, rows_js="[[k, false]]"):
+        page.evaluate("([kind]) => { const k = window.K = T.key(kind); const k2 = window.K2 = T.key(kind);"
+                      f" T.form({rows_js}); }}", [kind])
+        create()
+        built = page.evaluate("() => ({ vis: document.getElementById('psbtResult').style.display,"
+                              " n: T.created().data.inputs.length, intent: !!window._fn.intentSnapshot,"
+                              " signed: T.created().data.inputs.some(window._fn.isInputSigned) })")
+        return built["vis"] != "none" and built["intent"] and not built["signed"] and not text()
+
+    for flag, name in ((0x81, "SIGHASH_ALL|ANYONECANPAY"), (0x02, "SIGHASH_NONE")):
+        test(f"0x{flag:02x}: unsigned PSBT created through the form", create_unsigned("p2wpkh"), text())
+        page.evaluate("(t) => T.upload(T.sign(T.created(), 0, K, t))", flag)
+        to_broadcast()
+        click("#combinePsbt")
+        outpoint = page.evaluate("() => K.txid + ':0'")
+        test(f"Combine rejects externally signed 0x{flag:02x}",
+             name in text() and outpoint in text() and "input 0" in text() and final_hex() is None, text())
+
+    # Good signatures go all the way: ECDSA ALL and Taproot DEFAULT.
+    for kind, flag in (("p2wpkh", 0x01), ("p2tr", 0x00)):
+        test(f"{kind}: unsigned PSBT created through the form", create_unsigned(kind), text())
+        page.evaluate("(t) => T.upload(T.sign(T.created(), 0, K, t))", flag)
+        to_broadcast()
+        click("#combinePsbt")
+        good = final_hex()
+        test(f"Combine finalizes a good {kind} signature without any dialog", bool(good) and not dialogs, text())
+        state["posts"].clear()
+        click("#broadcastTx")
+        test(f"Broadcast sends the good {kind} transaction once", state["posts"] == [good] and not dialogs,
+             f"{len(state['posts'])} posts, {text()}")
+
+    # Device-finalized input
+    create_unsigned("p2wpkh")
+    fin = page.evaluate(
+        """() => { const p = T.sign(T.created(), 0, K, 0x81); p.finalizeAllInputs(); T.upload(p);
+                   const i = p.data.inputs[0]; return !!i.finalScriptWitness && !i.partialSig; }""")
+    test("setup: uploaded input is device-finalized, no partialSig left", fin is True)
+    to_broadcast()
+    click("#combinePsbt")
+    test("Combine rejects a device-finalized 0x81 input by name",
+         "SIGHASH_ALL|ANYONECANPAY" in text() and final_hex() is None, text())
+
+    # A bad signature hidden behind a good one for the same key
+    create_unsigned("p2wpkh")
+    page.evaluate("() => { T.upload(T.sign(T.created(), 0, K, 1)); T.upload(T.sign(T.created(), 0, K, 0x81)); }")
+    to_broadcast()
+    click("#combinePsbt")
+    test("each upload is checked before combine keeps only one signature",
+         "SIGHASH_ALL|ANYONECANPAY" in text() and final_hex() is None, text())
+
+    # Mixed sweep: no WIF is used on a rejected PSBT
+    for flag, good in ((0x81, False), (0x01, True)):
+        ok = create_unsigned("p2wpkh", "[[k, true], [k2, false]]")
+        test(f"mixed sweep 0x{flag:02x}: created with the WIF input unsigned", ok, text())
+        page.evaluate("(t) => { T.upload(T.sign(T.created(), 1, K2, t)); T.countSigning(); }", flag)
+        to_broadcast()
+        click("#combinePsbt")
+        calls = page.evaluate("() => { T.stopCounting(); return T.signCalls; }")
+        if good:
+            test("mixed sweep: good device signature, WIF signs once, finalized", calls == 1 and bool(final_hex()),
+                 f"calls={calls} {text()}")
+        else:
+            test("mixed sweep: rejected before any WIF signing",
+                 calls == 0 and "input 1" in text() and "ANYONECANPAY" in text() and final_hex() is None,
+                 f"calls={calls} {text()}")
+
+    # Raw transaction by QR, with and without a session intent
+    create_unsigned("p2wpkh")
+    bad_raw = page.evaluate("() => T.finalHex(T.sign(T.created(), 0, K, 0x81))")
+    good_raw = page.evaluate("() => T.finalHex(T.sign(T.created(), 0, K, 1))")
+    to_broadcast()
+    dialogs.clear()
+    page.evaluate("(h) => window._fn.handleScannedQR(h)", bad_raw)
+    test("scanned raw tx with 0x81 rejected (matching intent)",
+         "SIGHASH_ALL|ANYONECANPAY" in text() and final_hex() is None
+         and "rejected" in page.text_content("#qrScanProgress"), text())
+    page.evaluate("(h) => { window._fn.finalPsbt = null; window._fn.finalTxHex = h;"
+                  " document.getElementById('broadcastSection').style.display = ''; }", bad_raw)
+    state["posts"].clear()
+    click("#broadcastTx")
+    test("Broadcast refuses a held 0x81 transaction and sends nothing",
+         "Not broadcasting" in text() and "ANYONECANPAY" in text() and state["posts"] == [], text())
+    page.evaluate("() => window._fn.resetAll()")
+    dialogs.clear()
+    page.evaluate("(h) => window._fn.handleScannedQR(h)", bad_raw)
+    test("scanned foreign raw tx with 0x81: hard reject, no confirm offered",
+         "ANYONECANPAY" in text() and confirms() == [] and final_hex() is None, f"{dialogs}")
+    dialogs.clear()
+    page.evaluate("(h) => window._fn.handleScannedQR(h)", good_raw)
+    test("scanned foreign raw tx with ALL: still accepted after the usual confirm",
+         len(confirms()) == 1 and final_hex() == good_raw, f"{dialogs}")
+
+    # Inline all-WIF path: self-check on its own output
+    page.evaluate(
+        """() => {
+          T.form([[T.key('p2wpkh'), true]]);
+          window._bitcoin.Psbt.prototype.signInput = function (i, kp) {
+            this.updateInput(i, { sighashType: 0x81 });
+            T.realSign.call(this, i, kp, [0x81]);
+            delete this.data.inputs[i].sighashType;
+            return this;
+          };
+        }""")
+    create()
+    page.evaluate("() => T.stopCounting()")
+    test("inline all-WIF path rejects its own output if it is not ALL",
+         "ANYONECANPAY" in text() and final_hex() is None, text())
+    create()
+    test("inline all-WIF path: normal signing passes the self-check", bool(final_hex()) and not dialogs, text())
+
+    # ----------------------------------------------------------
+    section("Signing C. HD origin registry covers every imported xpub")
+    # ----------------------------------------------------------
+    w = page.evaluate(
+        """() => {
+          window._fn.resetAll();
+          const v = window.__vendor, B = window._Buffer, net = window._bitcoin.networks.testnet;
+          const bip32 = v.BIP32Factory(v.ecc);
+          return [1, 2].map(seed => {
+            const root = bip32.fromSeed(B.alloc(32, seed), net);
+            const acct = root.derivePath("m/84'/1'/0'");
+            const addr = (c, i) => window._bitcoin.payments.p2wpkh({
+              pubkey: B.from(acct.derive(c).derive(i).publicKey), network: net }).address;
+            return { xfp: B.from(root.fingerprint).toString('hex'), tpub: acct.neutered().toBase58(),
+                     recv: addr(0, 0), change: addr(1, 7),
+                     changePub: B.from(acct.derive(1).derive(7).publicKey).toString('hex') };
+          });
+        }""")
+    test("setup: two wallets with different fingerprints", w[0]["xfp"] != w[1]["xfp"])
+
+    def import_wallet(wallet, txid):
+        state["utxos"] = {wallet["recv"]: [{"txid": txid, "vout": 0, "value": 100000, "status": {"confirmed": True}}]}
+        page.fill("#fetchAddress", wallet["tpub"])
+        page.click("#fetchUtxosBtn")
+        page.wait_for_selector("#hdImportStepType", state="visible", timeout=8000)
+        page.click(".hd-type-card >> nth=0")
+        page.click("#hdAddrList input >> nth=0")
+        page.click("#hdImportGo")
+        page.wait_for_selector("#hdImportOverlay", state="hidden", timeout=15000)
+
+    import_wallet(w[0], "a1" * 32)
+    import_wallet(w[1], "b2" * 32)
+    test("setup: both wallets imported through the dialog",
+         page.locator("#utxoContainer [data-utxo]").count() == 2 and page.locator(".xpub-xfp").count() == 2)
+    page.click('.tip-preset[data-pct="0"]')
+    page.evaluate("() => { document.getElementById('outputContainer').innerHTML = ''; }")
+    page.evaluate("([a, b]) => { window._fn.addOutput(null, a, 90000); window._fn.addOutput(null, b, 90000); }",
+                  [w[0]["change"], w[1]["change"]])
+    page.fill("#feeRate", "1")
+
+    def origins():
+        return page.evaluate(
+            "() => window._fn.gatherOutputs().map(o => o.xfp === undefined ? null : [o.xfp, o.derivationPath, o.pubkey])")
+
+    want = [[x["xfp"], "m/84'/1'/0'/1/7", x["changePub"]] for x in w]
+    test("no fingerprint typed: no origin on either change address", origins() == [None, None], f"{origins()}")
+    xfp0, xfp1 = page.locator(".xpub-xfp").nth(0), page.locator(".xpub-xfp").nth(1)
+    xfp0.fill(w[0]["xfp"][:7])
+    test("incomplete fingerprint: still no origin", origins() == [None, None], f"{origins()}")
+    xfp0.fill(w[0]["xfp"])
+    test("FIRST xpub's un-imported change address gets its own fingerprint and path",
+         origins() == [want[0], None], f"{origins()}")
+    xfp1.fill(w[1]["xfp"])
+    test("both change addresses resolve, each to its own wallet", origins() == want, f"{origins()}")
+    create()
+    got = page.evaluate(
+        """() => { const h = b => window._Buffer.from(b).toString('hex'), p = T.created();
+          const f = l => l.map(o => (o.bip32Derivation || []).map(d => [h(d.masterFingerprint), d.path]));
+          return { ins: f(p.data.inputs), outs: f(p.data.outputs) }; }""")
+    test("created PSBT carries the right origin on every input and output",
+         got == {"ins": [[[x["xfp"], "m/84'/1'/0'/0/0"]] for x in w],
+                 "outs": [[[x["xfp"], "m/84'/1'/0'/1/7"]] for x in w]}, f"{got} {text()}")
+    xfp0.fill("deadbeef")
+    test("changing the fingerprint updates the origin", origins()[0] == ["deadbeef"] + want[0][1:], f"{origins()}")
+    xfp0.fill("")
+    test("clearing the fingerprint removes the origin", origins() == [None, want[1]], f"{origins()}")
+    # The imported (listed) address itself, after the same clear: no stale copy
+    test("cleared fingerprint: no stale origin for the wallet's own input address",
+         page.evaluate("(a) => window._fn.knownOriginFor(a)", w[0]["recv"]) is None)
+    page.evaluate("() => { document.getElementById('softwareSignerOverride').checked = false; }")
+    xfp0.fill("zzzzzzzz")
+    create()
+    test("malformed input fingerprint blocks Create", "valid fingerprint" in text(), text())
+    xfp0.fill(w[0]["xfp"])
+    page.evaluate("() => window._fn.resetAll()")
+    test("resetAll clears registry, wallets and fingerprints",
+         page.evaluate("(l) => window._fn.knownOriginsByAddress.size === 0 && l.every(a => window._fn.knownOriginFor(a) === null)",
+                       [w[0]["change"], w[1]["change"], w[0]["recv"]]) is True)
+
+    # ----------------------------------------------------------
+    section("Signing D. Editing the form after Create is noticed")
+    # ----------------------------------------------------------
+    CHANGED = "The form changed after you clicked Create"
+    out_value = page.locator("#outputContainer .output-value").first
+
+    def signed_and_ready():
+        ok = create_unsigned("p2wpkh")
+        page.evaluate("() => T.upload(T.sign(T.created(), 0, K, 1))")
+        return ok and page.evaluate("() => !!window._fn.createdForm")
+
+    edits = {
+        "amount": lambda: out_value.fill("70000"),
+        "destination": lambda: page.locator("#outputContainer .output-address").first.fill(
+            page.evaluate("() => window.EDITED = T.key('p2wpkh').address")),
+        "tip": lambda: page.fill("#tipSats", "500"),
+        "added input": lambda: page.evaluate("() => T.addRow(T.key('p2wpkh'), false)"),
+        "removed input": lambda: page.click("#utxoContainer .remove"),
+        "lock time off": lambda: page.click('.locktime-preset[data-mode="none"]'),
+        "lock time height": lambda: page.fill("#locktimeBlock", "850000"),
+    }
+    for name, edit in edits.items():
+        ready = signed_and_ready()
+        edit()
+        dest = page.evaluate("() => T.dest")
+        page.click('#stepIndicator .step[data-step="2"]')  # the real way there after an edit
+        state["accept"] = False
+        click("#combinePsbt")
+        state["accept"] = True
+        test(f"edited {name}: Combine asks, showing what is really sent; Cancel stops",
+             ready and len(confirms()) == 1 and CHANGED in text() and f"{dest} = 90000 sats" in text()
+             and final_hex() is None, f"ready={ready} {dialogs}")
+    test("the confirm never shows the edited destination or amount",
+         "70000" not in text() and str(page.evaluate("() => window.EDITED")) not in text())
+
+    # Fee edit with a wipe output: the wiped amount changes
+    page.evaluate("() => { const k = window.K = T.key('p2wpkh'); T.form([[k, false]]); }")
+    page.check("#outputContainer .output-wipe")
+    create()
+    before = page.evaluate("() => { T.upload(T.sign(T.created(), 0, K, 1)); return Number(T.created().txOutputs[0].value); }")
+    page.fill("#feeRate", "20")
+    page.click('#stepIndicator .step[data-step="2"]')  # the real way there after an edit
+    click("#combinePsbt")
+    test("edited fee rate (wipe output): Combine asks and lists the created amount",
+         len(confirms()) == 1 and f"= {before} sats" in text(), f"{before} {dialogs}")
+    test("accepting the confirm finalizes the created transaction", bool(final_hex()), text())
+    state["posts"].clear()
+    state["accept"] = False
+    click("#broadcastTx")
+    state["accept"] = True
+    test("Broadcast asks again; Cancel sends nothing",
+         len(confirms()) == 1 and CHANGED in text() and state["posts"] == [], f"{dialogs}")
+    click("#broadcastTx")
+    test("Broadcast after accepting sends the created transaction",
+         state["posts"] == [final_hex()] and len(confirms()) == 1, f"{dialogs}")
+    test("successful broadcast clears the captured form", page.evaluate("() => window._fn.createdForm") is None)
+
+    # No WIF is used when the user cancels
+    create_unsigned("p2wpkh", "[[k, true], [k2, false]]")
+    page.evaluate("() => { T.upload(T.sign(T.created(), 1, K2, 1)); T.countSigning(); }")
+    out_value.fill("70000")
+    page.click('#stepIndicator .step[data-step="2"]')  # the real way there after an edit
+    state["accept"] = False
+    click("#combinePsbt")
+    state["accept"] = True
+    calls = page.evaluate("() => { T.stopCounting(); return T.signCalls; }")
+    test("Cancel at Combine: no WIF signing happened", len(confirms()) == 1 and calls == 0, f"calls={calls} {dialogs}")
+
+    # Not edits: WIF typed and cleared, new tip height
+    ready = signed_and_ready()
+    page.evaluate("() => { const t = document.querySelector('#utxoContainer .wif-toggle'); t.click(); }")
+    page.fill("#utxoContainer .wif-key", page.evaluate("() => K.kp.toWIF()"))
+    test("setup: WIF accepted on the row", page.evaluate("() => window._fn.allUtxosHaveWif()") is True)
+    test("entering a WIF is not a form change", page.evaluate("() => window._fn.formChangedSinceCreate()") is False)
+    page.click("#utxoContainer .wif-toggle")  # accepting the key folded the field away
+    page.click("#utxoContainer .wif-clear")
+    test("clearing a WIF is not a form change",
+         page.evaluate("() => !window._fn.allUtxosHaveWif() && !window._fn.formChangedSinceCreate()") is True)
+    state["tip"] = 900005
+    page.click("#refreshLocktime")
+    page.wait_for_function("() => document.getElementById('locktimeBlock').value === '900005'", timeout=8000)
+    page.click('#stepIndicator .step[data-step="2"]')  # the real way there after an edit
+    click("#combinePsbt")
+    state["posts"].clear()
+    created_lt = page.evaluate("() => window._fn.intentSnapshot.locktime")
+    test("new tip height in auto mode: Combine does not ask",
+         ready and not dialogs and bool(final_hex()) and created_lt == 900000, f"lt={created_lt} {dialogs}")
+    click("#broadcastTx")
+    test("unchanged form: Broadcast does not ask", not dialogs and len(state["posts"]) == 1, f"{dialogs}")
+
+    # A second Create replaces the capture; editing back restores it
+    create_unsigned("p2wpkh")
+    out_value.fill("70000")
+    changed = page.evaluate("() => window._fn.formChangedSinceCreate()")
+    out_value.fill("90000")
+    back = page.evaluate("() => window._fn.formChangedSinceCreate()")
+    out_value.fill("70000")
+    create()
+    page.evaluate("() => T.upload(T.sign(T.created(), 0, K, 1))")
+    to_broadcast()
+    click("#combinePsbt")
+    test("edit detected, editing back is no change", changed is True and back is False)
+    test("re-Create replaces the captured form: no question", not dialogs and bool(final_hex()), f"{dialogs}")
+    # Removing an input leaves tip and wipe up to date, so Create + WIF stays quiet
+    page.evaluate("() => { T.form([[T.key('p2wpkh'), false], [T.key('p2wpkh'), false]]);"
+                  " document.querySelector('.tip-preset[data-pct=\"0.99\"]').click(); }")
+    page.check("#outputContainer .output-wipe")
+    page.click("#utxoContainer .remove >> nth=0")
+    test("removing an input recalculates the preset tip", page.input_value("#tipSats") == "990",
+         page.input_value("#tipSats"))
+    # resetAll / clearIntent
+    page.evaluate("() => window._fn.resetAll()")
+    create_unsigned("p2wpkh")
+    had = page.evaluate("() => !!window._fn.createdForm")
+    page.evaluate("() => window._fn.clearIntent()")
+    test("clearIntent clears the captured form", had and page.evaluate("() => window._fn.createdForm") is None)
+    create_unsigned("p2wpkh")
+    page.evaluate("() => window._fn.resetAll()")
+    test("resetAll clears the captured form", page.evaluate("() => window._fn.createdForm") is None)
+
+    # ----------------------------------------------------------
+    section("Signing E. Key-origin paths follow the extended key")
+    # ----------------------------------------------------------
+    def hd_wallet(base_path, kind):
+        """Throwaway wallet from a fixed seed; keys derived from the root, not through the xpub."""
+        return page.evaluate(
+            """([base, kind]) => {
+              const v = window.__vendor, B = window._Buffer, btc = window._bitcoin, net = btc.networks.testnet;
+              const root = v.BIP32Factory(v.ecc).fromSeed(B.alloc(32, 9), net);
+              const node = base === 'm' ? root : root.derivePath(base);
+              const at = (tail) => {
+                const pubkey = B.from(root.derivePath(base + '/' + tail).publicKey);
+                const wpkh = btc.payments.p2wpkh({ pubkey, network: net });
+                const pay = kind === 'p2sh-p2wpkh' ? btc.payments.p2sh({ redeem: wpkh, network: net })
+                  : kind === 'p2tr' ? btc.payments.p2tr({ internalPubkey: window._fn.toXOnly(pubkey), network: net }) : wpkh;
+                return { address: pay.address,
+                         pub: (kind === 'p2tr' ? B.from(window._fn.toXOnly(pubkey)) : pubkey).toString('hex') };
+              };
+              let key = node.neutered().toBase58();
+              if (kind === 'p2sh-p2wpkh') {  // same key as an upub, which selects BIP49
+                const raw = B.from(v.bs58check.decode(key));
+                B.from('044a5262', 'hex').copy(raw, 0);
+                key = v.bs58check.encode(raw);
+              }
+              const parsed = v.BIP32Factory(v.ecc).fromBase58(window._fn.normalizeExtendedKey(key).key, net);
+              return { key, depth: parsed.depth, index: parsed.index, xfp: B.from(root.fingerprint).toString('hex'),
+                       recv: at('0/0'), change: at('1/7') };
+            }""", [base_path, kind])
+
+    def import_and_fill(wal, kind, txid):
+        """Import 0/0 through the dialog, send to change 1/7, type the fingerprint; override off."""
+        page.evaluate("() => window._fn.resetAll()")
+        state["utxos"] = {wal["recv"]["address"]: [
+            {"txid": txid, "vout": 0, "value": 100000, "status": {"confirmed": True}}]}
+        page.fill("#fetchAddress", wal["key"])
+        page.click("#fetchUtxosBtn")
+        if kind != "p2sh-p2wpkh":
+            page.wait_for_selector("#hdImportStepType", state="visible", timeout=8000)
+            page.click(f".hd-type-card >> nth={1 if kind == 'p2tr' else 0}")
+        page.click("#hdAddrList input >> nth=0")
+        page.click("#hdImportGo")
+        page.wait_for_selector("#hdImportOverlay", state="hidden", timeout=15000)
+        page.click('.tip-preset[data-pct="0"]')
+        page.evaluate("(a) => { document.getElementById('outputContainer').innerHTML = '';"
+                      " window._fn.addOutput(null, a, 90000); }", wal["change"]["address"])
+        page.fill("#feeRate", "1")
+        page.fill(".xpub-xfp", wal["xfp"])
+        page.uncheck("#softwareSignerOverride")
+        return page.locator("#utxoContainer [data-utxo]").count() == 1
+
+    def built():
+        """[fingerprint, path, pubkey] of the created PSBT's input and output; None when nothing was created."""
+        return page.evaluate(
+            """() => {
+              if (document.getElementById('psbtResult').style.display === 'none') return null;
+              const h = b => window._Buffer.from(b).toString('hex'), p = T.created();
+              const f = o => [...(o.bip32Derivation || []), ...(o.tapBip32Derivation || [])]
+                .map(d => [h(d.masterFingerprint), d.path, h(d.pubkey)]);
+              return { ins: p.data.inputs.map(f), outs: p.data.outputs.map(f) };
+            }""")
+
+    H = 0x80000000
+    known = [  # name, base path, script type, depth, child number, input path, change path
+        ("BIP84 account 0", "m/84'/1'/0'", "p2wpkh", 3, H, "m/84'/1'/0'/0/0", "m/84'/1'/0'/1/7"),
+        ("BIP84 account 1", "m/84'/1'/1'", "p2wpkh", 3, H + 1, "m/84'/1'/1'/0/0", "m/84'/1'/1'/1/7"),
+        ("BIP49 account 0", "m/49'/1'/0'", "p2sh-p2wpkh", 3, H, "m/49'/1'/0'/0/0", "m/49'/1'/0'/1/7"),
+        ("BIP49 account 1", "m/49'/1'/1'", "p2sh-p2wpkh", 3, H + 1, "m/49'/1'/1'/0/0", "m/49'/1'/1'/1/7"),
+        ("BIP86 account 1", "m/86'/1'/1'", "p2tr", 3, H + 1, "m/86'/1'/1'/0/0", "m/86'/1'/1'/1/7"),
+        ("master key (depth 0)", "m", "p2wpkh", 0, 0, "m/0/0", "m/1/7"),
+    ]
+    for i, (name, base_path, kind, depth, child, in_path, out_path) in enumerate(known):
+        wal = hd_wallet(base_path, kind)
+        ready = import_and_fill(wal, kind, f"{0xc0 + i:02x}" * 32)
+        test(f"setup {name}: imported, depth {depth}, child number {child}",
+             ready and wal["depth"] == depth and wal["index"] == child, f"{wal}")
+        create()
+        got = built()
+        test(f"{name}: input path {in_path}, change path {out_path}",
+             got == {"ins": [[[wal["xfp"], in_path, wal["recv"]["pub"]]]],
+                     "outs": [[[wal["xfp"], out_path, wal["change"]["pub"]]]]} and not dialogs, f"{got} {text()}")
+
+    unknown = [  # name, base path, depth, child number
+        ("depth 1", "m/84'", 1, H + 84),
+        ("depth 4", "m/48'/1'/0'/2'", 4, H + 2),
+        ("depth 3, unhardened", "m/84'/1'/5", 3, 5),
+    ]
+    row_path = page.locator("#utxoContainer .hw-path")
+    for i, (name, base_path, depth, child) in enumerate(unknown):
+        wal = hd_wallet(base_path, "p2wpkh")
+        ready = import_and_fill(wal, "p2wpkh", f"{0xd0 + i:02x}" * 32)
+        test(f"setup {name}: imported, depth {depth}, child number {child}, override off",
+             ready and wal["depth"] == depth and wal["index"] == child
+             and not page.is_checked("#softwareSignerOverride"), f"{wal}")
+        create()
+        test(f"{name}: Create is blocked and asks for the full path",
+             built() is None and "Cannot create the PSBT" in text() and "Full path needed" in text()
+             and 'missing: full path starting with m/, now "0/0")' in text()
+             and "by its zpub/xpub instead" not in text(), f"{built()} {text()}")
+        page.check("#softwareSignerOverride")
+        create()
+        test(f"{name}: with the override the PSBT is created without any key origin",
+             built() == {"ins": [[]], "outs": [[]]} and not dialogs, f"{built()} {text()}")
+        page.uncheck("#softwareSignerOverride")
+        page.click("#utxoContainer .hw-toggle")
+        row_path.fill(f"{base_path}/0/1")
+        create()
+        test(f"{name}: a full path to another address is refused",
+             page.input_value("#utxoContainer .hw-pubkey") == "" and "missing: public key" in text(), text())
+        row_path.fill(f"{base_path}/0/0")
+        create()
+        got = built()
+        test(f"{name}: typing the full path on the row makes it work, override off",
+             got == {"ins": [[[wal["xfp"], f"{base_path}/0/0", wal["recv"]["pub"]]]], "outs": [[]]}
+             and not dialogs, f"{got} {text()}")
+
+    # Whatever reaches the PSBT builder (manual and WIF rows included)
+    r = page.evaluate(
+        """() => {
+          const run = (type, path, withWif) => {
+            const k = T.key(type);
+            const p = window._fn.createPsbtFromInputs(
+              [{ txid: k.txid, vout: 0, value: 100000, scriptPubKey: k.spk, xfp: 'aabbccdd', derivationPath: path,
+                 pubkey: window._Buffer.from(k.pubkey).toString('hex'), wif: withWif ? k.kp.toWIF() : '' }],
+              [{ address: k.address, value: 90000 }], 0, '');
+            const o = window._bitcoin.Psbt.fromHex(p.toHex()).data.inputs[0];
+            return [...(o.bip32Derivation || []), ...(o.tapBip32Derivation || [])].map(d => d.path);
+          };
+          const out = { good: [], bad: [] };
+          for (const type of ['p2wpkh', 'p2sh-p2wpkh', 'p2tr']) for (const wif of [false, true]) {
+            out.good.push(run(type, "m/84'/1'/0'/0/5", wif));
+            for (const path of ['0/5', "84'/1'/0'/0/5", '/0/5', 'm', 'm/']) out.bad.push([type, wif, path, run(type, path, wif)]);
+          }
+          return out;
+        }""")
+    test("setup: a full path is written on every input type", r["good"] == [["m/84'/1'/0'/0/5"]] * 6, f"{r['good']}")
+    test("a path not starting with m/ is never written on an input",
+         len(r["bad"]) == 30 and all(b[3] == [] for b in r["bad"]), f"{[b for b in r['bad'] if b[3]]}")
+
+    # ----------------------------------------------------------
+    section("Signing F. Download and final-tx QR ask after a form edit")
+    # ----------------------------------------------------------
+    downloads = []
+    page.on("download", lambda d: downloads.append(d))
+
+    def finalized(edit):
+        """Create, sign, optionally edit the amount, Combine (accepting). The QR button is offline-only: unhide it."""
+        ok = signed_and_ready()
+        if edit:
+            out_value.fill("70000")
+        page.click('#stepIndicator .step[data-step="2"]')
+        click("#combinePsbt")
+        page.evaluate("() => { document.getElementById('showFinalTxQr').style.display = ''; }")
+        downloads.clear()
+        return (ok and bool(final_hex()) and page.is_visible("#showFinalTxQr") and not page.is_visible("#finalTxQrDisplay")
+                and page.evaluate("() => window._fn.formChangedSinceCreate()") is edit)
+
+    def downloaded():
+        return [open(d.path(), encoding="utf-8").read() for d in downloads]
+
+    test("setup: finalized, form unchanged", finalized(False), text())
+    click("#downloadFinalPsbt")
+    test("unchanged form: Download does not ask", not dialogs and downloaded() == [final_hex()], f"{dialogs}")
+    click("#showFinalTxQr")
+    test("unchanged form: QR does not ask", not dialogs and page.is_visible("#finalTxQrDisplay"), f"{dialogs}")
+
+    page.click("#showFinalTxQr")
+    test("setup: finalized, form changed", finalized(True), text())
+    sends = f"{page.evaluate('() => T.dest')} = 90000 sats"
+    state["accept"] = False
+    click("#downloadFinalPsbt")
+    test("changed form: Download asks, showing what is really sent; Cancel downloads nothing",
+         len(confirms()) == 1 and CHANGED in text() and sends in text() and "70000" not in text()
+         and downloads == [], f"{dialogs} {downloads}")
+    click("#showFinalTxQr")
+    test("changed form: QR asks, showing what is really sent; Cancel shows nothing",
+         len(confirms()) == 1 and CHANGED in text() and sends in text() and "70000" not in text()
+         and not page.is_visible("#finalTxQrDisplay"), f"{dialogs}")
+    state["accept"] = True
+    click("#downloadFinalPsbt")
+    test("changed form, accepted: Download saves the created transaction",
+         len(confirms()) == 1 and downloaded() == [final_hex()], f"{dialogs}")
+    click("#showFinalTxQr")
+    test("changed form, accepted: QR is shown", len(confirms()) == 1 and page.is_visible("#finalTxQrDisplay"), f"{dialogs}")
+    state["accept"] = False
+    click("#showFinalTxQr")
+    state["accept"] = True
+    test("hiding an open QR does not ask", not dialogs and not page.is_visible("#finalTxQrDisplay"), f"{dialogs}")
+
+    # ----------------------------------------------------------
+    section("Signing G. A reset or network switch cancels running lookups")
+    # ----------------------------------------------------------
+    STEP1, STEP2 = ('#stepIndicator .step[data-step="%d"]' % i for i in (1, 2))
+
+    def status():
+        return page.text_content("#fetchStatus")
+
+    def rows():
+        return page.locator("#utxoContainer [data-utxo]").count()
+
+    def wifs():
+        """Keys still held by rows on the page or by the rows a test put in window.OLD."""
+        return page.evaluate("() => [...document.querySelectorAll('#utxoContainer [data-utxo]'), ...(window.OLD || [])]"
+                             ".filter(x => window._fn.getRowWif(x)).length")
+
+    def held(count):
+        for _ in range(100):
+            if len(state["held"]) >= count:
+                break
+            page.wait_for_timeout(50)
+        return len(state["held"]) == count
+
+    def release(index=0, txid=None):
+        addr, rt = state["held"].pop(index)
+        rt.fulfill(status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"},
+                   body=json.dumps([{"txid": txid or os.urandom(32).hex(), "vout": 0, "value": 100000}]))
+        page.wait_for_timeout(300)
+
+    def start_lookup(what):
+        """A fresh page with one real lookup of `what` waiting for the backend's answer."""
+        page.select_option("#network", "testnet")
+        page.evaluate("() => { window._fn.resetAll(); window.OLD = []; }")
+        state["held"].clear()
+        state["hold"] = True
+        k = page.evaluate("() => { const k = window.K = T.key('p2wpkh'); return { wif: k.kp.toWIF(), address: k.address }; }")
+        page.fill("#fetchAddress", w[0]["tpub"] if what == "xpub" else k[what])
+        page.click("#fetchUtxosBtn")
+        if what == "xpub":
+            page.click(".hd-type-card >> nth=0")
+            page.click("#hdAddrList input >> nth=0")
+            page.click("#hdImportGo")
+        return held(1) and rows() == 0
+
+    def reset():
+        if page.is_visible("#hdImportOverlay"):
+            page.evaluate("() => window._fn.resetAll()")  # the dialog covers the step circles
+        else:
+            click(STEP1)
+
+    def switch():
+        page.evaluate("() => { const n = document.getElementById('network'); n.value = 'mainnet';"
+                      " n.dispatchEvent(new Event('change')); }") if page.is_visible("#hdImportOverlay") \
+            else page.select_option("#network", "mainnet")
+
+    for what in ("wif", "address", "xpub"):
+        for name, leave in (("reset", reset), ("network switch", switch)):
+            ready = start_lookup(what)
+            test(f"setup {what}, {name}: lookup running, nothing added yet", ready, f"{len(state['held'])} {rows()}")
+            leave()
+            release()
+            extra = len(state["held"])
+            test(f"{what} lookup, then {name}: no row, no WIF, reported as cancelled",
+                 rows() == 0 and wifs() == 0 and page.locator(".utxo-source-label").count() == 0
+                 and "cancelled" in status() and "Nothing was added." in status() and extra == 0
+                 and not page.is_visible("#hdImportOverlay"),
+                 f"rows={rows()} wifs={wifs()} more={extra} {status()}")
+            state["hold"] = False
+
+    ready = start_lookup("wif")
+    release()
+    ready = ready and held(1)  # the second (Taproot) lookup
+    reset()
+    release()
+    test("reset during the second WIF lookup: nothing added",
+         ready and rows() == 0 and wifs() == 0 and "cancelled" in status(), status())
+
+    # Away and back: the network value is the same again, the page is not
+    ready = start_lookup("wif")
+    page.select_option("#network", "mainnet")
+    page.select_option("#network", "testnet")
+    release()
+    test("network switched away and back: nothing added", ready and rows() == 0 and "cancelled" in status(), status())
+
+    # A cancelled lookup leaves the newer one alone
+    ready = start_lookup("address")
+    reset()
+    newer = page.evaluate("() => T.key('p2wpkh').address")
+    page.fill("#fetchAddress", newer)
+    page.click("#fetchUtxosBtn")
+    ready = ready and held(2)
+    release()
+    test("cancelled lookup does not overwrite the newer lookup's status",
+         ready and rows() == 0 and status().startswith("Fetching UTXOs"), status())
+    release()
+    test("the newer lookup still adds its row", rows() == 1 and status().startswith("Added 1 UTXO"), status())
+
+    # Two lookups without a reset both work
+    ready = start_lookup("address")
+    page.fill("#fetchAddress", page.evaluate("() => T.key('p2wpkh').kp.toWIF()"))
+    page.click("#fetchUtxosBtn")
+    ready = ready and held(2)
+    release(1)
+    release()
+    ready = ready and held(1)
+    release()
+    test("two lookups at once, no reset: all three rows added, two with a WIF",
+         ready and rows() == 3 and wifs() == 2 and "Added" in status(), f"{rows()} {wifs()} {status()}")
+    page.select_option("#network", "regtest")
+    state["hold"] = True
+    page.fill("#fetchAddress", page.evaluate("() => T.key('p2wpkh').address"))
+    page.click("#fetchUtxosBtn")
+    ready = held(1)
+    release()
+    state["hold"] = False
+    test("regtest lookup is not mistaken for a network switch", ready and rows() == 1, f"{rows()} {status()}")
+    page.select_option("#network", "testnet")
+
+    page.evaluate("() => { T.form([[T.key('p2wpkh'), true]]);"
+                  " window.OLD = [...document.querySelectorAll('#utxoContainer [data-utxo]')]; }")
+    before = wifs()
+    reset()
+    test("reset drops the WIF of the removed rows themselves", before == 2 and wifs() == 0, f"{before} {wifs()}")
+
+    # ----------------------------------------------------------
+    section("Signing H. Path range, public key and fingerprint belong to the input")
+    # ----------------------------------------------------------
+    def manual_row(kind, path="m/84'/1'/0'/0/5", key="own", override=False):
+        """One manual row with a complete key origin; key: own, other or xonly. Then the real Create."""
+        page.evaluate(
+            """([kind, path, key]) => {
+              const F = window._fn, k = T.key(kind), o = T.key(kind);
+              T.form([]);
+              F.addInput(null, k.txid, 0, 100000, k.spk);
+              const row = document.querySelector('#utxoContainer [data-utxo]');
+              const hex = b => window._Buffer.from(b).toString('hex');
+              window.PUB = key === 'other' ? hex(o.pubkey) : key === 'xonly' ? hex(F.toXOnly(k.pubkey)) : hex(k.pubkey);
+              row.querySelector('.hw-xfp').value = 'aabbccdd';
+              row.querySelector('.hw-path').value = path;
+              row.querySelector('.hw-pubkey').value = window.PUB;
+              F.updateOutputPercentages();
+            }""", [kind, path, key])
+        page.set_checked("#softwareSignerOverride", override)
+        create()
+        return built()
+
+    for num in ("2147483648", "2147483648'", "4294967296", "99999999999"):
+        for override in (False, True):
+            got = manual_row("p2wpkh", f"m/84'/1'/0'/0/{num}", override=override)
+            test(f"path number {num}, override {override}: Create blocked with a clear message",
+                 got is None and "below 2147483648" in text() and f"/0/{num}" in text() and len(dialogs) == 1, f"{got} {text()}")
+    got = manual_row("p2wpkh", "m/84'/1'/2147483647'/0/2147483647")
+    test("path number 2147483647 is still accepted and written unchanged",
+         got is not None and got["ins"][0][0][1] == "m/84'/1'/2147483647'/0/2147483647" and not dialogs, f"{got} {text()}")
+    test("isFullKeyPath: out-of-range numbers refused in every position",
+         page.evaluate("""() => ["m/2147483648/0", "m/84'/4294967296'/0", "m/0/2147483648"].some(window._fn.isFullKeyPath)""") is False)
+
+    for kind, keys in (("p2wpkh", ["own"]), ("p2sh-p2wpkh", ["own"]), ("p2pkh", ["own"]), ("p2tr", ["own", "xonly"])):
+        for key in keys:
+            got = manual_row(kind, key=key)
+            pub = page.evaluate("() => PUB")
+            want_pub = pub[-64:] if kind == "p2tr" else pub
+            test(f"{kind}: matching public key ({key}) is written",
+                 got is not None and got["ins"] == [[["aabbccdd", "m/84'/1'/0'/0/5", want_pub]]] and not dialogs, f"{got} {text()}")
+        for override in (False, True):
+            got = manual_row(kind, key="other", override=override)
+            test(f"{kind}: another key is refused at Create, override {override}",
+                 got is None and "public key does not match this input's script" in text() and ":0" in text()
+                 and ("only P2SH-P2WPKH" in text() and "clear the key" in text()) is (kind == "p2sh-p2wpkh"), f"{got} {text()}")
+    page.set_checked("#softwareSignerOverride", True)
+
+    page.evaluate("() => window._fn.resetAll()")
+    import_wallet(w[0], "e1" * 32)
+    page.click("#addInputButton")
+    page.evaluate("() => window._fn.addInput()")
+    page.evaluate("(x) => { document.querySelectorAll('#utxoContainer .hw-xpub')[2].value = x; }", w[1]["tpub"])
+    ready = rows() == 3
+    page.fill(".xpub-xfp", w[0]["xfp"])
+    got = page.evaluate("() => [...document.querySelectorAll('#utxoContainer [data-utxo] .hw-xfp')].map(e => e.value)")
+    test("a label's fingerprint reaches its own rows, not manual rows below it",
+         ready and got == [w[0]["xfp"], "", ""], f"{got}")
+
+    # ----------------------------------------------------------
+    section("Signing I. False prevout claims, and Combine without a Create")
+    # ----------------------------------------------------------
+    r = page.evaluate(
+        """() => {
+          const F = window._fn, B = window._Buffer, btc = window._bitcoin, cat = (...a) => B.concat(a.map(x => B.from(x)));
+          F.resetAll();
+          const sha = b => btc.crypto.sha256(b), h160 = b => btc.crypto.hash160(b);
+          const wsh = s => cat([0, 0x20], sha(s)), sh = s => cat([0xa9, 0x14], h160(s), [0x87]);
+          const push = b => b.length ? cat(b.length > 75 ? [0x4c, b.length] : [b.length], b) : B.from([0]);
+          const k = T.key('p2wpkh'), a = T.key('p2wpkh').pubkey, c = T.key('p2wpkh').pubkey, t = T.key('p2tr');
+          const der = byte => B.from(T.forgeByte(T.sign(T.psbt(k), 0, k, 1), 0, byte).data.inputs[0].partialSig[0].signature);
+          const schnorr = byte => { const s = B.from(t.kp.signSchnorr(B.alloc(32, 9))); return byte ? cat(s, [byte]) : s; };
+          const xonly = B.from(F.toXOnly(t.pubkey)), leaf = cat([0x20], xonly, [0xac]), control = cat([0xc0], xonly);
+          const annex = cat([0x50], B.alloc(10, 1)), e = B.alloc(0);
+          const ms = cat([0x52, 0x21], k.pubkey, [0x21], a, [0x21], c, [0x53, 0xae]);
+          const csv = cat([0x02, 0x90, 0x00, 0xb2, 0x75, 0x21], k.pubkey, [0xac]);
+          const cltv = cat([0x03, 0, 0, 1, 0xb1, 0x75, 0x21], k.pubkey, [0xac]);
+          const pre = B.alloc(32, 6);
+          const htlc = cat([0x82, 0x01, 0x20, 0x88, 0xa8, 0x20], sha(pre), [0x88, 0x21], k.pubkey, [0xac]);
+          // 33 bytes starting 0x03: the same size and first byte as a public key
+          const keySized = cat([0x03, 0, 0, 1, 0xb1, 0x75, 0x82, 0x01, 0x20, 0x88, 0xa9, 0x14], h160(pre), [0x87]);
+          const make = (spk, scriptSig, wit) => {
+            const p = new btc.Psbt({ network: F.getSelectedNetwork() });
+            p.addInput({ hash: 'cd'.repeat(32), index: 0, sequence: 0xfffffffd, witnessUtxo: { script: spk, value: 100000n } });
+            p.addOutput({ address: k.address, value: 90000n });
+            if (scriptSig) p.updateInput(0, { finalScriptSig: scriptSig });
+            if (wit) p.updateInput(0, { finalScriptWitness: cat([wit.length], ...wit.map(i => cat([i.length], i))) });
+            return p;
+          };
+          const judge = p => [F.checkPsbtSighashes(p), F.checkFinalTxSighashes(p.extractTransaction(true).toHex(), p)];
+          const good = {
+            'P2WSH 2-of-3': make(wsh(ms), null, [e, der(1), der(1), ms]),
+            'P2WSH relative timelock': make(wsh(csv), null, [der(1), csv]),
+            'P2WSH absolute timelock': make(wsh(cltv), null, [der(1), cltv]),
+            'P2WSH hash lock': make(wsh(htlc), null, [der(1), pre, htlc]),
+            'P2WSH key-sized hash lock script': make(wsh(keySized), null, [pre, keySized]),
+            'P2SH 2-of-3': make(sh(ms), cat([0], push(der(1)), push(der(1)), push(ms))),
+            'P2SH timelock': make(sh(cltv), cat(push(der(1)), push(cltv))),
+            'P2SH hash lock': make(sh(htlc), cat(push(der(1)), push(pre), push(htlc))),
+            'P2SH-P2WSH 2-of-3': make(sh(wsh(ms)), push(wsh(ms)), [e, der(1), der(1), ms]),
+          };
+          const p2pkSig = der(0x81);  // each der() call signs another transaction
+          const lies = {
+            'key path + annex as P2WSH': make(wsh(annex), null, [schnorr(0x81), annex]),
+            'lone key-path signature as P2WSH': make(wsh(schnorr(0x81)), null, [schnorr(0x81)]),
+            'script path as P2WSH': make(wsh(control), null, [schnorr(0x81), leaf, control]),
+            'script path + annex as P2WSH': make(wsh(annex), null, [schnorr(0x81), leaf, control, annex]),
+            'P2PK signature as P2SH': make(sh(p2pkSig), push(p2pkSig)),
+          };
+          window.LIES = lies;
+          const map = o => Object.fromEntries(Object.entries(o).map(([n, p]) => [n, judge(p)]));
+          return { keySized: keySized.length, good: map(good), lies: map(lies),
+                   honest: judge(make(wsh(annex), null, [schnorr(1), annex])) };
+        }""")
+    test("setup: key-sized script is 33 bytes", r["keySized"] == 33)
+    for name, got in r["good"].items():
+        test(f"{name}: accepted when only the PSBT says so", got == [None, None], f"{got}")
+    test("claimed P2WSH hiding an ALL signature: nothing to reject", r["honest"] == [None, None], f"{r['honest']}")
+    for name, got in r["lies"].items():
+        test(f"{name}: 0x81 found in PSBT and transaction", all(g and "ANYONECANPAY" in g for g in got), f"{got}")
+        page.evaluate("(n) => { window._fn.resetAll(); T.upload(LIES[n]); }", name)
+        page.click(STEP2)
+        ready = page.evaluate("() => window._fn.psbtAccumulator.length === 1 && !window._fn.intentSnapshot")
+        click("#combinePsbt")
+        test(f"{name}: Combine rejects it without asking",
+             ready and "ANYONECANPAY" in text() and confirms() == [] and final_hex() is None, f"{dialogs}")
+
+    def foreign(edit=""):
+        """Rows K (WIF) and K2 (none) and a PSBT for them that was never made with Create; K2 has signed."""
+        page.evaluate(
+            """() => {
+              const F = window._fn, k = window.K = T.key('p2wpkh'), k2 = window.K2 = T.key('p2wpkh');
+              T.form([[k, true], [k2, false]]);
+              const p = window.P = F.createPsbtFromInputs(F.gatherInputs(), [{ address: T.dest, value: 190000 }], 0, '');
+              /*EDIT*/
+              if (p.data.inputs[1].witnessUtxo) T.sign(p, 1, k2, 1);
+              T.upload(p);
+              T.countSigning();
+            }""".replace("/*EDIT*/", edit))
+        page.click(STEP2)
+        return page.evaluate("() => !window._fn.intentSnapshot && !window._fn.isInputSigned(P.data.inputs[0])"
+                             " && window._fn.someUtxosHaveWif() && !window._fn.finalTxHex")
+
+    def combine(accept):
+        state["accept"] = accept
+        click("#combinePsbt")
+        state["accept"] = True
+        return page.evaluate("() => { T.stopCounting(); return T.signCalls; }")
+
+    ready = foreign()
+    calls = combine(False)
+    asked = (confirms() or [""])[0]
+    test("Combine without Create asks once, with destination, total in, total out and fee",
+         ready and len(confirms()) == 1 and f"{page.evaluate('() => T.dest')} = 190000 sats" in asked
+         and "Total in: 200000 sats" in asked and "Total out: 190000 sats" in asked and "Fee: 10000 sats" in asked
+         and "only what the uploaded PSBT says" not in asked, f"ready={ready} {dialogs}")
+    test("Cancel: no WIF signature, nothing finalized, upload kept",
+         calls == 0 and final_hex() is None and "Combine cancelled" in text() and not page.is_visible("#broadcastSection")
+         and page.evaluate("() => window._fn.psbtAccumulator.length") == 1, f"calls={calls} {dialogs}")
+    ready = foreign()
+    calls = combine(True)
+    test("Accept: asked only once, WIF signs once, finalized",
+         ready and len(dialogs) == 1 and calls == 1 and bool(final_hex()), f"calls={calls} {dialogs}")
+
+    def refused(name, ready, *says):
+        """The real Combine, accepting everything it asks: it must refuse before asking or signing."""
+        calls = combine(True)
+        test(name, ready and calls == 0 and confirms() == [] and len(dialogs) == 1 and final_hex() is None
+             and all(x in text() for x in says), f"ready={ready} calls={calls} {dialogs}")
+
+    def outpoint(key):
+        return page.evaluate("(k) => window[k].txid + ':0'", key)
+
+    for i, key in ((0, "K"), (1, "K2")):
+        ready = foreign(f"p.data.inputs[{i}].witnessUtxo.value = 195000n;")
+        refused(f"input {i}: the PSBT's amount disagrees with the page's: refused, nothing signed", ready,
+                f"input {i} ({outpoint(key)})", "100000 sats", "195000 sats")
+        ready = foreign(f"p.data.inputs[{i}].nonWitnessUtxo = [k, k2][{i}].prev.toBuffer();"
+                        f" p.data.inputs[{i}].witnessUtxo.value = 195000n;")
+        refused(f"input {i}: a previous transaction agreeing with the page does not excuse the claim", ready,
+                f"input {i} ({outpoint(key)})", "100000 sats", "195000 sats")
+    ready = foreign("p.data.inputs[0].nonWitnessUtxo = k.prev.toBuffer(); delete p.data.inputs[0].witnessUtxo;"
+                    " document.querySelectorAll('#utxoContainer [data-utxo] input')[2].value = '195000';")
+    refused("a previous transaction disagrees with the page's amount: refused", ready,
+            f"input 0 ({outpoint('K')})", "100000 sats", "195000 sats")
+    ready = foreign("p.data.inputs[0].witnessUtxo.script = T.key('p2wpkh').pay.output;")
+    refused("the PSBT's script disagrees with the page's: refused", ready, f"input 0 ({outpoint('K')})", "script",
+            page.evaluate("() => K.spk"))
+
+    # The disagreement may sit in the second upload only, or between two uploads
+    second = ("const q = F.createPsbtFromInputs(F.gatherInputs(), [{ address: T.dest, value: 190000 }], 0, '');"
+              " q.data.inputs[0].witnessUtxo.value = 195000n; T.upload(q); ")
+    ready = foreign()
+    page.evaluate("() => { const F = window._fn; T.stopCounting(); " + second + " T.countSigning(); }")
+    ready = ready and page.evaluate("() => window._fn.psbtAccumulator.length") == 2
+    refused("only the second upload disagrees with the page: refused", ready, "100000 sats", "195000 sats")
+    drop_k2 = "document.querySelectorAll('#utxoContainer .remove')[1].click(); T.addRow(T.key('p2wpkh'), false);"
+    for name, change in (("witnessUtxo", "q.data.inputs[1].witnessUtxo.value = 195000n;"),
+                         ("previous transaction", "q.data.inputs[1].nonWitnessUtxo = K2.prev.toBuffer();"
+                                                  " delete q.data.inputs[1].witnessUtxo;")):
+        first = "" if name == "witnessUtxo" else "p.data.inputs[1].witnessUtxo.value = 195000n;"
+        ready = foreign("window.Q = p.clone(); " + first + drop_k2)
+        page.evaluate("() => { const q = Q; " + change + " T.upload(q); }")
+        ready = ready and page.evaluate("() => window._fn.psbtAccumulator.length") == 2
+        refused(f"no row, two uploads disagree ({name}): refused", ready, f"input 1 ({outpoint('K2')})",
+                "100000 sats", "195000 sats")
+
+    # The same after a real Create, on the input the page's key would sign
+    def after_create(change):
+        page.evaluate("() => { window.K = T.key('p2sh-p2wpkh'); window.K2 = T.key('p2wpkh');"
+                      " T.form([[K, true], [K2, false]], 190000); }")
+        create()
+        ready = page.evaluate("(c) => { const p = T.created(); T.sign(p, 1, K2, 1); new Function('p', c)(p);"
+                              " T.upload(p); T.countSigning(); return !!window._fn.intentSnapshot; }", change)
+        page.click("#nextToSign")
+        return ready
+
+    ready = after_create("p.data.inputs[0].witnessUtxo.value = 195000n;")
+    refused("after Create: a returned PSBT with another amount is refused", ready,
+            f"input 0 ({outpoint('K')})", "100000 sats", "195000 sats")
+
+    # Agreeing or missing amounts are no disagreement
+    both = "p.data.inputs[0].nonWitnessUtxo = K.prev.toBuffer();"
+    ready = after_create(both)
+    calls = combine(True)
+    test("control, after Create: agreeing witnessUtxo and previous transaction: signed and finalized",
+         ready and calls == 1 and bool(final_hex()) and not dialogs, f"{calls} {dialogs}")
+    for name, change in (
+            ("both amounts present and equal", "p.data.inputs[0].nonWitnessUtxo = k.prev.toBuffer();"),
+            ("previous transaction only", "p.data.inputs[0].nonWitnessUtxo = k.prev.toBuffer(); delete p.data.inputs[0].witnessUtxo;"),
+            ("no amount on the page", "document.querySelectorAll('#utxoContainer [data-utxo] input')[2].value = '';")):
+        ready = foreign(change)
+        calls = combine(True)
+        test(f"control: {name}: accepted", ready and calls == 1 and bool(final_hex()) and len(dialogs) == 1,
+             f"ready={ready} {calls} {dialogs}")
+
+    # Create: a wrong typed amount next to the real previous transaction
+    page.evaluate("""() => { const k = window.K = T.key('p2sh-p2wpkh'); T.form([[k, true]], 90000);
+      window._fn.rawTxCache.set(k.txid, k.prev.toHex());
+      document.querySelectorAll('#utxoContainer [data-utxo] input')[2].value = '195000'; T.countSigning(); }""")
+    create()
+    calls = page.evaluate("() => { T.stopCounting(); return T.signCalls; }")
+    test("Create: the row's amount disagrees with the previous transaction: refused, not signed",
+         calls == 0 and final_hex() is None and "100000 sats" in text() and "195000 sats" in text(), f"{calls} {dialogs}")
+
+    # K2's row goes; an unrelated keyless row keeps the page in Combine mode
+    drop_row = "document.querySelectorAll('#utxoContainer .remove')[1].click(); T.addRow(T.key('p2wpkh'), false);"
+    foreign(drop_row)
+    calls = combine(False)
+    test("an amount known only from the PSBT is marked as such",
+         calls == 0 and "Fee: 10000 sats" in text() and "only what the uploaded PSBT says" in text(), text())
+    # A claim that contradicts the previous transaction is refused; the totals never use it either way
+    ready = foreign(drop_row + "p.data.inputs[1].nonWitnessUtxo = k2.prev.toBuffer(); p.data.inputs[1].witnessUtxo.value = 1n;")
+    totals = page.evaluate("() => window._fn.foreignPsbtTotals ? window._fn.foreignPsbtTotals(P) : ''")
+    test("a previous transaction in the PSBT gives the amount, not its claim",
+         "Fee: 10000 sats" in totals and "only what" not in totals, totals)
+    refused("no row: a claim that contradicts the previous transaction is refused", ready,
+            f"input 1 ({outpoint('K2')})", "100000 sats", " 1 sats")
+    foreign(drop_row + "p.data.inputs[1].nonWitnessUtxo = k2.prev.toBuffer(); delete p.data.inputs[1].witnessUtxo;")
+    calls = combine(False)
+    test("a previous transaction alone gives the amount in the question",
+         calls == 0 and "Fee: 10000 sats" in text() and "only what" not in text(), text())
+    foreign(drop_row + "delete p.data.inputs[1].witnessUtxo;")
+    calls = combine(False)
+    test("unknown input amount: the fee is said to be unknown",
+         calls == 0 and "Fee: unknown" in text() and "no amount for input 1" in text() and final_hex() is None, text())
+
+    # ----------------------------------------------------------
+    section("Signing J. A reset or network switch stops a running Create")
+    # ----------------------------------------------------------
+    def waiting(kind, count):
+        """Exactly `count` requests of this kind are waiting for their answer."""
+        for _ in range(60):
+            if len(state["held_" + kind]) >= count:
+                break
+            page.wait_for_timeout(50)
+        return len(state["held_" + kind]) == count
+
+    def answer(kind):
+        """Answers what is held; a previous transaction gets a 404, which Create tolerates."""
+        state["hold_" + kind] = False
+        while state["held_" + kind]:
+            rt = state["held_" + kind].pop(0)
+            rt.fulfill(status=200 if kind == "tip" else 404, content_type="text/plain",
+                       headers={"Access-Control-Allow-Origin": "*"}, body=str(state["tip"]))
+        page.wait_for_timeout(400)
+
+    def start_create(kind, wif):
+        """Click Create on a complete form and stop it at the `kind` request."""
+        page.select_option("#network", "testnet")
+        page.evaluate("(wif) => T.form([[T.key('p2wpkh'), wif]])", wif)
+        page.wait_for_timeout(200)
+        ok = page.evaluate("() => window._fn.tipHeight") == state["tip"]
+        if kind == "tip":
+            page.evaluate("() => { window._fn.tipHeight = null; }")  # makes Create ask for it
+        state["held_" + kind].clear()
+        state["hold_" + kind] = True
+        page.evaluate("() => T.countSigning()")
+        click("#createPsbt")
+        ok = ok and waiting(kind, 1) and rows() == 1 and wifs() == int(wif) and not dialogs
+        state["hold_" + kind] = False  # only Create's own request is held
+        return ok and nothing_made() == []
+
+    def nothing_made():
+        """Names of everything Create left behind."""
+        return page.evaluate("""() => {
+          const F = window._fn, shown = id => document.getElementById(id).offsetParent !== null;
+          const left = ['lastPsbt', 'finalPsbt', 'finalTxHex', 'createdForm', 'intentSnapshot'].filter(n => F[n]);
+          if (T.signCalls) left.push('signed with a WIF');
+          ['psbtResult', 'wifSignResult'].forEach(id => {
+            if (document.getElementById(id).style.display !== 'none') left.push(id);
+          });
+          if (!shown('cardCreate') || shown('cardBroadcast')) left.push('broadcast card');
+          return left;
+        }""")
+
+    test("setup: the hook exposes every Create result",
+         page.evaluate("() => ['lastPsbt', 'finalPsbt', 'finalTxHex', 'createdForm', 'intentSnapshot']"
+                       ".every(n => n in window._fn)"))
+    WHERE = {"tx": "previous transactions", "tip": "the chain height"}
+    for kind in ("tx", "tip"):
+        for wif in (True, False):
+            mode = "WIF" if wif else "keyless"
+            for name, leave in (("reset", reset), ("network switch", switch)):
+                ready = start_create(kind, wif)
+                test(f"setup {mode}, {name}: Create waits for {WHERE[kind]}", ready, f"{dialogs} {nothing_made()}")
+                leave()
+                page.wait_for_timeout(300)
+                left = rows()
+                # The user has started over: this must not be created or signed unasked
+                page.evaluate("""(wif) => {
+                  document.getElementById('outputContainer').innerHTML = '';
+                  T.addRow(T.key('p2wpkh'), wif);
+                  window._fn.addOutput(null, T.key('p2wpkh').address, 90000);
+                  document.querySelector('.tip-preset[data-pct="0"]').click();
+                  document.getElementById('feeRate').value = '1';
+                  window._fn.updateOutputPercentages();
+                }""", wif)
+                dialogs.clear()
+                answer(kind)
+                made = nothing_made()
+                test(f"{mode} Create waiting for {WHERE[kind]}, then {name}: nothing made, signed, shown or asked",
+                     left == 0 and rows() == 1 and made == [] and not dialogs, f"left={left} made={made} {dialogs}")
+                test("the Create button is ready for the new page",
+                     page.is_enabled("#createPsbt") and page.text_content("#createPsbt")
+                     == ("Create, Sign & Finalize" if wif else "Create PSBT"), page.text_content("#createPsbt"))
+            # Control: the same held answer without leaving the page
+            ready = start_create(kind, wif)
+            answer(kind)
+            made = nothing_made()
+            want = (["lastPsbt", "finalPsbt", "finalTxHex", "createdForm", "intentSnapshot", "signed with a WIF",
+                     "wifSignResult", "broadcast card"] if wif
+                    else ["lastPsbt", "createdForm", "intentSnapshot", "psbtResult"])
+            test(f"control: {mode} Create waiting for {WHERE[kind]}, no reset: completes",
+                 ready and made == want and not dialogs, f"{made} {dialogs}")
+
+    # A new page still empty: the old Create must not complain about its form
+    ready = start_create("tx", True)
+    reset()
+    dialogs.clear()
+    answer("tx")
+    test("Create waiting for previous transactions, then reset to an empty page: no alert",
+         ready and rows() == 0 and nothing_made() == [] and not dialogs, f"{nothing_made()} {dialogs}")
+
+    # Create does not take the status line from a running lookup
+    ready = start_lookup("address")
+    state["hold"] = False
+    page.evaluate("() => T.addRow(T.key('p2wpkh'), false)")
+    page.evaluate("() => { document.getElementById('feeRate').value = '1'; }")
+    state["hold_tx"] = True
+    page.click("#createPsbt")
+    ready = ready and waiting("tx", 1)
+    test("Create leaves a running lookup's status alone", ready and status().startswith("Fetching UTXOs"), status())
+    reset()
+    answer("tx")
+    release()
+    test("that lookup still reports its own cancellation", rows() == 0 and "Fetch cancelled" in status(), status())
+
+    # A file still being read when the page is reset belongs to the old page
+    for leave_page in (True, False):
+        page.evaluate("""() => { T.form([[T.key('p2wpkh'), false]]);
+          const real = File.prototype.arrayBuffer;
+          window.READS = 0;
+          File.prototype.arrayBuffer = function () { READS++; return new Promise(r => { window.READ = () => {
+            File.prototype.arrayBuffer = real; r(real.call(this)); }; }); }; }""")
+        page.click(STEP2)
+        page.set_input_files("#psbtFiles", {"name": "old.psbt", "mimeType": "application/octet-stream", "buffer": b"psbt\xff"})
+        ready = page.evaluate("() => READS === 1 && window._fn.psbtAccumulator.length === 0")
+        if leave_page:
+            reset()
+        page.evaluate("() => READ()")
+        page.wait_for_timeout(200)
+        n = page.evaluate("() => window._fn.psbtAccumulator.length")
+        if leave_page:
+            test("reset while a PSBT file is read: not added to the new page", ready and rows() == 0 and n == 0, f"{n}")
+        else:
+            test("control: the same slow file without a reset is added", ready and n == 1, f"{n}")
+
+    # ----------------------------------------------------------
+    section("Signing K. Cancelling the HD import dialog cancels the import")
+    # ----------------------------------------------------------
+    def dialog_open():
+        return page.is_visible("#hdImportOverlay")
+
+    def open_key(i):
+        page.fill("#fetchAddress", w[i]["tpub"])
+        page.click("#fetchUtxosBtn")
+        page.click(".hd-type-card >> nth=0")
+
+    def labels():
+        return page.locator(".utxo-source-label").count()
+
+    for button in ("#hdImportCancel", "#hdImportClose"):
+        ready = start_lookup("xpub") and dialog_open() and page.is_disabled("#hdImportGo")
+        test(f"setup {button}: import running in the open dialog", ready)
+        page.click(button)
+        test(f"{button}: closed and reported at once", not dialog_open()
+             and status().startswith("Import cancelled") and "Nothing was added." in status(), status())
+        release()
+        test(f"{button}: the late answer adds nothing", rows() == 0 and labels() == 0
+             and status().startswith("Import cancelled") and not dialog_open(), f"{rows()} {status()}")
+
+    # No further addresses are looked up
+    start_lookup("xpub")
+    page.click("#hdImportCancel")
+    release()
+    open_key(0)
+    page.check("#hdSelectPage")
+    page.click("#hdImportGo")
+    ready = held(5)
+    page.click("#hdImportCancel")
+    for _ in range(5):
+        release()
+    page.wait_for_timeout(400)
+    test("cancel during the first batch: the other addresses are never asked for",
+         ready and state["held"] == [] and rows() == 0, f"{ready} {len(state['held'])} {rows()}")
+
+    # Cancel while the previous transactions are fetched
+    ready = start_lookup("xpub")
+    state["hold_tx"] = True
+    release()
+    ready = ready and waiting("tx", 1) and dialog_open()
+    page.click("#hdImportCancel")
+    answer("tx")
+    test("cancel during the last step: still nothing added",
+         ready and rows() == 0 and labels() == 0 and status().startswith("Import cancelled"), f"{ready} {rows()} {status()}")
+
+    # Reopened for another key before the old answer arrives
+    ready = start_lookup("xpub")
+    page.click("#hdImportCancel")
+    open_key(1)
+    page.click("#hdAddrList input >> nth=0")
+    release()
+    test("reopened for another key: the old answer changes nothing", ready and rows() == 0 and dialog_open()
+         and status() == "" and page.is_enabled("#hdImportGo")
+         and page.text_content("#hdImportGo") == "Import 1 address", f"{rows()} {status()}")
+    page.click("#hdImportGo")
+    ready = held(1)
+    release()
+    test("the second key's import completes and closes the dialog itself", ready and rows() == 1 and not dialog_open()
+         and status().startswith("Imported 1 UTXO")
+         and page.get_attribute(".utxo-source-label", "data-xpub-source") == w[1]["tpub"], status())
+
+    # Controls: closing a dialog that is not importing says nothing new
+    before = status()
+    open_key(0)
+    page.click("#hdImportCancel")
+    test("cancel without an import: rows kept, no message", rows() == 1 and status() == "" and not dialog_open(),
+         f"{before} {status()}")
+    ready = start_lookup("xpub")
+    state["held"].pop()[1].fulfill(status=200, content_type="application/json", body="{}",
+                                   headers={"Access-Control-Allow-Origin": "*"})
+    page.wait_for_timeout(300)
+    kept = ready and dialog_open() and "Could not check: 0/0" in status() and page.is_enabled("#hdImportGo")
+    page.click("#hdImportCancel")
+    test("failed lookup keeps the dialog open; closing it then keeps the warning",
+         kept and not dialog_open() and "Could not check: 0/0" in status(), status())
+    state["hold"] = False
+
+    # ----------------------------------------------------------
+    section("Signing L. A late broadcast answer leaves the new page alone")
+    # ----------------------------------------------------------
+    OTHER = "cd" * 32  # some other transaction's id
+    LONG = "x" * 5000
+
+    def start_broadcast():
+        """Create, sign and broadcast a WIF sweep; stop at the POST. Returns (ready, txid)."""
+        page.select_option("#network", "testnet")
+        page.evaluate("() => T.form([[T.key('p2wpkh'), true]])")
+        click("#createPsbt")
+        until_signed()
+        sent = page.evaluate("() => window._fn.finalTxHex")
+        txid = page.evaluate("(h) => window._bitcoin.Transaction.fromHex(h).getId()", sent) if sent else ""
+        state["posts"].clear()
+        state["held_post"].clear()
+        state["hold_post"] = True
+        click("#broadcastTx")
+        ok = waiting("post", 1) and state["posts"] == [sent] and bool(sent)
+        state["hold_post"] = False
+        ok = ok and rows() == 1 and wifs() == 1 and not dialogs and result() == ""
+        return ok and page.evaluate("() => !!window._fn.intentSnapshot"), txid
+
+    def until_signed():
+        """Create finished; a fixed wait is too short on a busy machine. The checks report a miss."""
+        for _ in range(100):
+            if page.evaluate("() => !!window._fn.finalTxHex"):
+                return
+            page.wait_for_timeout(100)
+
+    def result():
+        return page.text_content("#broadcastResult")
+
+    def answer_post(how):
+        rt = state["held_post"].pop(0)
+        dialogs.clear()
+        if how is None:
+            rt.abort()
+        else:
+            rt.fulfill(status=how[0], content_type="text/plain", body=how[1] or txid_of(state["posts"][-1]),
+                       headers={"Access-Control-Allow-Origin": "*"})
+        for _ in range(100):  # the answer always ends in a dialog or a result
+            if dialogs or result():
+                break
+            page.wait_for_timeout(100)
+        page.wait_for_timeout(400)  # and anything it should not do as well
+
+    def page_state():
+        """What the user sees and holds: keys, results, card, button labels."""
+        return page.evaluate("""() => { const F = window._fn; return JSON.stringify({
+          wifs: [...document.querySelectorAll('#utxoContainer [data-utxo]')].map(r => F.getRowWif(r)),
+          rows: document.getElementById('utxoContainer').innerHTML,
+          intent: F.intentSnapshot, form: F.createdForm, tx: F.finalTxHex,
+          result: document.getElementById('broadcastResult').innerText,
+          button: document.getElementById('createPsbt').textContent,
+          card: document.getElementById('cardCreate').offsetParent !== null,
+        }, (k, v) => typeof v === 'bigint' ? String(v) : v); }""")
+
+    ANSWERS = (
+        ("success", (200, None), ("was broadcast",), ("REJECTED", "unknown")),
+        ("a 200 with another TXID", (200, OTHER), ("unknown", OTHER), ("was broadcast", "REJECTED")),
+        ("a long HTTP 400", (400, "reason " + LONG), ("REJECTED", "reason xxx"), ("was broadcast", "x" * 301)),
+        ("a long 200", (200, "reason " + LONG), ("unknown", "reason xxx"), ("was broadcast", "x" * 301)),
+        ("HTTP 400", (400, "min relay fee not met"), ("REJECTED", "HTTP 400", "min relay fee not met"),
+         ("was broadcast", "unknown")),
+        ("a 200 without a TXID", (200, "queued"), ("unknown", "queued"), ("was broadcast", "REJECTED")),
+        ("network failure", None, ("unknown", "Failed to fetch"), ("was broadcast", "REJECTED")),
+    )
+    for name, leave in (("reset", reset), ("network switch", switch)):
+        for what, how, says, never in ANSWERS:
+            ready, txid = start_broadcast()
+            test(f"setup {what}, {name}: signed transaction sent, answer pending", ready, f"{dialogs} {result()}")
+            leave()
+            left = rows()
+            # The user starts over with another key and gets as far as the Broadcast step
+            page.evaluate("""() => {
+              document.getElementById('outputContainer').innerHTML = '';
+              T.addRow(T.key('p2wpkh'), true);
+              window._fn.addOutput(null, T.key('p2wpkh').address, 90000);
+              document.querySelector('.tip-preset[data-pct="0"]').click();
+              document.getElementById('feeRate').value = '1';
+              window._fn.updateOutputPercentages();
+            }""")
+            click("#createPsbt")
+            until_signed()
+            before = page_state()
+            test(f"setup {what}, {name}: the new page has its own key, intent and transaction",
+                 left == 0 and rows() == 1 and wifs() == 1 and result() == "" and not dialogs
+                 and page.evaluate("() => !!window._fn.intentSnapshot && !!window._fn.finalTxHex"), f"{left} {dialogs}")
+            answer_post(how)
+            test(f"{what} after a {name}: the new page keeps its key, intent and empty result",
+                 wifs() == 1 and page_state() == before, f"wifs={wifs()} {result()}")
+            test(f"{what} after a {name}: the outcome is told once",
+                 [t for t, _ in dialogs] == ["alert"] and "before the page was reset" in text()
+                 and all(x in text() for x in says) and not any(x in text() for x in never), f"{dialogs}")
+            test(f"{what} after a {name}: starts with our transaction's id",
+                 txid and text().startswith(f"TXID:\n{txid}\n"), f"{dialogs}")
+
+    # Controls: the same held answers without leaving the page
+    for case in (str.lower, str.upper):
+        ready, txid = start_broadcast()
+        answer_post((200, case(txid)))
+        test(f"control: success without a reset ({case.__name__}case answer) shows our TXID and clears keys and intent",
+             ready and result() == "Broadcasted TXID:" + txid and rows() == 1 and wifs() == 0 and not dialogs
+             and not page.evaluate("() => window._fn.intentSnapshot"), f"{result()} {wifs()} {dialogs}")
+    ready, txid = start_broadcast()
+    answer_post((200, OTHER))
+    test("a 200 with another TXID, no reset: outcome unknown, keys and intent kept",
+         ready and "Broadcasted" not in result() and "unknown" in result() and txid in result() and wifs() == 1
+         and len(dialogs) == 1 and "unknown" in text() and txid in text()
+         and page.evaluate("() => !!window._fn.intentSnapshot && !!window._fn.finalTxHex"), f"{result()} {dialogs}")
+    ready, _ = start_broadcast()
+    answer_post((400, "min relay fee not met"))
+    test("control: HTTP 400 without a reset keeps the keys and shows the reason",
+         ready and "min relay fee not met" in result() and wifs() == 1 and len(dialogs) == 1
+         and text().startswith("Broadcast rejected by the node (HTTP 400)"), f"{result()} {dialogs}")
+    ready, _ = start_broadcast()
+    answer_post(None)
+    test("control: network failure without a reset keeps the keys",
+         ready and result() == "" and wifs() == 1 and text().startswith("Broadcast failed: "), f"{result()} {dialogs}")
+
+    # ----------------------------------------------------------
+    section("Signing M. Create uses the form as it is when its waits are over")
+    # ----------------------------------------------------------
+    for kind in ("tx", "tip"):
+        for wif in (True, False):
+            page.select_option("#network", "testnet")
+            page.evaluate("(wif) => { T.stopCounting(); T.signCalls = 0; window.K = T.key('p2wpkh'); T.form([[K, wif], [T.key('p2wpkh'), wif]], 190000); }", wif)
+            page.wait_for_timeout(200)
+            if kind == "tip":
+                page.evaluate("() => { window._fn.tipHeight = null; }")
+            state["held_" + kind].clear()
+            state["hold_" + kind] = True
+            click("#createPsbt")
+            ready = waiting(kind, 1 if kind == "tip" else 2) and rows() == 2 and nothing_made() == []
+            page.click("#utxoContainer .remove >> nth=1")
+            out_value.fill("80000")
+            answer(kind)
+            made = page.evaluate("""() => { const F = window._fn; if (!F.intentSnapshot) return null;
+              const i = F.intentSnapshot;
+              return [i.inputs.map(x => x.hash), i.outs.map(o => o.value), F.formChangedSinceCreate(), !!F.finalTxHex]; }""")
+            test(f"row removed and amount changed while waiting for {WHERE[kind]} (WIF: {wif}): the new form is created",
+                 ready and made == [[page.evaluate("() => K.txid")], [80000], False, wif] and not dialogs,
+                 f"ready={ready} {made} {dialogs}")
+
+    # A Create that fails leaves nothing behind, not even an earlier transaction
+    wrong_key = """() => { T.stopCounting(); T.signCalls = 0; const k = T.key('p2wpkh');
+      window._fn.addFetchedInput(k.txid, 0, 100000, k.spk, k.address, null, T.key('p2wpkh').kp.toWIF()); }"""
+    page.evaluate("() => T.form([])")
+    page.evaluate(wrong_key)
+    create()
+    test("Create that cannot sign keeps no PSBT, intent or form",
+         "Could not sign" in text() and nothing_made() == [], f"{nothing_made()} {dialogs}")
+    page.evaluate("() => T.form([[T.key('p2wpkh'), true]])")
+    create()
+    ready = bool(final_hex())
+    page.click("#backToCreate")
+    page.evaluate(wrong_key)
+    create()
+    test("a failed Create after a good one: the old transaction cannot be sent without its intent",
+         ready and "Could not sign" in text() and nothing_made() == [], f"{ready} {nothing_made()} {dialogs}")
+
+    # ----------------------------------------------------------
+    section("Signing N. A network event without a change cancels nothing")
+    # ----------------------------------------------------------
+    same = "() => document.getElementById('network').dispatchEvent(new Event('change'))"
+    ready = start_lookup("address")
+    page.evaluate(same)
+    release()
+    state["hold"] = False
+    test("same network announced again: the lookup completes", ready and rows() == 1 and "Added" in status(), status())
+    dialogs.clear()
+    page.evaluate(same)
+    test("same network announced again with rows: not asked, not cleared", rows() == 1 and not dialogs, f"{rows()} {dialogs}")
+    ready = start_create("tip", True)
+    page.evaluate(same)
+    answer("tip")
+    test("same network announced again: a running Create completes",
+         ready and bool(final_hex()) and not dialogs, f"{nothing_made()} {dialogs}")
+    dialogs.clear()
+    state["accept"] = False
+    if page.is_visible("#backToCreate"):
+        page.click("#backToCreate")
+    page.select_option("#network", "mainnet")
+    state["accept"] = True
+    test("declined switch: asked, network and rows kept", len(confirms()) == 1 and rows() == 1
+         and page.input_value("#network") == "testnet" and bool(final_hex()), f"{dialogs}")
+    page.context.close()
+
+    # The real page load: detectServer() announces its network after the user has begun
+    for early in (True, False):
+        ctx = browser.new_context()
+        load = ctx.new_page()
+        load.add_init_script("window.__TEST_MODE__ = true;")
+        health, lookups, asked = [], [], []
+        load.on("dialog", lambda d: (asked.append(d.message), d.accept()))
+
+        def load_route(rt, req):
+            if req.url.endswith("/api/health"):
+                health.append(rt)
+            elif req.url.endswith("/utxo"):
+                lookups.append(rt)
+            elif req.url.startswith(base.rsplit("/", 1)[0]):
+                rt.continue_()
+            else:
+                rt.abort()
+
+        load.route("**/*", load_route)
+        load.goto(base)
+        load.wait_for_function("() => window._fn")
+        if early:
+            load.select_option("#network", "testnet")
+        load.evaluate(SIGNING_HELPERS_JS)
+        load.fill("#fetchAddress", load.evaluate("() => T.key('p2wpkh').address"))
+        load.click("#fetchUtxosBtn")
+        load.wait_for_timeout(200)
+        ready = len(health) == 1 and len(lookups) == 1 and not load.evaluate("() => window._fn.networkDetected")
+        health[0].fulfill(status=404, body="")
+        load.wait_for_function("() => window._fn.networkDetected")
+        lookups[0].fulfill(status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"},
+                           body=json.dumps([{"txid": "e2" * 32, "vout": 0, "value": 100000}]))
+        load.wait_for_timeout(400)
+        n, said = load.locator("#utxoContainer [data-utxo]").count(), load.text_content("#fetchStatus")
+        ready = ready and load.input_value("#network") == "testnet" and not asked
+        if early:
+            test("detection confirms the network already chosen: the early lookup completes", ready and n == 1, f"{ready} {n} {said}")
+        else:
+            test("detection switches the network: the early lookup is cancelled",
+                 ready and n == 0 and "cancelled" in said, f"{ready} {n} {said}")
+        ctx.close()
 
 
 def main():
@@ -544,6 +2231,8 @@ def main():
                 and ("mempool" in readme)
                 and ("utxo" in readme or "address" in readme),
             )
+
+            signing_sections(browser, base)
 
             # ----------------------------------------------------------
             section("Donation / tip address: ByteApps mainnet destination")

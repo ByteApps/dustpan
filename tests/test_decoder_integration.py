@@ -55,7 +55,9 @@ def free_port():
         return s.getsockname()[1]
 
 
-class QuietHTTPServer(http.server.HTTPServer):
+class QuietHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
         if isinstance(exc, (BrokenPipeError, ConnectionResetError)):

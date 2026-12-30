@@ -3,9 +3,9 @@ Coldcard access for the test suites: prefer the headless simulator, fall
 back to a physical device.
 
 The simulator is the Coldcard firmware's own desktop build
-(https://github.com/Coldcard/firmware, unix/headless.py). It speaks the
-full ckcc USB protocol over /tmp/ckcc-simulator.sock, so `ckcc -x` drives
-it exactly like a device -- plus two extras a real device refuses:
+(https://github.com/Coldcard/firmware, `unix/simulator.py --headless`). It
+speaks the full ckcc USB protocol over a unix socket, so `ckcc -c <socket>`
+drives it exactly like a device -- plus two extras a real device refuses:
 
   - EXEC <python>  runs code inside the firmware (used to switch chains:
                    XRT for regtest, XTN for testnet4)
@@ -18,13 +18,26 @@ Selection:
                                   be launched from COLDCARD_FIRMWARE
   - COLDCARD_FIRMWARE          -> firmware checkout (default
                                   ~/projects/coldcard-firmware)
+  - COLDCARD_MODEL             -> mk4 (default), mk5 or q1, for a simulator
+                                  launched here
+
+A simulator launched here runs with --segregate: its own socket and a fresh
+work directory, so runs never share settings with, or steal the socket of, a
+simulator that is already open.
 """
 import os
+import socket
 import subprocess
+import sys
 import threading
 import time
 
-SIM_SOCKET = "/tmp/ckcc-simulator.sock"
+DEFAULT_SOCKET = "/tmp/ckcc-simulator.sock"
+SIM_SOCKET = DEFAULT_SOCKET  # repointed at the segregated socket when we launch one
+MODELS = ("mk4", "mk5", "q1")
+# ckcc's default 2048-byte blocks stall most uploads to the simulator (no
+# reply, so signing "times out"). Test transport only; real USB is unaffected.
+SIM_UPLOAD_BLOCK = 1024
 FIRMWARE_DIR = os.environ.get(
     "COLDCARD_FIRMWARE", os.path.expanduser("~/projects/coldcard-firmware"))
 
@@ -35,20 +48,41 @@ def physical_forced():
     return os.environ.get("COLDCARD_PHYSICAL") == "1"
 
 
+def _socket_live(path=None):
+    """True when something is listening. A killed simulator leaves its socket
+    file behind, so existence alone is not enough."""
+    path = path or SIM_SOCKET
+    if not os.path.exists(path):
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        s.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _simulator_built():
+    unix_dir = os.path.join(FIRMWARE_DIR, "unix")
+    return os.path.isfile(os.path.join(unix_dir, "simulator.py")) and \
+        os.path.exists(os.path.join(unix_dir, "coldcard-mpy"))
+
+
 def simulator_possible():
     if physical_forced():
         return False
-    return os.path.exists(SIM_SOCKET) or \
-        os.path.isfile(os.path.join(FIRMWARE_DIR, "unix", "headless.py"))
+    return _socket_live() or _simulator_built()
 
 
 def using_simulator():
-    return not physical_forced() and os.path.exists(SIM_SOCKET)
+    return not physical_forced() and _socket_live()
 
 
 def ckcc(*args):
     """argv for a ckcc invocation against the selected Coldcard."""
-    base = ["ckcc", "-x"] if using_simulator() else ["ckcc"]
+    base = ["ckcc", "-x", "-c", SIM_SOCKET] if using_simulator() else ["ckcc"]
     return base + [str(a) for a in args]
 
 
@@ -72,44 +106,78 @@ def set_chain(chain):
     return True
 
 
-def start_simulator(chain=None):
-    """Ensure a simulator is reachable; launch headless.py if needed.
-    Returns True when the simulator is in use (chain applied), False when
-    the physical device should be used instead."""
-    global _started_proc
+def _wait_until_answering(timeout=60):
+    """The socket exists before the firmware's USB task reads it. How long
+    that takes depends on the machine, so wait for a real reply."""
+    from ckcc.protocol import CCProtocolPacker
+    deadline = time.time() + timeout
+    while True:
+        try:
+            dev = _device()
+            try:
+                dev.send_recv(CCProtocolPacker.version(), timeout=3000)
+                return
+            finally:
+                dev.close()
+        except Exception as e:
+            if time.time() >= deadline:
+                stop_simulator()
+                raise RuntimeError(f"simulator never answered: {type(e).__name__}: {e}") from e
+            time.sleep(0.5)
+
+
+def start_simulator(chain=None, model=None):
+    """Ensure a simulator is reachable; launch one if needed. Returns True
+    when the simulator is in use (chain applied), False when the physical
+    device should be used instead.
+
+    model=None accepts whatever simulator is already running, else launches
+    COLDCARD_MODEL. An explicit model always launches its own simulator, so
+    the caller knows which device it tested."""
+    global _started_proc, SIM_SOCKET
     if physical_forced():
         return False
-    if not os.path.exists(SIM_SOCKET):
-        unix_dir = os.path.join(FIRMWARE_DIR, "unix")
-        if not os.path.isfile(os.path.join(unix_dir, "headless.py")):
+    if model is not None or not _socket_live():
+        model = model or os.environ.get("COLDCARD_MODEL", "mk4")
+        if model not in MODELS:
+            raise ValueError(f"unknown Coldcard model {model!r}; expected one of {MODELS}")
+        if not _simulator_built():
             return False
-        print(f"  Starting Coldcard simulator (headless) from {unix_dir}...")
+        stop_simulator()
+        unix_dir = os.path.join(FIRMWARE_DIR, "unix")
+        print(f"  Starting Coldcard {model} simulator (headless) from {unix_dir}...")
         _started_proc = subprocess.Popen(
-            ["python3", "headless.py"], cwd=unix_dir,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            [sys.executable, "simulator.py", "--headless", "--segregate", f"--{model}"],
+            cwd=unix_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True)
         # Never leak the simulator past the test run that launched it (a
         # pre-existing one is left alone: _started_proc stays None for it).
         import atexit
         atexit.register(stop_simulator)
+        SIM_SOCKET = f"/tmp/ckcc-simulator-{_started_proc.pid}.sock"
         for _ in range(60):
-            if os.path.exists(SIM_SOCKET):
+            if _socket_live():
                 break
+            if _started_proc.poll() is not None:
+                rc = _started_proc.returncode
+                stop_simulator()
+                raise RuntimeError(f"simulator exited at startup (rc={rc})")
             time.sleep(0.5)
         else:
+            stop_simulator()
             raise RuntimeError("simulator socket never appeared")
-        time.sleep(2)  # let USB task come up
+        _wait_until_answering()
     if chain:
         set_chain(chain)
     return True
 
 
 def stop_simulator():
-    """Stop the simulator ONLY if this run launched it. headless.py runs the
+    """Stop the simulator ONLY if this run launched it. simulator.py runs the
     firmware (coldcard-mpy) as a child in the same new session, so kill the
-    whole process group -- terminating just headless.py orphans the firmware
+    whole process group -- terminating just simulator.py orphans the firmware
     and leaks the socket."""
-    global _started_proc
+    global _started_proc, SIM_SOCKET
     if _started_proc is not None:
         import signal
         try:
@@ -124,10 +192,12 @@ def stop_simulator():
             except (ProcessLookupError, PermissionError):
                 _started_proc.kill()
         _started_proc = None
-        try:
-            os.unlink(SIM_SOCKET)
-        except OSError:
-            pass
+        if SIM_SOCKET != DEFAULT_SOCKET:
+            try:
+                os.unlink(SIM_SOCKET)
+            except OSError:
+                pass
+            SIM_SOCKET = DEFAULT_SOCKET
 
 
 class Approver:
@@ -254,7 +324,7 @@ def sign_psbt(psbt_in_path, psbt_out_path, timeout=300):
     dev = _device()
     try:
         with open(psbt_in_path, 'rb') as fd:
-            txn_len, sha = real_file_upload(fd, dev)
+            txn_len, sha = real_file_upload(fd, dev, blksize=SIM_UPLOAD_BLOCK)
         ok = dev.send_recv(CCProtocolPacker.sign_transaction(txn_len, sha, flags=0), timeout=None)
         assert ok is None, f"sign_transaction: {ok!r}"
         deadline = time.time() + timeout

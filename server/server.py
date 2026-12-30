@@ -35,6 +35,7 @@ Security (local test server only — production is static GitHub Pages):
 """
 
 import argparse
+import ipaddress
 import json
 import math
 import os
@@ -71,6 +72,8 @@ _STATIC_ALLOW_EXACT = frozenset({
     "LICENSE",
     "README.md",
     "favicon.ico",
+    "tools/qr-scanner.html",
+    "tools/qr-scanner.js",
 })
 _STATIC_ALLOW_PREFIXES = (
     "assets/",
@@ -87,38 +90,75 @@ _STATIC_DENY_NAMES = frozenset({
 })
 
 
-def _cors_origin_for_request(handler):
-    """Return an Access-Control-Allow-Origin value, never '*'."""
-    origin = (handler.headers.get("Origin") or "").strip()
-    if origin:
-        try:
-            u = urlparse(origin)
-        except Exception:
-            u = None
-        if u and u.scheme in ("http", "https") and u.hostname in ("127.0.0.1", "localhost"):
-            return origin
-    return f"http://{_bind_host}:{_listen_port}"
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+_HOSTPORT_RE = re.compile(
+    r"(?:\[(?P<v6>[0-9A-Fa-f:.]+)\]|(?P<name>[^\[\]:/?#@\s]+))(?::(?P<port>[0-9]{1,5}))?")
 
 
-def _origin_is_local(origin: str) -> bool:
-    if not origin:
-        return True  # same-origin / non-browser clients omit Origin
+def _split_hostport(value):
+    """'host[:port]' or '[v6][:port]' -> (host, port), else None. A missing
+    port is 80; IPv6 is returned unbracketed, in canonical form."""
+    m = _HOSTPORT_RE.fullmatch(value)
+    if not m:
+        return None
+    port = int(m["port"]) if m["port"] else 80
+    if m["v6"] is None:
+        return m["name"].lower(), port
     try:
-        u = urlparse(origin)
-    except Exception:
+        return ipaddress.IPv6Address(m["v6"]).compressed, port
+    except ValueError:
+        return None
+
+
+def _is_ip_literal(host):
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
         return False
-    return bool(u.scheme in ("http", "https") and u.hostname in ("127.0.0.1", "localhost"))
+    return True
+
+
+def _is_lan():
+    return _bind_host not in _LOOPBACK_HOSTS
+
+
+def _request_host(handler):
+    """The (host, port) named by the Host header if it is acceptable, else
+    None. Loopback names always are; --lan also accepts IP literals. Other DNS
+    names never are: a rebinding page reaches us under its own name."""
+    parsed = _split_hostport((handler.headers.get("Host") or "").strip())
+    if not parsed:
+        return None
+    host = parsed[0]
+    if host in _LOOPBACK_HOSTS or (_is_lan() and _is_ip_literal(host)):
+        return parsed
+    return None
 
 
 def _host_header_ok(handler) -> bool:
-    """When bound to loopback, reject unexpected Host headers."""
-    if _bind_host not in ("127.0.0.1", "localhost", "::1"):
-        return True
-    host = (handler.headers.get("Host") or "").strip().lower()
-    if not host:
+    return _request_host(handler) is not None
+
+
+def _origin_allowed(handler, origin: str) -> bool:
+    """Loopback origins, plus (--lan only) exactly the page's own origin:
+    http, with the same host and port as the Host header. "null" fails."""
+    scheme, sep, rest = origin.partition("://")
+    if not sep or scheme not in ("http", "https"):
         return False
-    hostname = host.split(":")[0]
-    return hostname in ("127.0.0.1", "localhost", "[::1]", "::1")
+    parsed = _split_hostport(rest)
+    if not parsed:
+        return False
+    if parsed[0] in _LOOPBACK_HOSTS:
+        return True
+    return _is_lan() and scheme == "http" and parsed == _request_host(handler)
+
+
+def _cors_origin_for_request(handler):
+    """Return an Access-Control-Allow-Origin value, never '*'."""
+    origin = (handler.headers.get("Origin") or "").strip()
+    if origin and _origin_allowed(handler, origin):
+        return origin
+    return f"http://127.0.0.1:{_listen_port}"
 
 
 def _static_path_allowed(url_path):
@@ -475,14 +515,40 @@ def _reshape_scantxoutset(result):
     return utxos
 
 
+# bitcoind runs one scantxoutset at a time and fails any other with "Scan
+# already in progress", so this server's own lookups queue on a lock. If some
+# OTHER client of the node holds the scan, retry for a bounded time.
+_scan_lock = threading.Lock()
+SCAN_BUSY_TIMEOUT = 60         # seconds
+SCAN_BUSY_RETRY_INTERVAL = 0.5  # seconds
+
+
+def _scan_utxos(node, address, **cli_kwargs):
+    """scantxoutset for one address. Call with _scan_lock held."""
+    deadline = time.monotonic() + SCAN_BUSY_TIMEOUT
+    while True:
+        try:
+            return _reshape_scantxoutset(node._cli_json(
+                "scantxoutset", "start", json.dumps([f"addr({address})"]),
+                **cli_kwargs))
+        except RuntimeError as e:
+            if "Scan already in progress" not in str(e):
+                raise
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "The node is busy with another client's scantxoutset "
+                    f"scan (waited {SCAN_BUSY_TIMEOUT}s). Try again when it "
+                    "has finished.") from e
+        time.sleep(SCAN_BUSY_RETRY_INTERVAL)
+
+
 def _fetch_utxos_regtest(address):
     """Fetch UTXOs from the spawned regtest node using scantxoutset."""
     node = _regtest_node
     if not node:
         raise RuntimeError("No regtest node available")
-    result = node._cli_json("scantxoutset", "start",
-                            json.dumps([f"addr({address})"]))
-    return _reshape_scantxoutset(result)
+    with _scan_lock:
+        return _scan_utxos(node, address)
 
 
 def _get_raw_tx_regtest(txid):
@@ -521,23 +587,32 @@ _utxo_cache = {}  # address -> (fetched_at, utxos)
 _utxo_cache_lock = threading.Lock()
 
 
+def _cached_utxos(address):
+    with _utxo_cache_lock:
+        cached = _utxo_cache.get(address)
+    if cached and time.time() - cached[0] < _UTXO_CACHE_TTL:
+        return cached[1]
+    return None
+
+
 def _fetch_utxos_connect(address):
     """Fetch UTXOs from the bridged node using scantxoutset, cached for
     _UTXO_CACHE_TTL seconds per address."""
     node = _connect_node
     if not node:
         raise RuntimeError("Not connected to a node")
-    now = time.time()
-    with _utxo_cache_lock:
-        cached = _utxo_cache.get(address)
-        if cached and now - cached[0] < _UTXO_CACHE_TTL:
-            return cached[1]
-    result = node._cli_json("scantxoutset", "start",
-                            json.dumps([f"addr({address})"]),
-                            timeout=CONNECT_SCAN_TIMEOUT)
-    utxos = _reshape_scantxoutset(result)
-    with _utxo_cache_lock:
-        _utxo_cache[address] = (now, utxos)
+    cached = _cached_utxos(address)
+    if cached is not None:
+        return cached
+    with _scan_lock:
+        # A duplicate request may have scanned while this one was queued.
+        cached = _cached_utxos(address)
+        if cached is not None:
+            return cached
+        # The timeout covers the scan only, not the wait for the lock.
+        utxos = _scan_utxos(node, address, timeout=CONNECT_SCAN_TIMEOUT)
+        with _utxo_cache_lock:
+            _utxo_cache[address] = (time.time(), utxos)
     return utxos
 
 
@@ -613,7 +688,7 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
             self.send_error(400, "Invalid Host")
             return
         origin = (self.headers.get("Origin") or "").strip()
-        if origin and not _origin_is_local(origin):
+        if origin and not _origin_allowed(self, origin):
             self.send_error(403, "Foreign origin")
             return
         self.send_response(204)
@@ -674,7 +749,7 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
             self._send_json({"error": "Invalid Host"}, 400)
             return
         origin = (self.headers.get("Origin") or "").strip()
-        if origin and not _origin_is_local(origin):
+        if origin and not _origin_allowed(self, origin):
             self._send_json({"error": "Foreign origin"}, 403)
             return
         parsed = urlparse(self.path)
@@ -981,23 +1056,25 @@ if __name__ == "__main__":
                              "secret is not on argv")
     parser.add_argument("--lan", action="store_true",
                         help="bind 0.0.0.0 instead of 127.0.0.1 (exposes the "
-                             "server on all interfaces; default is localhost-only)")
+                             "server on all interfaces; default is localhost-only). "
+                             "Open it by IP address: other host names are refused")
     args = parser.parse_args()
-
-    # Prefer env over argv for the RPC password (process-list hygiene).
-    rpcpassword = args.rpcpassword
-    if not rpcpassword:
-        rpcpassword = (os.environ.get("DUSTPAN_RPCPASSWORD")
-                       or os.environ.get("BITCOIN_RPC_PASSWORD")
-                       or None)
-    rpcuser = args.rpcuser or os.environ.get("DUSTPAN_RPCUSER") or os.environ.get("BITCOIN_RPC_USER")
 
     if args.regtest and args.connect is not None:
         parser.error("--regtest and --connect are mutually exclusive")
-    if args.connect is None and (args.chain or args.rpccookie or args.rpcuser or args.rpcpassword
-                                 or os.environ.get("DUSTPAN_RPCPASSWORD")
-                                 or os.environ.get("BITCOIN_RPC_PASSWORD")):
+    if args.connect is None and (args.chain or args.rpccookie
+                                 or args.rpcuser or args.rpcpassword):
         parser.error("--chain/--rpccookie/--rpcuser/--rpcpassword require --connect")
+
+    # Credential env vars are read for --connect only (they are often exported
+    # for other tools), and not when --rpccookie picks cookie auth. Prefer env
+    # over argv for the password (process-list hygiene); flags beat env.
+    rpcuser, rpcpassword = args.rpcuser, args.rpcpassword
+    if args.connect is not None and not args.rpccookie:
+        rpcuser = (rpcuser or os.environ.get("DUSTPAN_RPCUSER")
+                   or os.environ.get("BITCOIN_RPC_USER") or None)
+        rpcpassword = (rpcpassword or os.environ.get("DUSTPAN_RPCPASSWORD")
+                       or os.environ.get("BITCOIN_RPC_PASSWORD") or None)
     if bool(rpcuser) != bool(rpcpassword):
         parser.error("--rpcuser and --rpcpassword (or DUSTPAN_RPCUSER / "
                      "DUSTPAN_RPCPASSWORD) must be given together; prefer "

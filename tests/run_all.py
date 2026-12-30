@@ -115,6 +115,11 @@ def build_plan(args):
         comparison_skip = f"node-env.sh not found at {NODE_ENV}"
     cc_skip = None if has_simulator() else \
         "no Coldcard simulator (set COLDCARD_FIRMWARE) and COLDCARD_PHYSICAL not set"
+    t4_only_skip = None  # needs no simulator
+    if not has_testnet4_creds():
+        t4_only_skip = "TESTNET4_WIF / TESTNET4_ADDRESS not set"
+    elif not args.testnet4:
+        t4_only_skip = "broadcasts on real testnet4; enable with --testnet4"
     t4_skip = cc_skip
     if t4_skip is None and not has_testnet4_creds():
         t4_skip = "TESTNET4_WIF / TESTNET4_ADDRESS not set"
@@ -158,8 +163,12 @@ def build_plan(args):
         "cc-sim": Suite("cc-sim", [py, t("test_coldcard_simulation.py")], timeout=900),
         "cc-regtest": Suite("cc-regtest", [py, t("_test_coldcard_regtest.py")],
                             skip_reason=cc_skip, timeout=900),
+        "cc-mixed": Suite("cc-mixed", [py, t("_test_coldcard_mixed_sources.py")],
+                          skip_reason=cc_skip, timeout=1200),
         "cc-testnet4": Suite("cc-testnet4", [py, t("_test_coldcard_testnet4.py")],
                              skip_reason=t4_skip, timeout=1200),
+        "testnet4": Suite("testnet4", [py, t("test_testnet4_e2e.py")],
+                          skip_reason=t4_only_skip, timeout=1200),
         "cc-website": Suite("cc-website", [py, t("_test_coldcard_website_e2e.py")],
                             skip_reason=t4_skip, timeout=1800),
     }
@@ -173,6 +182,8 @@ def build_plan(args):
         ("local bitcoind", ["connect"]),
         ("local bitcoind", ["cc-sim"]),
         ("Coldcard simulator, sequential", ["cc-regtest"]),
+        ("Coldcard simulator, sequential", ["cc-mixed"]),
+        ("real testnet4", ["testnet4"]),
         ("Coldcard simulator + real testnet4, sequential", ["cc-testnet4"]),
         ("Coldcard simulator + real testnet4, sequential", ["cc-website"]),
     ]

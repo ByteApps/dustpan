@@ -23,6 +23,7 @@ import urllib.parse
 from playwright.sync_api import sync_playwright
 
 from _suite_exit import finish as suite_finish
+from _txid import txid_of
 
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_TEST_DIR)
@@ -37,7 +38,7 @@ TESTNET_P2WPKH = "tb1qczxmfezt4ucp6lwyyh2cu7e63cj20z3mja9lka"
 # ByteApps custom-domain Pages (same layout as riff.byteapps.com).
 PROD_HOST = "dustpan.byteapps.com"
 PROD_ORIGIN = f"https://{PROD_HOST}"
-PINNED_DECODER = "e249cdf5d588f264efec4b9edd50672ca76358ca"
+PINNED_DECODER = "44575fa52ea1bc93a9054c0861febfa8af03dc0f"
 
 # Old ObjSal Pages / repo locations that must not remain in Dustpan sources.
 FORBIDDEN_URL_SNIPPETS = (
@@ -76,7 +77,9 @@ def read_text(rel):
     return open(os.path.join(_ROOT, rel), encoding="utf-8").read()
 
 
-class QuietHTTPServer(http.server.HTTPServer):
+class QuietHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
         if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
@@ -146,7 +149,7 @@ def install_api_mocks(page):
             route.fulfill(status=404, body="not found")
             return
         if url.rstrip("/").endswith("/tx") and route.request.method == "POST":
-            route.fulfill(status=200, content_type="text/plain", body="bb" * 32)
+            route.fulfill(status=200, content_type="text/plain", body=txid_of(route.request.post_data))
             return
         route.continue_()
 
@@ -434,7 +437,7 @@ def main():
             )
             test(
                 "mocked broadcast reports a TXID",
-                "Broadcasted TXID" in broadcast_txt or len(broadcast_txt) >= 64,
+                broadcast_txt.startswith("Broadcasted TXID"),
                 f"got {broadcast_txt[:120]!r}",
             )
 
