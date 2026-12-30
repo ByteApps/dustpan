@@ -80,12 +80,12 @@ SIGNING_HELPERS_JS = r"""() => {
   let n = 1;
   T.key = (type) => {
     const net = F.getSelectedNetwork();
-    const kp = window._ECPair.makeRandom({ network: net });
+    const kp = window._ECPair.makeRandom({ network: net, compressed: type !== 'p2pkh uncompressed' });
     const pubkey = B.from(kp.publicKey);
-    const wpkh = btc.payments.p2wpkh({ pubkey, network: net });
+    const wpkh = pubkey.length === 33 ? btc.payments.p2wpkh({ pubkey, network: net }) : null;
     const pay = type === 'p2wpkh' ? wpkh
       : type === 'p2sh-p2wpkh' ? btc.payments.p2sh({ redeem: wpkh, network: net })
-      : type === 'p2pkh' ? btc.payments.p2pkh({ pubkey, network: net })
+      : type.startsWith('p2pkh') ? btc.payments.p2pkh({ pubkey, network: net })
       : btc.payments.p2tr({ internalPubkey: F.toXOnly(pubkey), network: net });
     const prev = new btc.Transaction();
     prev.version = 2;
@@ -155,7 +155,7 @@ def signing_sections(browser, base):
     """Output metadata, sighash policy, HD origin registry, form edits (A-D)."""
     state = {"tip": 900000, "accept": True, "posts": [], "utxos": {}, "hold": False, "held": [],
              "hold_tx": False, "held_tx": [], "hold_tip": False, "held_tip": [],
-             "hold_post": False, "held_post": []}
+             "hold_post": False, "held_post": [], "txs": {}, "tx_asked": []}
     dialogs: list[tuple[str, str]] = []
     page = browser.new_context().new_page()
     page.add_init_script("window.__TEST_MODE__ = true;")
@@ -180,6 +180,12 @@ def signing_sections(browser, base):
                 state["held_tip"].append(rt)
                 return None
             return rt.fulfill(status=200, content_type="text/plain", body=str(state["tip"]))
+        if "/tx/" in url and url.endswith("/hex"):
+            txid = url.split("/tx/")[1].split("/")[0]
+            state["tx_asked"].append(txid)
+            if txid in state["txs"]:
+                return rt.fulfill(status=200, content_type="text/plain", body=state["txs"][txid],
+                                  headers={"Access-Control-Allow-Origin": "*"})
         if state["hold_tx"] and "/tx/" in url and url.endswith("/hex"):
             state["held_tx"].append(rt)
             return None
@@ -335,7 +341,7 @@ def signing_sections(browser, base):
         if allowed:
             ok = all(r[p] is None for p in places)
         else:
-            ok = all(r[p] and f"input 0 ({r['outpoint']})" in r[p] and FLAGS[r["t"]] in r[p]
+            ok = all(r[p] and f"Input #1 ({r['outpoint']})" in r[p] and FLAGS[r["t"]] in r[p]
                      and "does not lock in the whole transaction" in r[p]
                      and "Sign again with the default sighash (ALL)" in r[p] for p in places)
         test(f"{r['type']} 0x{r['t']:02x}: {'accepted' if allowed else 'rejected and named'} in PSBT, final PSBT, raw tx",
@@ -440,7 +446,7 @@ def signing_sections(browser, base):
         click("#combinePsbt")
         outpoint = page.evaluate("() => K.txid + ':0'")
         test(f"Combine rejects externally signed 0x{flag:02x}",
-             name in text() and outpoint in text() and "input 0" in text() and final_hex() is None, text())
+             name in text() and outpoint in text() and "Input #1 (" in text() and final_hex() is None, text())
 
     # Good signatures go all the way: ECDSA ALL and Taproot DEFAULT.
     for kind, flag in (("p2wpkh", 0x01), ("p2tr", 0x00)):
@@ -487,7 +493,7 @@ def signing_sections(browser, base):
                  f"calls={calls} {text()}")
         else:
             test("mixed sweep: rejected before any WIF signing",
-                 calls == 0 and "input 1" in text() and "ANYONECANPAY" in text() and final_hex() is None,
+                 calls == 0 and "Input #2 (" in text() and "ANYONECANPAY" in text() and final_hex() is None,
                  f"calls={calls} {text()}")
 
     # Raw transaction by QR, with and without a session intent
@@ -1220,17 +1226,17 @@ def signing_sections(browser, base):
     for i, key in ((0, "K"), (1, "K2")):
         ready = foreign(f"p.data.inputs[{i}].witnessUtxo.value = 195000n;")
         refused(f"input {i}: the PSBT's amount disagrees with the page's: refused, nothing signed", ready,
-                f"input {i} ({outpoint(key)})", "100000 sats", "195000 sats")
+                f"Input #{i + 1} ({outpoint(key)})", "100000 sats", "195000 sats")
         ready = foreign(f"p.data.inputs[{i}].nonWitnessUtxo = [k, k2][{i}].prev.toBuffer();"
                         f" p.data.inputs[{i}].witnessUtxo.value = 195000n;")
         refused(f"input {i}: a previous transaction agreeing with the page does not excuse the claim", ready,
-                f"input {i} ({outpoint(key)})", "100000 sats", "195000 sats")
+                f"Input #{i + 1} ({outpoint(key)})", "100000 sats", "195000 sats")
     ready = foreign("p.data.inputs[0].nonWitnessUtxo = k.prev.toBuffer(); delete p.data.inputs[0].witnessUtxo;"
                     " document.querySelectorAll('#utxoContainer [data-utxo] input')[2].value = '195000';")
     refused("a previous transaction disagrees with the page's amount: refused", ready,
-            f"input 0 ({outpoint('K')})", "100000 sats", "195000 sats")
+            f"Input #1 ({outpoint('K')})", "100000 sats", "195000 sats")
     ready = foreign("p.data.inputs[0].witnessUtxo.script = T.key('p2wpkh').pay.output;")
-    refused("the PSBT's script disagrees with the page's: refused", ready, f"input 0 ({outpoint('K')})", "script",
+    refused("the PSBT's script disagrees with the page's: refused", ready, f"Input #1 ({outpoint('K')})", "script",
             page.evaluate("() => K.spk"))
 
     # The disagreement may sit in the second upload only, or between two uploads
@@ -1248,7 +1254,7 @@ def signing_sections(browser, base):
         ready = foreign("window.Q = p.clone(); " + first + drop_k2)
         page.evaluate("() => { const q = Q; " + change + " T.upload(q); }")
         ready = ready and page.evaluate("() => window._fn.psbtAccumulator.length") == 2
-        refused(f"no row, two uploads disagree ({name}): refused", ready, f"input 1 ({outpoint('K2')})",
+        refused(f"no row, two uploads disagree ({name}): refused", ready, f"Input #2 ({outpoint('K2')})",
                 "100000 sats", "195000 sats")
 
     # The same after a real Create, on the input the page's key would sign
@@ -1263,7 +1269,7 @@ def signing_sections(browser, base):
 
     ready = after_create("p.data.inputs[0].witnessUtxo.value = 195000n;")
     refused("after Create: a returned PSBT with another amount is refused", ready,
-            f"input 0 ({outpoint('K')})", "100000 sats", "195000 sats")
+            f"Input #1 ({outpoint('K')})", "100000 sats", "195000 sats")
 
     # Agreeing or missing amounts are no disagreement
     both = "p.data.inputs[0].nonWitnessUtxo = K.prev.toBuffer();"
@@ -1301,7 +1307,7 @@ def signing_sections(browser, base):
     test("a previous transaction in the PSBT gives the amount, not its claim",
          "Fee: 10000 sats" in totals and "only what" not in totals, totals)
     refused("no row: a claim that contradicts the previous transaction is refused", ready,
-            f"input 1 ({outpoint('K2')})", "100000 sats", " 1 sats")
+            f"Input #2 ({outpoint('K2')})", "100000 sats", " 1 sats")
     foreign(drop_row + "p.data.inputs[1].nonWitnessUtxo = k2.prev.toBuffer(); delete p.data.inputs[1].witnessUtxo;")
     calls = combine(False)
     test("a previous transaction alone gives the amount in the question",
@@ -1309,7 +1315,7 @@ def signing_sections(browser, base):
     foreign(drop_row + "delete p.data.inputs[1].witnessUtxo;")
     calls = combine(False)
     test("unknown input amount: the fee is said to be unknown",
-         calls == 0 and "Fee: unknown" in text() and "no amount for input 1" in text() and final_hex() is None, text())
+         calls == 0 and "Fee: unknown" in text() and "no amount for input #2)" in text() and final_hex() is None, text())
 
     # ----------------------------------------------------------
     section("Signing J. A reset or network switch stops a running Create")
@@ -1603,7 +1609,7 @@ def signing_sections(browser, base):
               T.addRow(T.key('p2wpkh'), true);
               window._fn.addOutput(null, T.key('p2wpkh').address, 90000);
               document.querySelector('.tip-preset[data-pct="0"]').click();
-              document.getElementById('feeRate').value = '700';
+              document.getElementById('feeRate').value = '90';
               window._fn.updateOutputPercentages();
             }""")
             click("#createPsbt")
@@ -1684,6 +1690,197 @@ def signing_sections(browser, base):
     create()
     test("a failed Create after a good one: the old transaction cannot be sent without its intent",
          ready and "Could not sign" in text() and nothing_made() == [], f"{ready} {nothing_made()} {dialogs}")
+
+    # ----------------------------------------------------------
+    section("Signing O. A row that contradicts its previous transaction is refused")
+    # ----------------------------------------------------------
+    def edited(kind, wif, edit, known=True):
+        """The real Create with one row whose previous transaction the backend knows (or not)."""
+        page.select_option("#network", "testnet")
+        txid, raw = page.evaluate("""([kind, wif, edit]) => {
+          const k = window.K = T.key(kind);
+          T.form([[k, wif]]);
+          const f = document.querySelectorAll('#utxoContainer [data-utxo] input');
+          const typed = edit[1] === 'other script' ? T.key(kind).spk : edit[1] === 'uppercase' ? k.txid.toUpperCase() : edit[1];
+          if (edit[0] !== null) f[edit[0]].value = typed.replace('TXID', k.txid).replace('CUT', k.txid.slice(1));
+          if (edit[2]) f[2].value = edit[2];
+          document.getElementById('feeRate').value = '90';
+          T.countSigning();
+          T.built = 0;
+          const proto = window._bitcoin.Psbt.prototype, real = T.realAdd = T.realAdd || proto.addInput;
+          proto.addInput = function (...a) { T.built++; return real.apply(this, a); };
+          return [k.txid, k.prev.toHex()];
+        }""", [kind, wif, edit])
+        state["txs"] = {txid: raw} if known else {}
+        state["tx_asked"].clear()
+        page.wait_for_timeout(50)
+        create()
+        for _ in range(50):
+            if dialogs or page.evaluate("() => T.built") > 0:
+                break
+            page.wait_for_timeout(100)
+        page.wait_for_timeout(100)
+        calls, built = page.evaluate("""() => { T.stopCounting(); window._bitcoin.Psbt.prototype.addInput = T.realAdd;
+          return [T.signCalls, T.built]; }""")
+        return txid, calls, built
+
+    for kind in ("p2wpkh", "p2tr", "p2sh-p2wpkh", "p2pkh"):
+        for wif in (True, False):
+            for what, edit, says in (
+                    ("a higher amount", [2, "195000"], ("the amount is 195000 sats according to this page",
+                                                        "100000 sats according to the previous transaction")),
+                    ("a lower amount", [2, "95000"], ("the amount is 95000 sats according to this page",)),
+                    ("another script", [3, "other script"], ("the script is", "according to the previous transaction")),
+                    ("an output index that does not exist", [1, "1"], ("the previous transaction has no output 1",))):
+                txid, calls, built = edited(kind, wif, edit)
+                vout = edit[1] if edit[0] == 1 else "0"
+                test(f"Create, {kind} (WIF: {wif}), {what}: refused, nothing built or signed",
+                     calls == 0 and built == 0 and nothing_made() == [] and [t for t, _ in dialogs] == ["alert"]
+                     and f"Input #1 ({txid}:{vout})" in text() and "Nothing was signed" in text()
+                     and all(x in text() for x in says) and state["tx_asked"] == [txid], f"{calls} {built} {dialogs}")
+        _, calls, built = edited(kind, True, [None, None])
+        test(f"control: {kind}, true row: created and signed", calls == 1 and built == 1 and not dialogs and bool(final_hex()),
+             f"{calls} {built} {dialogs}")
+    for kind in ("p2wpkh", "p2tr"):
+        _, calls, built = edited(kind, True, [2, "95000"], known=False)
+        test(f"control: {kind}, previous transaction not available: Create goes on", calls == 1 and built == 1
+             and not dialogs and bool(final_hex()), f"{calls} {built} {dialogs}")
+
+    # Junk after a txid would skip that comparison, yet be signed; an index like 0e1 would be misread
+    BAD_TXID = "Input #1: the txid must be exactly 64 characters, 0-9 and a-f, with nothing after it."
+    BAD_VOUT = "Input #1: the output index (vout) must be a whole number from 0 to 4294967295, digits only."
+    for field, says, values in (
+            (0, BAD_TXID, ("TXIDzz", "TXID\u200b", "\u200bTXID", "TXID:0", "TXID 0", "TXIDab", "0xTXID", "CUT", "zCUT", "")),
+            (1, BAD_VOUT, ("0zz", "0\u200b", "0:0", "0 1", "0.5", "0x0", "0e1", "-0", "-1", "+0", "4294967296", "99999999999999999999", ""))):
+        for value in values:
+            for wif in (True, False):
+                _, calls, built = edited("p2wpkh", wif, [field, value, "195000"])
+                test(f"Create, {'vout' if field else 'txid'} {ascii(value)} (WIF: {wif}): refused, nothing asked, built or signed",
+                     dialogs == [("alert", says)] and calls == 0 and built == 0 and nothing_made() == []
+                     and state["tx_asked"] == [], f"{calls} {built} {dialogs} {state['tx_asked']}")
+    for what, edit in (("uppercase txid", [0, "uppercase"]), ("spaces around the txid", [0, "  TXID "]),
+                       ("spaces around the output index", [1, " 0 "])):
+        txid, calls, built = edited("p2wpkh", True, edit)
+        test(f"control: {what}: created and signed", calls == 1 and built == 1 and not dialogs and bool(final_hex())
+             and state["tx_asked"] == [txid], f"{calls} {built} {dialogs}")
+        txid, calls, built = edited("p2wpkh", True, edit + ["195000"])
+        test(f"{what}: still compared with the previous transaction", calls == 0 and built == 0
+             and "the amount is 195000 sats according to this page" in text(), f"{calls} {built} {dialogs}")
+    # Signing these needs the previous transaction, which is stored under the lower-case txid
+    for kind in ("p2pkh", "p2sh-p2wpkh"):
+        txid, calls, built = edited(kind, True, [0, "uppercase"])
+        carried = page.evaluate("() => { const p = window._fn.finalPsbt, u = p && p.data.inputs[0].nonWitnessUtxo;"
+                                " return u ? window._bitcoin.Transaction.fromBuffer(u).getId() : null; }")
+        test(f"{kind}, uppercase txid: signed, finalized, carries the previous transaction", calls == 1 and built == 1
+             and not dialogs and bool(final_hex()) and carried == txid and state["tx_asked"] == [txid],
+             f"{calls} {built} {carried} {state['tx_asked']} {dialogs}")
+    page.evaluate("() => { const k = window.K = T.key('p2wpkh'); T.form([[k, true]]);"
+                  " document.querySelector('#utxoContainer [data-utxo] input').value = k.txid.toUpperCase(); }")
+    seen = page.evaluate("() => [window._fn.gatherInputs()[0].txid === K.txid, [...window._fn.outpointsOnPage()][0] === K.txid + ':0']")
+    test("an uppercase row is read in lower case, also by the duplicate check", seen == [True, True], f"{seen}")
+    _, calls, built = edited("p2wpkh", True, [1, "4294967295"], known=False)
+    test("control: the highest output index is accepted", calls == 1 and built == 1 and not dialogs, f"{calls} {built} {dialogs}")
+    state["txs"] = {}
+
+    # The check that decides comes after the waits: the row is edited while Create waits
+    for kind in ("tx", "tip"):
+        for field, says in ((0, BAD_TXID), (1, BAD_VOUT)):
+            ready = start_create(kind, True)
+            page.evaluate("i => { document.querySelectorAll('#utxoContainer [data-utxo] input')[i].value += 'zz'; }", field)
+            answer(kind)
+            test(f"row {'vout' if field else 'txid'} edited while Create waits for {WHERE[kind]}: refused, nothing signed",
+                 ready and dialogs == [("alert", says)] and nothing_made() == [], f"{ready} {dialogs} {nothing_made()}")
+    page.evaluate("() => { T.form([[T.key('p2wpkh'), true], [T.key('p2wpkh'), true]]); T.countSigning();"
+                  " document.querySelectorAll('#utxoContainer [data-utxo]')[1].querySelector('input').value += 'zz'; }")
+    create()
+    test("the second row is named", dialogs == [("alert", BAD_TXID.replace("#1", "#2"))] and nothing_made() == [], f"{dialogs}")
+
+    # Combine finds rows by outpoint, so the key of a malformed row signs nothing
+    ready = foreign(" document.querySelectorAll('#utxoContainer [data-utxo] input')[0].value += 'zz';")
+    calls = combine(True)
+    test("Combine: the key of a row with a malformed txid signs nothing", ready and calls == 0 and final_hex() is None
+         and "1 WIF input(s) on the Create step are not in the uploaded PSBT" in text(), f"{ready} {calls} {dialogs}")
+
+    # The same for an output index that parseInt() would read as 0
+    for typed in ("0zz", "0e1", "0.5", ""):
+        ready = foreign(f" document.querySelectorAll('#utxoContainer [data-utxo] input')[1].value = '{typed}';")
+        calls = combine(True)
+        test(f"Combine: the key of a row with output index {typed!r} signs nothing", ready and calls == 0 and final_hex() is None
+             and "1 WIF input(s) on the Create step are not in the uploaded PSBT" in text()
+             and f"{page.evaluate('() => K.txid')}:(invalid output index)" in text(), f"{ready} {calls} {dialogs}")
+    page.evaluate("() => { const F = window._fn, k = window.K = T.key('p2wpkh'), k2 = window.K2 = T.key('p2wpkh');"
+                                   " T.form([[k, true], [k2, false]], 190000); }")
+    create()
+    page.evaluate("() => { const p = T.created(); T.sign(p, 1, K2, 1); T.upload(p); T.countSigning();"
+                  " document.querySelectorAll('#utxoContainer [data-utxo] input')[1].value = '0zz'; }")
+    to_broadcast()
+    calls = combine(True)
+    test("row edited to 0zz after Create: asked about as a change, then reported, nothing signed", calls == 0
+         and final_hex() is None and len(confirms()) == 1 and "(invalid output index)" in text(), f"{calls} {dialogs}")
+    seen = page.evaluate("() => [...window._fn.outpointsOnPage()][0]")
+    test("the duplicate check does not take 0zz for output 0", seen.endswith(":NaN"), seen)
+
+    # bitcoinjs counts from 0 in its own errors: they are shown counted from 1 as well
+    page.evaluate("() => { const k = T.key('p2wpkh'), k2 = T.key('p2wpkh'); T.form([[k, false], [k2, false]], 190000); }")
+    create()
+    page.evaluate("() => T.upload(T.created())")
+    to_broadcast()
+    combine(True)
+    test("Combine, nothing signed: the first input is number 1", "inalize input #1" in text() and "#0" not in text(), f"{dialogs}")
+
+    # Combine: page and PSBT agree with each other, but not with the previous transaction
+    page.evaluate("() => window._fn.rawTxCache.clear()")
+    cached = " window._fn.rawTxCache.set({0}.txid, {0}.prev.toHex());"
+    same_lie = ("p.data.inputs[{0}].witnessUtxo.value = 195000n;"
+                " document.querySelectorAll('#utxoContainer [data-utxo]')[{0}].querySelectorAll('input')[2].value = '195000';")
+    for i, k in ((0, "k"), (1, "k2")):
+        ready = foreign(same_lie.format(i) + cached.format(k))
+        refused(f"Combine, input {i}: page and PSBT contradict the fetched transaction: refused", ready,
+                f"Input #{i + 1} ({outpoint(k.upper())})", "195000 sats", "100000 sats according to the previous transaction")
+    ready = foreign(cached.format("k") + cached.format("k2"))
+    calls = combine(True)
+    test("control: Combine, everything agrees with the fetched transactions: signed", ready and calls == 1
+         and bool(final_hex()) and len(dialogs) == 1, f"{calls} {dialogs}")
+
+    # ----------------------------------------------------------
+    section("Signing P. Wipe pays the chosen rate: real signed transactions")
+    # ----------------------------------------------------------
+    def sweep(kinds, dest, rate):
+        """All-WIF sweep through the real Create. Returns (fee, real vsize, estimated vsize)."""
+        page.select_option("#network", "testnet")
+        page.evaluate("""([kinds, dest, rate]) => {
+          const F = window._fn;
+          T.form([]);
+          F.rawTxCache.clear();
+          kinds.forEach(kind => { const k = T.key(kind); F.rawTxCache.set(k.txid, k.prev.toHex()); T.addRow(k, true); });
+          document.getElementById('feeRate').value = String(rate);
+          document.querySelector('.output-address').value = T.key(dest).address;
+          document.querySelector('.output-wipe').click();
+        }""", [kinds, dest, rate])
+        create()
+        until_signed()
+        return page.evaluate("""n => {
+          const F = window._fn;
+          if (!F.finalTxHex) return null;
+          const tx = window._bitcoin.Transaction.fromHex(F.finalTxHex);
+          return [n * 100000 - tx.outs.reduce((s, o) => s + Number(o.value), 0), tx.virtualSize(),
+                  F.estimateVsize ? F.estimateVsize() : null];
+        }""", len(kinds))
+
+    ALL = ["p2wpkh", "p2sh-p2wpkh", "p2tr", "p2pkh"]
+    sets = [([k] * n, f"{n} {k}") for k in ALL for n in (1, 5)] + [
+        (["p2pkh uncompressed"], "1 p2pkh uncompressed"), (["p2pkh uncompressed"] * 5 + ["p2tr"], "5 p2pkh uncompressed + 1 p2tr"),
+        (ALL, "1 of each"), (ALL * 3, "3 of each"), (["p2pkh"] * 12 + ["p2tr"], "12 p2pkh + 1 p2tr"),
+        (["p2wpkh"] * 253, "253 p2wpkh")]
+    for kinds, name in sets:
+        for dest in ("p2wpkh", "p2tr"):
+            for rate in (1, 7) if len(kinds) < 100 else (1,):
+                got = sweep(kinds, dest, rate)
+                paid = got[0] / got[1] if got else 0
+                print(f"    rate {rate}: {name} to {dest}: fee {got and got[0]}, {got and got[1]} vB "
+                      f"(estimate {got and got[2]}), {paid:.4f} sat/vB = {paid / rate:.4f} of the rate")
+                test(f"{name} to {dest} at {rate} sat/vB: pays the rate, at most 5% more",
+                     bool(got) and rate <= paid <= rate * 1.05 and not dialogs, f"{got} {dialogs}")
 
     # ----------------------------------------------------------
     section("Signing N. A network event without a change cancels nothing")

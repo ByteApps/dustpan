@@ -65,6 +65,8 @@
     }
     .address-display:hover { border-color: var(--btc-orange); }
     .copy-hint { font-size: 0.8rem; color: var(--text-secondary); }
+    .hint-touch { display: none; }
+    @media (hover: none) { .hint-mouse { display: none; } .hint-touch { display: inline; } }
     .back-link { text-align: center; margin-bottom: 1.5rem; }
     .back-link a { font-size: 0.95rem; }
     .disclaimer { text-align: center; padding: 24px 16px 12px; margin-top: 32px; border-top: 1px solid rgba(255,255,255,0.1); color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
@@ -106,7 +108,7 @@
       <a href="bitcoin:bc1qkmg7qek6vuuw6hqp9sm06krzcr7pwd5jhcr43f" class="address-display" id="addressDisplay" style="display:block;color:inherit;">
         bc1qkmg7qek6vuuw6hqp9sm06krzcr7pwd5jhcr43f
       </a>
-      <div class="copy-hint" id="copyHint">Click to open wallet · Right-click to copy</div>
+      <div class="copy-hint" id="copyHint"><span class="hint-mouse">Click to open your wallet · Right-click to copy</span><span class="hint-touch">Tap to open your wallet · Press and hold to copy</span></div>
     </div>
   </div>
 

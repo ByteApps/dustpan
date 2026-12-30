@@ -72,12 +72,17 @@ pattern as Fee Rate/Tip/Lock Time) sits near the network dropdown.
   `/api` apply. Every other endpoint the app calls (`/address/:a/utxo`, `/tx/:id/hex`, `POST /tx`,
   `/blocks/tip/height`) is stock esplora already — no adapter needed for a plain electrs/esplora
   backend.
+- **Fee rates belong to one network and backend** (`feeKey`): switching either clears them (and a rate
+  set by a preset, which is applied again when the new rates arrive), and a late answer is dropped.
+- **A slower tier never costs more than a faster one**: `fetchFeeRates()` clamps Med to Fast and Slow to
+  Med, whichever endpoint answered. Slow is applied at load, so {300, 300, 900} must give Slow 300.
 - **Fee-rate fallback chain** (`fetchFeeRates()`): tries mempool.space's `/v1/fees/recommended`
-  first; on failure (404/timeout/bad shape) falls back to stock esplora's `/fee-estimates` (a JSON
+  first; on failure (404/timeout/bad shape, which includes a used rate that is not a finite number
+  above 0) falls back to stock esplora's `/fee-estimates` (a JSON
   map of confirmation-target string → sat/vB float, keys `"1"`..`"25"`,`"144"`,`"504"`,`"1008"`),
   synthesizing `fastestFee=ceil(est["1"])`, `halfHourFee=ceil(est["3"])`, `hourFee=ceil(est["6"])`,
   `economyFee=ceil(est["144"])`, `minimumFee=ceil(est["1008"])`, each with a same-tier fallback
-  chain if a specific key is missing. If both endpoints fail, falls back to manual entry (N/A
+  chain if a specific key is missing or unusable. If both endpoints fail, falls back to manual entry (N/A
   labels), same as before this feature existed.
 - **CSP**: `connect-src` gained exactly four entries — `http://localhost:* http://127.0.0.1:*
   https://localhost:* https://127.0.0.1:*` — nothing broader. See "Content Security Policy" below.
@@ -233,9 +238,10 @@ and money-flow diagram for the transaction in a **Transaction Preview** block on
   page's DOM (where WIFs live) even though it is served from the same host. The transaction goes in
   the URL `#fragment` (`decoderUrl(hex, embed)`), which browsers never send to a server. The only
   inbound message honoured is `{type:'psbt-decoder:height'}` from that frame's window, clamped to
-  160–3000 px. No decoder code runs in this page's context, so the pinned-import rule is untouched.
+  160–8000 px. No decoder code runs in this page's context, so the pinned-import rule is untouched.
 - Decoder side: `?embed=1` shows verdict + stats + money flow with the security checks collapsed
-  under a clickable heading; `?network=` selects address encoding; the page posts its height after
+  under a clickable heading (on a warning they open by themselves right under the verdict, listing only
+  warnings and dangers until "Show all N checks"); `?network=` selects address encoding; the page posts its height after
   render/resize. The verdict says "…before broadcasting" once every input is signed.
 - Each item in "Signed PSBTs ready to combine" has an **inspect ↗** link to the decoder.
 - Cleared by `hidePsbtResult()` (create) and `resetAll()` (both). Test hook exposes
@@ -419,12 +425,25 @@ Coldcard rejects the whole PSBT ("Missing redeem script for output #1"). A wrong
 origin is left out entirely.
 
 ### Confirmations and Running Lookups
+- `isUnusualFeeRate()`: Create asks on mainnet above `min(200, max(10, 3 x fastest fetched rate))`, or
+  above 100 when none is known (a fetched rate above 1000 counts as none); on every network above 1000.
+  A preset's rate is no exception: one is applied at load without a click, and the backend can be wrong.
+  The 200 is for a backend that is wrong in every tier. The question names the fastest rate when known.
+  The question about a fee over 25% comes only when no other fee question does.
 - `confirmIfFormChanged()`: if the form was edited after Create, Combine, Broadcast, Download and
   the final-transaction QR ask first and list the outputs of the real transaction.
 - Combine without a prior Create asks before any WIF signs, showing total in, total out and fee.
 - `checkPrevoutsAgree()` (Create and Combine, before signing): the page row, `witnessUtxo` and the
-  previous transaction must agree on each coin's amount and script. A key signs over the PSBT's
-  amount while the user sees the page's, so a disagreement is refused.
+  previous transaction (in the PSBT, or in `rawTxCache`) must agree on each coin's amount and script,
+  and the output index must exist. A key signs over the PSBT's amount while the user sees the page's,
+  so a disagreement is refused. Create checks the rows before it builds anything.
+- `rowCoin(row)` is the only reader of a row's txid and output index. The txid is lower case, like the keys
+  of `rawTxCache`. The index is digits only, at most 4294967295, else NaN: `parseInt` reads "0zz" as 0. A WIF
+  row edited to such an index after Create matches no input at Combine and is reported.
+- A new "Create PSBT" after a confirmed broadcast takes the sent transaction off the Broadcast card
+  (`forgetSentTransaction()`), so it is neither offered again nor taken for the new one. A transaction that
+  was rejected, or whose outcome is unknown, stays.
+- Messages count inputs from 1 ("Input #1"). bitcoinjs counts from 0: `countingFromOne()` corrects its errors.
 - Create does its network waits before it reads the form; everything after them is synchronous.
 - Broadcast shows the locally computed TXID. Another TXID from the node means "outcome unknown", and
   the keys stay. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).
@@ -469,12 +488,15 @@ bitcoinjs-lib only recognizes `'` (apostrophe) for hardened BIP32 path segments.
 Each output row has a value (sats) field, a small read-only percentage label below it, and a Wipe checkbox.
 - **Percentage label**: `updateOutputPercentages()` displays `sats / totalInput * 100` as a small `<small>` label below the sats input. Purely informational — not editable.
 - **Wipe output**: Only one output can have Wipe checked. The wipe row's value is auto-calculated as `available - sumOfOtherOutputs`. Its value field is disabled.
-- **Available sats**: `getAvailableSats()` returns `totalInput - estimatedFee` using rough vsize heuristic `ceil(10.5 + 68*nIn + 31*nOut)`. The `nOut` count includes the tip output when tip sats > 0 (via `getTipOutputCount()`).
+- **Transaction size**: `estimateVsize()` is the only size estimate: Wipe, the fee line and Create's questions all use it. Inputs by script type (`SCRIPT_SIZES`; 68 while the script is empty), outputs by script length (31 while the address is empty or invalid), with the longest signatures, so Wipe never pays less than the chosen rate. A P2PKH row whose WIF is for an uncompressed key counts 32 vB more.
+- **Available sats**: `getAvailableSats()` returns `totalInput - estimatedFee`.
+- **Fee line** (`updateFeeCalc()`): "Unassigned" appears only for money beyond the estimated fee that no output claims.
 - **Fee rate required**: The fee rate field is collapsible with a chevron toggle and summary showing the current rate + estimated fee when collapsed.
 - **Wipe calculation**: `recalcWipeOutput()` subtracts tip sats from available balance when calculating wipe output value.
 - **Output rows must be complete** (`outputRowsProblem()`): Create refuses a row with an amount but no address, or an address but no amount, and a form with no destination at all. `gatherOutputs()` skips such rows, so without the check the money went to the miner or the tip became the only output.
-- **Amounts Create refuses** (same function): an output or tip amount that is not plain digits (`parseInt` reads `1e5` as 1), an output below the dust limit of its script type (`SCRIPT_SIZES`; Bitcoin Core's `3 * (script bytes + 76)` for a witness script not listed there), and a custom tip of 1–293 sats.
-- **Amounts Create asks about** (`costlyAmountQuestions()`, one `confirm()` each): a fee rate above 1000 sat/vB; a miner fee above the estimate by more than `max(1000, min(estimate / 2, 10000))` sats (whatever the outputs do not claim goes to the miner); when neither of those asks, a fee above 25% of the inputs (a mistyped rate raises the estimate too, and Wipe always pays the estimate); a tip above 5% of the inputs. The estimate is the larger of one that sizes inputs by script type and the fee `getAvailableSats()` sets aside (68 vB for every input), which is what Wipe pays.
+- **Input rows must be exact** (`inputRowsProblem()`): Create refuses a txid that is not exactly 64 hex characters (uppercase and surrounding spaces are fine) and an output index that is not a whole number from 0 to 4294967295. bitcoinjs ignores junk after the txid, so such a row would be signed without being compared with its previous transaction; `parseInt` reads index `1e5` as 1. The check runs before the network waits and again, decisively, after them. The message never repeats the typed text, which could be a key.
+- **Amounts Create refuses** (`outputRowsProblem()`): an output or tip amount that is not plain digits (`parseInt` reads `1e5` as 1), an output below the dust limit of its script type (`SCRIPT_SIZES`; Bitcoin Core's `3 * (script bytes + 76)` for a witness script not listed there), and a custom tip of 1–293 sats.
+- **Amounts Create asks about** (`costlyAmountQuestions()`, one `confirm()` each): an unusual fee rate (`isUnusualFeeRate()`, see "Confirmations and Running Lookups"); a miner fee above the estimate by more than `max(1000, min(estimate / 2, 10000))` sats (whatever the outputs do not claim goes to the miner); when neither of those asks, a fee above 25% of the inputs (a mistyped rate raises the estimate too, and Wipe always pays the estimate); a tip above 5% of the inputs. The estimate is the fee rate times `estimateVsize()`, the same number Wipe pays.
 
 ### Tip Section
 Collapsible section below Fee Rate with preset buttons and per-network donation addresses.

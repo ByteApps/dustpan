@@ -56,6 +56,93 @@
     let fetchScannerStream = null;
     let fetchScannerAnimFrame = null;
 
+    // ── display helpers ─────────────────────────────────────────
+
+    // Collapsible-toggle label, with a green check when the row holds the data.
+    function setToggleLabel(el, checked, text) {
+      el.textContent = text;
+      if (!checked) return;
+      const mark = document.createElement('span');
+      mark.className = 'toggle-check';
+      mark.textContent = '\u2714\uFE0E ';  // FE0E: text glyph, so CSS can colour it
+      el.prepend(mark);
+    }
+
+    // An address as two inline-block halves with nothing between them, so a
+    // wrap lands in the middle and never strands a character or two. A half
+    // breaks inside itself only when it alone is wider than the line.
+    // textContent stays the exact address.
+    function setAddress(el, address) {
+      const text = String(address || '');
+      const mid = Math.ceil(text.length / 2);
+      el.replaceChildren(...[text.slice(0, mid), text.slice(mid)].filter(Boolean).map(half => {
+        const span = document.createElement('span');
+        span.className = 'addr-half';
+        span.textContent = half;
+        return span;
+      }));
+    }
+
+    // Show the whole address under its box whenever the box cannot. Measured
+    // on a canvas: not every browser reports scrollWidth for an input.
+    function syncAddressEcho(input, echo) {
+      const style = getComputedStyle(input);
+      const ctx = document.createElement('canvas').getContext('2d');
+      ctx.font = `${style.fontSize} ${style.fontFamily}`;
+      const room = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      const cut = input.clientWidth > 0 && ctx.measureText(input.value).width > room;
+      setAddress(echo, cut ? input.value : '');
+      echo.style.display = cut ? 'block' : 'none';
+    }
+
+    function bindAddressEcho(input, echo) {
+      const sync = () => syncAddressEcho(input, echo);
+      input.addEventListener('input', sync);
+      new ResizeObserver(sync).observe(input);  // shown, rotated, resized
+    }
+
+    // Once #combinedResult holds a transaction: say so, fold the hex away and
+    // hand the primary look on. Anything that is not hex stays in plain sight.
+    function syncCombineState() {
+      const result = document.getElementById('combinedResult');
+      const isTx = /^[0-9a-f]+$/i.test(result.textContent.trim());
+      const done = document.getElementById('combinedDone');
+      done.textContent = !isTx ? '' : broadcastConfirmed()
+        ? 'Sent to the network. The transaction ID is below.'
+        : finalPsbt
+        ? 'Combined and finalized. Review below, then broadcast.'
+        : 'Signed transaction scanned. Review below, then broadcast.';
+      done.style.display = isTx ? 'block' : 'none';
+      const toggle = document.getElementById('combinedRaw');
+      toggle.style.display = isTx ? 'block' : 'none';
+      result.classList.toggle('collapsed', isTx);  // CSS shows it when the details is open
+      const button = document.getElementById('combinePsbt');
+      const secondary = isTx && psbtAccumulator.length === 0;
+      button.classList.toggle('btn-secondary', secondary);
+      button.classList.toggle('btn-primary', !secondary);
+    }
+    new MutationObserver(() => {
+      document.getElementById('combinedRaw').open = false;
+      syncCombineState();
+    }).observe(document.getElementById('combinedResult'), { childList: true, characterData: true, subtree: true });
+
+    // Only a confirmed TXID counts: not a rejection, not "outcome unknown"
+    // (which also names a TXID), not the offline build's guidance.
+    function broadcastConfirmed() {
+      const said = document.getElementById('broadcastResult').textContent.trim();
+      return /^Broadcasted TXID:\s*[0-9a-f]{64}$/i.test(said);
+    }
+    new MutationObserver(() => {
+      const sent = broadcastConfirmed();
+      const button = document.getElementById('broadcastTx');
+      button.classList.toggle('btn-secondary', sent);
+      button.classList.toggle('btn-success', !sent);
+      if (document.getElementById('combinedResult').textContent) syncCombineState();
+      // After the sentence above has taken its new height.
+      if (sent) document.getElementById('broadcastResult').scrollIntoView({ block: 'nearest' });
+    }).observe(document.getElementById('broadcastResult'), { childList: true, characterData: true, subtree: true });
+    bindAddressEcho(document.getElementById('tipAddress'), document.getElementById('tipAddressFull'));
+
     function addPsbtToList(label, source, data) {
       psbtAccumulator.push({ label, source, data });
       renderPsbtList();
@@ -67,6 +154,7 @@
     }
 
     function renderPsbtList() {
+      if (document.getElementById('combinedResult').textContent) syncCombineState();
       const container = document.getElementById('psbtListContainer');
       const list = document.getElementById('psbtList');
       list.innerHTML = '';
@@ -607,13 +695,21 @@
       });
     }
 
+    // A row's coin as every reader must see it. The txid is lower case, as in
+    // rawTxCache and in a PSBT. The output index is digits only, NaN for anything
+    // else: parseInt() reads "0zz" as 0, which would match a coin the row does not name.
+    function rowCoin(row) {
+      const [txid, vout] = Array.from(row.querySelectorAll('input'), input => input.value.trim());
+      const index = /^\d+$/.test(vout) ? Number(vout) : NaN;
+      return { txid: txid.toLowerCase(), vout: index <= 0xffffffff ? index : NaN };
+    }
+
     // Outpoints of the input rows already on the page.
     function outpointsOnPage() {
       const keys = new Set();
       document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
-        const inputs = row.querySelectorAll('input');
-        const txid = inputs[0].value.trim().toLowerCase();
-        if (txid) keys.add(`${txid}:${parseInt(inputs[1].value)}`);
+        const { txid, vout } = rowCoin(row);
+        if (txid) keys.add(`${txid}:${vout}`);
       });
       return keys;
     }
@@ -634,8 +730,8 @@
     async function fetchAllNonWitnessUtxos() {
       const txids = new Set();
       document.querySelectorAll('[data-utxo]').forEach(row => {
-        const txid = row.querySelector('input').value.trim();
-        if (txid && txid.length === 64) txids.add(txid);
+        const { txid } = rowCoin(row);
+        if (txid.length === 64) txids.add(txid);
       });
       const promises = Array.from(txids).map(txid => fetchRawTx(txid));
       await Promise.allSettled(promises);
@@ -782,6 +878,7 @@
       input.value = validated.url;
       statusEl.textContent = `Connected. Chain tip height: ${probe.height}.`;
       updateBackendSummary();
+      fetchFeeRates();
     }
 
     function resetBackendOverride() {
@@ -790,6 +887,7 @@
       document.getElementById('backendUrl').value = '';
       document.getElementById('backendStatus').textContent = 'Reset to mempool.space (default).';
       updateBackendSummary();
+      fetchFeeRates();
     }
 
     function getMempoolBaseUrl() {
@@ -804,6 +902,35 @@
       return 'https://mempool.space/api';
     }
 
+    // Fee rates belong to one network and backend. feeKey is the pair last asked;
+    // feeRates holds its answer, null while there is none.
+    let feeKey = null, feeRates = null;
+    let feeSeq = 0, feeApplied = 0;
+
+    function currentFeeKey() {
+      return `${document.getElementById('network').value}|${getMempoolBaseUrl()}`;
+    }
+
+    // The fastest rate fetched for the selected network and backend, or null.
+    // An answer above 1000 is more likely wrong than true, so it counts as none.
+    function fastestFeeRate() {
+      const fastest = feeRates && feeRates.key === currentFeeKey() ? feeRates.fastest : null;
+      return isUsableFeeRate(fastest) && fastest <= 1000 ? fastest : null;
+    }
+
+    // JSON can carry 0, a negative number, text, or 1e999 (read as Infinity).
+    function isUsableFeeRate(rate) {
+      return Number.isFinite(rate) && rate > 0;
+    }
+
+    function clearFeeRates(label) {
+      feeRates = null;
+      document.querySelectorAll('.fee-preset').forEach(btn => {
+        delete btn.dataset.rate;
+        btn.textContent = `${{ fast: 'Fast', medium: 'Med', slow: 'Slow' }[btn.dataset.speed]}: ${label}`;
+      });
+    }
+
     async function fetchFeeRates() {
       // Offline build: no mempool.space to ask. Fee rate is manual-only (see
       // the offline-init block below, which hides the preset buttons and
@@ -811,6 +938,19 @@
       if (window.__OFFLINE_BUILD__) return;
       const buttons = document.querySelectorAll('.fee-preset');
       const base = getMempoolBaseUrl();
+      const key = currentFeeKey(), seq = ++feeSeq;
+      if (key !== feeKey) {
+        feeKey = key;
+        clearFeeRates('--');
+        // A rate set by a preset came from the old network or backend. The same
+        // preset is applied again once the new rates are here. A typed one stays.
+        if (document.querySelector('.fee-preset.active')) {
+          document.getElementById('feeRate').value = '';
+          updateOutputPercentages();
+        }
+      }
+      // A late answer: for another network or backend, or older than one in use.
+      const stale = () => key !== currentFeeKey() || seq < feeApplied;
 
       // Primary: mempool.space's /v1/fees/recommended shape.
       let fees = null;
@@ -818,12 +958,14 @@
         const resp = await fetch(`${base}/v1/fees/recommended`, { signal: AbortSignal.timeout(10000) });
         if (!resp.ok) throw new Error(`Fee API error: ${resp.status}`);
         const data = await resp.json();
-        if (typeof data.fastestFee !== 'number' || typeof data.halfHourFee !== 'number'
-          || typeof data.hourFee !== 'number') throw new Error('Unexpected fee response shape');
+        if (![data.fastestFee, data.halfHourFee, data.hourFee].every(isUsableFeeRate)) {
+          throw new Error('Unexpected fee response shape');
+        }
         fees = data;
       } catch {
         fees = null;
       }
+      if (stale()) return;
 
       // Fallback: stock esplora's /fee-estimates -- a plain JSON map of
       // confirmation-target (string) -> sat/vB (float), e.g. {"1": 87.9,
@@ -835,7 +977,7 @@
           const resp = await fetch(`${base}/fee-estimates`, { signal: AbortSignal.timeout(10000) });
           if (!resp.ok) throw new Error(`fee-estimates error: ${resp.status}`);
           const est = await resp.json();
-          const at = k => (typeof est[k] === 'number' && isFinite(est[k])) ? est[k] : null;
+          const at = k => isUsableFeeRate(est[k]) ? est[k] : null;
           const e1 = at('1'), e3 = at('3'), e6 = at('6'), e144 = at('144'), e1008 = at('1008');
           if (e1 === null && e3 === null && e6 === null) throw new Error('Unexpected fee-estimates shape');
           fees = {
@@ -848,9 +990,15 @@
         } catch {
           fees = null;
         }
+        if (stale()) return;
       }
+      feeApplied = seq;
 
       if (fees) {
+        // A slower tier never costs more than a faster one: Slow is applied at load.
+        fees.halfHourFee = Math.min(fees.halfHourFee, fees.fastestFee);
+        fees.hourFee = Math.min(fees.hourFee, fees.halfHourFee);
+        feeRates = { key, fastest: fees.fastestFee };
         buttons.forEach(btn => {
           const speed = btn.dataset.speed;
           if (speed === 'fast') btn.textContent = `Fast: ${fees.fastestFee}`;
@@ -861,16 +1009,14 @@
         });
         // Default to slow if no fee rate is set
         if (!document.getElementById('feeRate').value) {
-          const slowBtn = document.querySelector('.fee-preset[data-speed="slow"]');
-          if (slowBtn) slowBtn.click();
+          const preset = document.querySelector('.fee-preset.active')
+            || document.querySelector('.fee-preset[data-speed="slow"]');
+          if (preset) preset.click();
         }
       } else {
         // Total failure (both endpoints down/unreachable/unparsable): fall
         // back to manual entry, same as the pre-existing failure behavior.
-        buttons.forEach(btn => {
-          btn.textContent = btn.dataset.speed === 'fast' ? 'Fast: N/A'
-            : btn.dataset.speed === 'medium' ? 'Med: N/A' : 'Slow: N/A';
-        });
+        clearFeeRates('N/A');
       }
     }
 
@@ -1106,7 +1252,8 @@
         row.style.cssText = 'display:flex; align-items:center; gap:0.6rem; padding:0.42rem 1.2rem; cursor:pointer; border-bottom:1px solid rgba(255,255,255,0.05); font-size:0.85rem;';
         row.innerHTML = `<input type="checkbox" style="width:auto;" ${hd.selected.has(key) ? 'checked' : ''}>` +
           `<span style="color:var(--text-secondary); font-family:'Courier New',monospace; width:3.2rem; flex:0 0 auto;">${key}</span>` +
-          `<span class="hd-addr" style="font-family:'Courier New',monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${d.address}</span>`;
+          `<span class="hd-addr"></span>`;
+        setAddress(row.querySelector('.hd-addr'), d.address);
         row.querySelector('input').addEventListener('change', (e) => {
           e.target.checked ? hd.selected.add(key) : hd.selected.delete(key);
           hdCounts();
@@ -1675,8 +1822,7 @@
       const fields = row.querySelector('.wif-fields');
       const open = fields && fields.classList.contains('open');
       if (toggle) {
-        const prefix = has ? '✔️ ' : '';
-        toggle.textContent = prefix + (open ? 'WIF private key ▾' : 'WIF private key ▸');
+        setToggleLabel(toggle, has, open ? 'WIF private key ▾' : 'WIF private key ▸');
       }
       if (clearBtn) clearBtn.style.display = has ? '' : 'none';
       if (input) {
@@ -1897,7 +2043,7 @@
         <!-- Row 2 : vout + value -->
         <div class="row" style="margin-top:0.4rem;">
           <input placeholder="vout"  value="${eVout}"  style="width:80px;">
-          <input placeholder="sats" value="${eVal}" style="width:110px;">
+          <input class="grow sats-box" placeholder="sats" value="${eVal}">
         </div>
 
         <!-- scriptPubKey + decoded label -->
@@ -1987,6 +2133,7 @@
         const net  = getSelectedNetwork();
         const addr = decodeAddressFromScript(scriptInput.value.trim(), net);
         labelSpan.textContent = addr ? addr : scriptInput.value.trim() ? 'Invalid scriptPubKey' : '';
+        labelSpan.parentElement.style.display = labelSpan.textContent ? '' : 'none';
         colourField(scriptInput, !!addr);
         updateFeeCalc();        // fee recalculates when value box edited
       };
@@ -1996,8 +2143,8 @@
       // Auto-fetch raw tx when txid field loses focus
       const txidInput = div.querySelector('input');
       txidInput.addEventListener('blur', async () => {
-        const tid = txidInput.value.trim();
-        if (tid && tid.length === 64 && !rawTxCache.has(tid)) {
+        const { txid: tid } = rowCoin(div);
+        if (tid.length === 64 && !rawTxCache.has(tid)) {
           try { await fetchRawTx(tid); } catch (e) { /* silent */ }
         }
       });
@@ -2072,7 +2219,7 @@
       const addrEl = document.createElement('div');
       addrEl.className = 'utxo-fetched-addr';
       addrEl.title = String(address || '');
-      addrEl.textContent = String(address || '');
+      setAddress(addrEl, address);
       div.appendChild(addrEl);
 
       if (hwInfo) {
@@ -2147,7 +2294,6 @@
       const xpubInput = div.querySelector('.hw-xpub');
       const pathInput = div.querySelector('.hw-path');
       const pubkeyInput = div.querySelector('.hw-pubkey');
-      const hwPrefix = hwInfo ? '\u2714\uFE0F ' : '';
       if (hwInfo && toggle) {
         xpubInput.value = hwInfo.xpub;
         pathInput.value = hwInfo.path;
@@ -2156,10 +2302,10 @@
         const xfpInput = div.querySelector('.hw-xfp');
         const xfp = hwInfo.xfp || hdFingerprints.get(hwInfo.xpub);
         if (xfpInput && xfp) xfpInput.value = xfp;
-        toggle.textContent = hwPrefix + 'HW wallet info \u25b8';
+        setToggleLabel(toggle, true, 'HW wallet info \u25b8');
         toggle.addEventListener('click', () => {
           const open = hwFields.classList.toggle('open');
-          toggle.textContent = hwPrefix + (open ? 'HW wallet info \u25be' : 'HW wallet info \u25b8');
+          setToggleLabel(toggle, true, open ? 'HW wallet info \u25be' : 'HW wallet info \u25b8');
         });
       }
 
@@ -2204,7 +2350,15 @@
       addrInput.className = 'output-address';
       addrInput.placeholder = 'address';
       addrInput.value = address || '';
-      row.appendChild(addrInput);
+      // The box and, when it cuts the address, the whole address right under it.
+      const addrCol = document.createElement('div');
+      addrCol.className = 'address-col';
+      const fullAddress = document.createElement('div');
+      fullAddress.className = 'full-address';
+      fullAddress.setAttribute('aria-hidden', 'true');  // the box already reads it
+      fullAddress.style.display = 'none';
+      addrCol.append(addrInput, fullAddress);
+      row.appendChild(addrCol);
       const valWrap = document.createElement('div');
       valWrap.style.cssText = 'display:flex;flex-direction:column';
       const valInput = document.createElement('input');
@@ -2235,6 +2389,7 @@
       div.appendChild(row);
 
       document.getElementById('outputContainer').appendChild(div);
+      bindAddressEcho(addrInput, fullAddress);
 
       addrInput.addEventListener('input', () => {
         const net     = getSelectedNetwork();
@@ -2260,10 +2415,7 @@
         .reduce((s, r) => s + (+r.querySelectorAll('input')[2].value || 0), 0);
       const feeRateSat = parseFloat(document.getElementById('feeRate').value) || 0;
       if (!feeRateSat || totalIn === 0) return totalIn;
-      const nIn  = document.querySelectorAll('[data-utxo]').length;
-      const nOut = Math.max(1, document.querySelectorAll('[data-output]').length) + getTipOutputCount();
-      const roughVsize = Math.ceil(10.5 + 68 * nIn + 31 * nOut);
-      const estFee = Math.ceil(feeRateSat * roughVsize);
+      const estFee = Math.ceil(feeRateSat * estimateVsize());
       return Math.max(0, totalIn - estFee);
     }
 
@@ -2299,17 +2451,34 @@
       return null;
     }
 
+    // Create refuses a row whose txid or output index is not exactly that. bitcoinjs
+    // ignores junk after 64 hex characters, so such a row would be signed but never
+    // compared with its previous transaction; parseInt() reads 1e5 as output 1. The
+    // message does not repeat the text: it could be a key pasted in the wrong field.
+    function inputRowsProblem() {
+      const rows = document.querySelectorAll('#utxoContainer [data-utxo]');
+      for (const [i, row] of rows.entries()) {
+        const { txid, vout } = rowCoin(row);
+        if (!/^[0-9a-f]{64}$/.test(txid)) {
+          return `Input #${i + 1}: the txid must be exactly 64 characters, 0-9 and a-f, with nothing after it.`;
+        }
+        if (!Number.isInteger(vout)) {
+          return `Input #${i + 1}: the output index (vout) must be a whole number from 0 to 4294967295, digits only.`;
+        }
+      }
+      return null;
+    }
+
     // The input rows as createPsbtFromInputs wants them.
     function gatherInputs() {
       return Array.from(document.querySelectorAll('#utxoContainer [data-utxo]')).map(row => {
         const inputs = row.querySelectorAll('input');
-        const [txidInput, voutInput, valueInput, scriptInput] = inputs;
+        const [, , valueInput, scriptInput] = inputs;
         const xfpInput = row.querySelector('.hw-xfp');
         const pathInput = row.querySelector('.hw-path');
         const pubkeyInput = row.querySelector('.hw-pubkey');
         return {
-          txid: txidInput.value.trim(),
-          vout: parseInt(voutInput.value),
+          ...rowCoin(row),
           value: parseInt(valueInput.value),
           scriptPubKey: scriptInput.value.trim(),
           xfp: xfpInput ? xfpInput.value.trim() : '',
@@ -2397,6 +2566,35 @@
       return { dustLimit, inputVsize };
     }
 
+    // 8 bytes of amount, 1 of script length, then the script. 31 (P2WPKH) while
+    // the address is empty or invalid.
+    function outputVsize(address) {
+      try { return 9 + bitcoin.address.toOutputScript(address, getSelectedNetwork()).length; }
+      catch { return 31; }
+    }
+
+    // Size in vB of the transaction the form describes, by script type, with
+    // the longest signatures. The page's fee, Wipe and Create's questions all
+    // use this one number.
+    function estimateVsize() {
+      const rows = Array.from(document.querySelectorAll('[data-utxo]'));
+      const scripts = rows.map(row => row.querySelectorAll('input')[3].value.trim());
+      const addresses = Array.from(document.querySelectorAll('#outputContainer [data-output] .output-address'))
+        .map(input => input.value.trim());
+      const nOut = Math.max(1, addresses.length) + getTipOutputCount();
+      let vsize = 10.5 + 31 * (nOut - addresses.length);  // the tip is P2WPKH
+      // Above 252, a count of inputs or outputs takes 3 bytes instead of 1.
+      vsize += (scripts.length > 252 ? 2 : 0) + (nOut > 252 ? 2 : 0);
+      for (const script of scripts) vsize += script ? scriptSizes(script).inputVsize : 68;
+      for (const address of addresses) vsize += outputVsize(address);
+      // Next to a SegWit input, a P2PKH input carries an empty witness: 1/4 vB.
+      const legacy = rows.filter((row, i) => /^76a914/i.test(scripts[i]));
+      if (legacy.length < rows.length) vsize += legacy.length / 4;
+      // An uncompressed key (its WIF has 51 characters, not 52) is 32 bytes longer.
+      vsize += 32 * legacy.filter(row => (getRowWif(row) || '').length === 51).length;
+      return Math.ceil(vsize);
+    }
+
     // 0 for an invalid address: createPsbtFromInputs() reports that one.
     function dustLimitFor(address) {
       try {
@@ -2435,7 +2633,9 @@
       const noValue = rows.find(r => r.address && r.value <= 0);
       if (noValue) {
         return `Output #${noValue.n} has an address but would receive nothing. ` +
-          'Enter an amount, lower the tip or fee rate, or remove the output.';
+          // The amount of the Wipe output is calculated, and its field disabled.
+          (noValue.wipe ? 'Lower the tip or fee rate, or add more coins.'
+            : 'Enter an amount, lower the tip or fee rate, or remove the output.');
       }
       if (!rows.some(r => r.address)) return 'Add at least one output with address and value.';
       for (const r of rows.filter(r => r.address)) {
@@ -2443,7 +2643,6 @@
         if (r.value < limit) {
           return `Output #${r.n} would receive ${r.value} sats, below the ${limit} sat minimum for its address type. ` +
             'Nodes would not relay the transaction. ' +
-            // The amount of the Wipe output is calculated, and its field disabled.
             (r.wipe ? 'Lower the tip or fee rate, or add more coins.' : 'Raise the amount or remove the output.');
         }
       }
@@ -2455,35 +2654,42 @@
       return null;
     }
 
+    // A likely typo. Only mainnet has a fee market to compare with; above 1000
+    // is unusual anywhere. A preset is no exception: one is applied at load without
+    // a click, and a backend's answer can be wrong. One that is wrong in every tier
+    // agrees with itself, so mainnet asks above 200 whatever the fastest rate is.
+    function isUnusualFeeRate(feeRate) {
+      if (feeRate > 1000) return true;
+      if (document.getElementById('network').value !== 'mainnet') return false;
+      const fastest = fastestFeeRate();
+      if (!fastest) return feeRate > 100;
+      return feeRate > Math.min(200, Math.max(10, 3 * fastest));
+    }
+
     // Amounts that are valid but look like a mistake. Returns the questions to
     // ask before Create; `fee` is what the transaction would really pay.
-    function costlyAmountQuestions(utxos, totalIn, fee) {
+    function costlyAmountQuestions(totalIn, fee) {
       const questions = [];
       const pct = sats => (sats / totalIn * 100).toFixed(2);
       const feeRate = parseFloat(document.getElementById('feeRate').value);
-      if (feeRate > 1000) {
+      if (isUnusualFeeRate(feeRate)) {
+        const fastest = fastestFeeRate();
         questions.push(`The fee rate is ${feeRate} sat/vB, which is unusually high. ` +
+          (fastest ? `The fastest current rate is ${fastest} sat/vB. ` : '') +
           `The miner fee would be ${fee} sats (${pct(fee)}% of the inputs).`);
       }
-      // The larger of two estimates. By input type, because the flat 68 vB of
-      // getAvailableSats() would call a correct P2PKH fee too high. And the fee
-      // getAvailableSats() sets aside, which the page shows and Wipe pays: for
-      // Taproot it is the higher one, and nothing is unassigned.
-      const nOut = Math.max(1, document.querySelectorAll('[data-output]').length) + getTipOutputCount();
-      const inputsVsize = utxos.reduce((s, u) => s + scriptSizes(u.scriptPubKey).inputVsize, 0);
-      const estimate = Math.max(Math.ceil(feeRate * Math.ceil(10.5 + inputsVsize + 31 * nOut)),
-        totalIn - getAvailableSats());
+      const estimate = Math.ceil(feeRate * estimateVsize());
       // Whatever the outputs do not claim goes to the miner.
       if (fee - estimate > Math.max(1000, Math.min(estimate / 2, 10000))) {
         questions.push(`The miner fee would be ${fee} sats (${pct(fee)}% of the inputs), ` +
           `but your fee rate needs about ${estimate}.\n\n` +
           'Anything not assigned to an output goes to the miner. To keep it, tick Wipe on an output.');
       }
-      // A mistyped rate raises the estimate too, and Wipe always pays the
-      // estimate, so neither question above would notice.
+      // Small coins can lose a large share to a rate that is not unusual.
       if (questions.length === 0 && fee * 4 > totalIn) {
-        questions.push(`The miner fee would be ${fee} sats (${pct(fee)}% of the inputs) ` +
-          `at a fee rate of ${feeRate} sat/vB.`);
+        questions.push(`The miner fee would be ${fee} sats (${pct(fee)}% of the inputs)` + (fee > estimate
+          ? `, but your fee rate of ${feeRate} sat/vB needs about ${estimate}. Ticking Wipe on an output keeps the rest.`
+          : ` at a fee rate of ${feeRate} sat/vB.`));
       }
       const tipSats = parseInt(document.getElementById('tipSats').value) || 0;
       if (tipSats * 20 > totalIn) {
@@ -2755,8 +2961,7 @@
       const map = new Map();
       document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
         const inputs = row.querySelectorAll('input');
-        const txid = inputs[0].value.trim().toLowerCase();
-        const vout = parseInt(inputs[1].value);
+        const { txid, vout } = rowCoin(row);
         const spk = (inputs[3] ? inputs[3].value : '').trim().toLowerCase();
         if (txid && Number.isInteger(vout) && spk) map.set(`${txid}:${vout}`, spk);
       });
@@ -2788,7 +2993,7 @@
         if (!isWitnessProgramScript(spk)) return;
         if (inp.finalScriptSig && inp.finalScriptSig.length > 0) {
           const txid = Buffer.from(psbt.txInputs[i].hash).reverse().toString('hex');
-          bad.push(`input ${i} (${txid}:${psbt.txInputs[i].index})`);
+          bad.push(`Input #${i + 1} (${txid}:${psbt.txInputs[i].index})`);
         }
       });
       if (!bad.length) return null;
@@ -2812,7 +3017,7 @@
         const spk = rows.get(`${txid}:${txIn.index}`);
         if (!spk || !isWitnessProgramScript(spk)) return;
         if (txIn.script.length > 0 || !txIn.witness || txIn.witness.length === 0) {
-          bad.push(`input ${i} (${txid}:${txIn.index})`);
+          bad.push(`Input #${i + 1} (${txid}:${txIn.index})`);
         }
       });
       if (!bad.length) return null;
@@ -3053,7 +3258,7 @@
         let problems;
         try { problems = problemsOf(i, outpoint); }
         catch (e) { problems = [`could not be checked (${e.message || e})`]; }
-        [...new Set(problems)].forEach(p => lines.push(`input ${i} (${outpoint}) ${p}`));
+        [...new Set(problems)].forEach(p => lines.push(`Input #${i + 1} (${outpoint}) ${p}`));
       });
       if (!lines.length) return null;
       return `${lines.join('\n')}\n\nDustpan only accepts signatures that lock in every input and output. ` +
@@ -3150,6 +3355,14 @@
         catch (e) { /* fall through */ }
       }
       return null;
+    }
+
+    // bitcoinjs counts inputs from 0 in its errors; every message here counts from 1.
+    function countingFromOne(work) {
+      try { return work(); } catch (e) {
+        throw new Error(String(e.message || e).replace(/\binput #(\d+)/gi,
+          (all, n) => all.replace(n, Number(n) + 1)));
+      }
     }
 
     // True when a PSBT input already carries a signature (partial or final),
@@ -3449,7 +3662,7 @@
     function formState(utxos, outputs, locktime) {
       return {
         content: JSON.stringify([
-          utxos.map(u => [u.txid.toLowerCase(), u.vout, u.value, u.scriptPubKey.toLowerCase()]),
+          utxos.map(u => [u.txid, u.vout, u.value, u.scriptPubKey.toLowerCase()]),
           outputs.map(o => [o.address, o.value]),
         ]),
         locktime: locktime.error ? 'invalid' : locktime.value,
@@ -3486,7 +3699,7 @@
 
     function formatIntentInputs(ins) {
       return ins.map((inp, i) =>
-        `  #${i}: ${inp.hash}:${inp.index} seq=${inp.sequence >>> 0}`
+        `  #${i + 1}: ${inp.hash}:${inp.index} seq=${inp.sequence >>> 0}`
       ).join('\n');
     }
 
@@ -3515,7 +3728,7 @@
         if (a.hash !== b.hash || Number(a.index) !== Number(b.index) || Number(a.sequence) !== Number(b.sequence)) {
           return {
             ok: false,
-            error: `Input #${i} does not match the transaction you created.\n\nIntended:\n${formatIntentInputs(want.inputs)}\n\nGot:\n${formatIntentInputs(got.inputs)}`,
+            error: `Input #${i + 1} does not match the transaction you created.\n\nIntended:\n${formatIntentInputs(want.inputs)}\n\nGot:\n${formatIntentInputs(got.inputs)}`,
           };
         }
       }
@@ -3536,9 +3749,20 @@
       return { ok: true };
     }
 
+    // The output a cached previous transaction has at an outpoint: undefined when
+    // that transaction is not known, null when it has no such output.
+    function cachedPrevout(txid, vout) {
+      if (!rawTxCache.has(txid) || !Number.isInteger(vout)) return undefined;
+      try {
+        const prev = bitcoin.Transaction.fromHex(rawTxCache.get(txid));
+        return prev.getId() === txid ? prev.outs[vout] || null : undefined;
+      } catch (e) { return undefined; }
+    }
+
     // Every amount and script known for one coin must agree: the page's rows,
-    // each PSBT's witnessUtxo, and its previous transaction when that has the
-    // right txid. A key signs over the PSBT's amount while the user sees the
+    // each PSBT's witnessUtxo, its previous transaction when that has the right
+    // txid, and the one this page fetched. Without a PSBT it checks the rows,
+    // which Create does before it builds anything. A key signs over the PSBT's amount while the user sees the
     // page's, so a disagreement must stop everything before any signing.
     // An amount or script that is missing or unreadable is no disagreement.
     function checkPrevoutsAgree(...psbts) {
@@ -3547,15 +3771,21 @@
         if (!known.has(outpoint)) known.set(outpoint, []);
         known.get(outpoint).push({ from, value, script });
       };
-      gatherInputs().forEach(u => add(`${u.txid.toLowerCase()}:${u.vout}`, 'this page',
+      gatherInputs().forEach(u => add(`${u.txid}:${u.vout}`, 'this page',
         u.value >= 0 ? BigInt(u.value) : null, u.scriptPubKey.toLowerCase() || null));
-      const names = new Map();  // outpoint -> "input N (outpoint)"
+      const names = new Map();  // outpoint -> "Input #N (outpoint)"
+      if (!psbts.length) {
+        gatherInputs().forEach((u, i) => {
+          const outpoint = `${u.txid}:${u.vout}`;
+          if (!names.has(outpoint)) names.set(outpoint, `Input #${i + 1} (${outpoint})`);
+        });
+      }
       for (const psbt of psbts) {
         psbt.txInputs.forEach((txIn, i) => {
           const inp = psbt.data.inputs[i];
           const txid = Buffer.from(txIn.hash).reverse().toString('hex');
           const outpoint = `${txid}:${txIn.index}`;
-          if (!names.has(outpoint)) names.set(outpoint, `input ${i} (${outpoint})`);
+          if (!names.has(outpoint)) names.set(outpoint, `Input #${i + 1} (${outpoint})`);
           const addOut = (from, o) =>
             add(outpoint, from, BigInt(o.value), Buffer.from(o.script).toString('hex'));
           if (inp.witnessUtxo) addOut('the PSBT (witnessUtxo)', inp.witnessUtxo);
@@ -3571,6 +3801,12 @@
       }
       const lines = [];
       names.forEach((name, outpoint) => {
+        const [txid, vout] = outpoint.split(':');
+        const prevout = cachedPrevout(txid, parseInt(vout));
+        if (prevout === null) lines.push(`${name}: the previous transaction has no output ${vout}`);
+        else if (prevout) {
+          add(outpoint, 'the previous transaction', BigInt(prevout.value), Buffer.from(prevout.script).toString('hex'));
+        }
         for (const [field, what, unit] of [['value', 'amount', ' sats'], ['script', 'script', '']]) {
           const have = (known.get(outpoint) || []).filter(k => k[field] !== null);
           const other = have.find(k => k[field] !== have[0][field]);
@@ -3589,7 +3825,7 @@
     // comes from its previous transaction when the PSBT carries it (checked
     // against the txid), else the page's row, else the PSBT's own claim.
     function foreignPsbtTotals(psbt) {
-      const rows = new Map(gatherInputs().map(u => [`${u.txid.toLowerCase()}:${u.vout}`, u.value]));
+      const rows = new Map(gatherInputs().map(u => [`${u.txid}:${u.vout}`, u.value]));
       const unknown = [];
       let totalIn = 0, claimed = false;
       psbt.txInputs.forEach((txIn, i) => {
@@ -3608,7 +3844,7 @@
           value = Number(inp.witnessUtxo.value);
           claimed = true;
         }
-        if (value === undefined) unknown.push(i);
+        if (value === undefined) unknown.push(`#${i + 1}`);
         else totalIn += value;
       });
       const totalOut = psbt.txOutputs.reduce((s, o) => s + Number(o.value), 0);
@@ -3746,6 +3982,10 @@
       const box = document.getElementById(containerId);
       if (!box) return;
       if (!hex) { box.style.display = 'none'; box.innerHTML = ''; return; }
+      // A new final transaction: a confirmed TXID belongs to the earlier one. Any
+      // other message (rejected, outcome unknown) stays to be acted on. A preview
+      // on the Create card replaces nothing on the Broadcast card.
+      if (containerId === 'finalTxPreview' && broadcastConfirmed()) document.getElementById('broadcastResult').innerText = '';
       const offline = !!window.__OFFLINE_BUILD__;
       box.innerHTML = `
         <div class="tx-preview-toggle">
@@ -3800,9 +4040,23 @@
       const h = Number(e.data.height);
       if (!Number.isFinite(h)) return;
       document.querySelectorAll('.tx-preview-frame').forEach(f => {
-        if (f.contentWindow === e.source) f.style.height = Math.min(Math.max(h, 160), 3000) + 'px';
+        if (f.contentWindow === e.source) f.style.height = Math.min(Math.max(h, 160), 8000) + 'px';
       });
     });
+
+    // A new PSBT after a confirmed broadcast: take the sent transaction off the
+    // Broadcast card. Without its TXID it would look ready to broadcast; with it,
+    // "Sent to the network" would seem to be about the new one. A transaction
+    // that was rejected, or whose outcome is unknown, stays.
+    function forgetSentTransaction() {
+      if (!broadcastConfirmed()) return;
+      finalPsbt = null;
+      finalTxHex = null;
+      renderTxPreview('finalTxPreview', null);
+      document.getElementById('combinedResult').innerText = '';
+      document.getElementById('broadcastResult').innerText = '';
+      document.getElementById('broadcastSection').style.display = 'none';  // until the next Combine
+    }
 
     function hidePsbtResult() {
       renderTxPreview('psbtPreview', null);
@@ -3863,6 +4117,9 @@
       const session = pageSession;
       let kept = false;  // this click has replaced lastPsbt
       try {
+        // Before the waits only to answer at once; the check after them decides.
+        const typo = inputRowsProblem();
+        if (typo) return alert(typo);
         // Both waits come before the form is read. Everything after them is
         // synchronous, so the form cannot change under a Create in progress.
         // Attempt to fetch any missing raw transactions for nonWitnessUtxo.
@@ -3876,6 +4133,8 @@
         await refreshTipHeightIfStale();
         if (pageSession !== session) return;
 
+        const inputsProblem = inputRowsProblem();
+        if (inputsProblem) return alert(inputsProblem);
         const utxoRows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
         const utxos = gatherInputs();
         // The rule: every input needs either its private key (WIF) or complete
@@ -3912,6 +4171,11 @@
           if (!ok) return;
         }
 
+        // A typed amount, script or output index can contradict the previous
+        // transaction just fetched.
+        const rowsErr = checkPrevoutsAgree();
+        if (rowsErr) throw new Error(rowsErr);
+
         const feeRateVal = parseFloat(document.getElementById('feeRate').value);
         if (!feeRateVal || feeRateVal <= 0) return alert('Enter a fee rate.');
 
@@ -3927,7 +4191,7 @@
         const totalOut = outputs.reduce((s, o) => s + o.value, 0);
         const fee = totalIn - totalOut;
         if (fee < 0) return alert('Outputs exceed inputs! Reduce output amounts.');
-        for (const question of costlyAmountQuestions(utxos, totalIn, fee)) {
+        for (const question of costlyAmountQuestions(totalIn, fee)) {
           if (!confirm(`${question}\n\nContinue anyway?`)) return;
         }
 
@@ -3941,7 +4205,6 @@
         }
 
         const psbt = createPsbtFromInputs(utxos, outputs, 0, '', lt.value);
-        // A typed amount can contradict the previous transaction just fetched.
         const prevoutErr = checkPrevoutsAgree(psbt);
         if (prevoutErr) throw new Error(prevoutErr);
         document.getElementById('feeCalc').textContent = `Transaction fee: ${fee} sats`;
@@ -3961,16 +4224,16 @@
             const wifVal = getRowWif(utxoRows[i]);
             if (!wifVal) continue;
             try {
-              signInputWithWif(psbt, i, wifVal, net);
+              countingFromOne(() => signInputWithWif(psbt, i, wifVal, net));
             } catch (e) {
-              signFailures.push(`input ${i} (${utxos[i].txid}:${utxos[i].vout}): ${e.message}`);
+              signFailures.push(`Input #${i + 1} (${utxos[i].txid}:${utxos[i].vout}): ${e.message}`);
             }
           }
           if (signFailures.length) {
             throw new Error('Could not sign:\n' + signFailures.join('\n'));
           }
 
-          psbt.finalizeAllInputs();
+          countingFromOne(() => psbt.finalizeAllInputs());
           const signedHex = psbt.extractTransaction().toHex();
           const signedErr = checkFinalTx(signedHex, psbt);  // self-check
           if (signedErr) throw new Error(signedErr);
@@ -4007,6 +4270,7 @@
         document.getElementById('qrDisplay').style.display = 'none';
         if (window._qrInterval) { clearInterval(window._qrInterval); window._qrInterval = null; }
         document.getElementById('wifSignResult').style.display = 'none';
+        forgetSentTransaction();
         // Show the result before the preview iframe work so a decoder/preview
         // failure cannot leave a successful PSBT invisible to the user.
         document.getElementById('psbtResult').style.display = '';
@@ -4166,10 +4430,9 @@
         utxoRows.forEach(row => {
           const wifVal = getRowWif(row);
           if (!wifVal) return;
-          const inputs = row.querySelectorAll('input');
-          const txid = inputs[0].value.trim().toLowerCase();
-          const vout = parseInt(inputs[1].value);
-          wifByOutpoint.set(`${txid}:${vout}`, wifVal);
+          const { txid, vout } = rowCoin(row);
+          // Without a valid output index the row matches no input: reported below.
+          wifByOutpoint.set(`${txid}:${Number.isInteger(vout) ? vout : '(invalid output index)'}`, wifVal);
         });
 
         let wifSigned = 0;
@@ -4192,10 +4455,10 @@
             return;
           }
           try {
-            signInputWithWif(combined, i, wifVal, network);
+            countingFromOne(() => signInputWithWif(combined, i, wifVal, network));
             wifSigned++;
           } catch (e) {
-            signFailures.push(`input ${i} (${txid}:${txIn.index}): ${e.message}`);
+            signFailures.push(`Input #${i + 1} (${txid}:${txIn.index}): ${e.message}`);
           }
         });
         if (signFailures.length) {
@@ -4219,7 +4482,7 @@
 
         const preErr = checkPsbtFinalizedInputs(combined);
         if (preErr) throw new Error(preErr);
-        combined.finalizeAllInputs();
+        countingFromOne(() => combined.finalizeAllInputs());
         const extractedHex = combined.extractTransaction().toHex();
         const postErr = checkFinalTx(extractedHex, combined);
         if (postErr) throw new Error(postErr);
@@ -4411,7 +4674,7 @@
           document.getElementById('feeRate').value = rate;
           document.querySelectorAll('.fee-preset').forEach(b => b.classList.remove('active'));
           btn.classList.add('active');
-          updateFeeCalc();
+          updateOutputPercentages();  // the Wipe amount follows the rate
         }
       });
     });
@@ -4734,7 +4997,9 @@
 
     function updateTipAddress() {
       const net = document.getElementById('network').value;
-      document.getElementById('tipAddress').value = TIP_ADDRESSES[net] || TIP_ADDRESSES.mainnet;
+      const tip = document.getElementById('tipAddress');
+      tip.value = TIP_ADDRESSES[net] || TIP_ADDRESSES.mainnet;
+      syncAddressEcho(tip, document.getElementById('tipAddressFull'));
     }
 
     // CSP (script-src 'self') forbids inline onclick="" handlers, so the
@@ -4785,22 +5050,21 @@
       hidePsbtResult();
       const feeRateSat = parseFloat(document.getElementById('feeRate').value) || 0;
       const utxos = document.querySelectorAll('[data-utxo]');
-      const nIn   = utxos.length;
-      const nOut  = Math.max(1, document.querySelectorAll('[data-output]').length) + getTipOutputCount();
       const totalIn = Array.from(utxos).reduce((s, r) => s + (+r.querySelectorAll('input')[2].value || 0), 0);
 
       let feeText = '';
-      const roughVsize = Math.ceil(10.5 + 68 * nIn + 31 * nOut);
       let estFee = 0;
       if (totalIn > 0 && feeRateSat > 0) {
-        estFee = Math.ceil(feeRateSat * roughVsize);
-        const available = Math.max(0, totalIn - estFee);
+        const vsize = estimateVsize();
+        estFee = Math.ceil(feeRateSat * vsize);
         const totalOut = Array.from(document.querySelectorAll('#outputContainer [data-output]'))
           .reduce((s, r) => s + (parseInt(r.querySelector('.output-value').value) || 0), 0)
           + (parseInt(document.getElementById('tipSats').value) || 0);
-        const remaining = Math.max(0, totalIn - totalOut);
-        const remainPct = totalIn > 0 ? (remaining / totalIn * 100).toFixed(2) : '0.00';
-        feeText = `Estimated fee: ${estFee} sats (${roughVsize} vB) | Available: ${remaining} sats (${remainPct}%)`;
+        const sats = n => n.toLocaleString('en-US');
+        feeText = `Estimated fee: ${sats(estFee)} sats (${vsize} vB, ${(estFee / totalIn * 100).toFixed(2)}%)`;
+        // Money no output claims goes to the miner on top of the estimate.
+        const unassigned = totalIn - totalOut - estFee;
+        if (unassigned > 0) feeText += ` | Unassigned: ${sats(unassigned)} sats`;
       } else if (totalIn > 0) {
         feeText = '(enter fee rate to estimate fee)';
       }
@@ -4845,6 +5109,11 @@
 
     document.getElementById('utxoContainer')
         .addEventListener('input', () => { updateOutputPercentages(); });
+    // Address types differ in size, so the Wipe amount follows the address too.
+    // (The amount fields have their own listener.)
+    document.getElementById('outputContainer').addEventListener('input', (e) => {
+      if (e.target.classList.contains('output-address')) updateOutputPercentages();
+    });
     document.getElementById('feeRate')
         .addEventListener('input', () => {
           document.querySelectorAll('.fee-preset').forEach(b => b.classList.remove('active'));
@@ -4895,7 +5164,7 @@
         get hdState() { return hd; },
         get XPUB_ADDRESS_TYPES() { return XPUB_ADDRESS_TYPES; },
         refreshAllScriptLabels, downloadPsbt,
-        getAvailableSats, gatherOutputs, updateOutputPercentages,
+        getAvailableSats, estimateVsize, gatherOutputs, updateOutputPercentages,
         handleWipeToggle, recalcWipeOutput, renderQrToCanvas, hidePsbtResult,
         addPsbtToList, removePsbtFromList, renderPsbtList,
         handleScannedQR, handleBBQrPart,
@@ -4907,7 +5176,7 @@
         isWif, fetchUtxosFromWif, allUtxosHaveWif, someUtxosHaveWif,
         getRowWif, setRowWif, clearRowWif, syncWifUi, bindWifControls,
         escapeHtml, validateUtxoShape, rememberAddressOrigin,
-        outputOriginFields, knownOriginFor, setHdFingerprint, clearHdOrigins, gatherInputs,
+        outputOriginFields, knownOriginFor, setHdFingerprint, clearHdOrigins, gatherInputs, outpointsOnPage,
         // Sighash policy
         sighashName, isStrictDerSignature, checkPsbtSighashes, checkFinalTxSighashes, checkFinalTx,
         checkPrevoutsAgree, foreignPsbtTotals,
