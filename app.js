@@ -1941,7 +1941,7 @@
         clearRowWif(div);
         div.remove();
         removeOrphanedSourceLabels();
-        updateFeeCalc();
+        updateOutputPercentages();  // tip preset + wipe value follow the inputs
         updateStepLayout();
       });
 
@@ -3676,7 +3676,7 @@
       const h = Number(e.data.height);
       if (!Number.isFinite(h)) return;
       document.querySelectorAll('.tx-preview-frame').forEach(f => {
-        if (f.contentWindow === e.source) f.style.height = Math.min(Math.max(h, 160), 1400) + 'px';
+        if (f.contentWindow === e.source) f.style.height = Math.min(Math.max(h, 160), 3000) + 'px';
       });
     });
 

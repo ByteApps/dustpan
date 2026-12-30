@@ -233,7 +233,7 @@ and money-flow diagram for the transaction in a **Transaction Preview** block on
   page's DOM (where WIFs live) even though it is served from the same host. The transaction goes in
   the URL `#fragment` (`decoderUrl(hex, embed)`), which browsers never send to a server. The only
   inbound message honoured is `{type:'psbt-decoder:height'}` from that frame's window, clamped to
-  160–1400 px. No decoder code runs in this page's context, so the pinned-import rule is untouched.
+  160–3000 px. No decoder code runs in this page's context, so the pinned-import rule is untouched.
 - Decoder side: `?embed=1` shows verdict + stats + money flow with the security checks collapsed
   under a clickable heading; `?network=` selects address encoding; the page posts its height after
   render/resize. The verdict says "…before broadcasting" once every input is signed.

@@ -2431,8 +2431,8 @@ def run_tests(page, base_url):
         loaded = False
     h = page.evaluate("() => document.querySelector('#psbtPreview .tx-preview-frame').style.height")
     test("preview: decoder embed loaded from submodule and reported its height", loaded, f"height={h!r}")
-    test("preview: reported height clamped to [160, 1400]px",
-         loaded and 160 <= int(h[:-2]) <= 1400, h)
+    test("preview: reported height clamped to [160, 3000]px",
+         loaded and 160 <= int(h[:-2]) <= 3000, h)
 
     # Collapse / expand via the heading; the link inside the heading does not toggle
     page.click("#psbtPreview .tx-preview-toggle h3")
@@ -3208,6 +3208,8 @@ def run_tests(page, base_url):
     phone = page.context.new_page()
     phone.set_viewport_size({"width": 390, "height": 844})
     phone.add_init_script("window.__TEST_MODE__ = true;")
+    # No backend: a fee rate arriving late clears the created PSBT and its preview
+    phone.route("https://mempool.space/**", lambda route, req: route.abort())
     phone.goto(page.url)
     phone.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
     phone.select_option("#network", "mainnet")
@@ -3233,6 +3235,51 @@ def run_tests(page, base_url):
     phone.click("#addInputButton")
     test("an empty manual row does not say its script is invalid",
          "Invalid" not in phone.text_content("[data-utxo] .script-label"))
+    test("phone: a long source address wraps inside its label", phone.evaluate(
+        "() => { const l = document.querySelector('.utxo-source-label'); return l.scrollWidth <= l.clientWidth; }"))
+    phone_txid_fits = phone.evaluate("""() => {
+      window._fn.showCard('cardBroadcast');
+      document.getElementById('broadcastSection').style.display = '';
+      const r = document.getElementById('broadcastResult'); r.textContent = 'TXID: ' + 'ab'.repeat(32);
+      return r.clientWidth > 0 && r.scrollWidth <= r.clientWidth;
+    }""")
+    test("phone: the broadcast TXID is shown in full", phone_txid_fits)
+
+    phone.wait_for_function("() => document.querySelector('.fee-preset').textContent.includes('N/A')", timeout=15000)
+    # The preview opens by default up to PREVIEW_OPEN_MAX_INPUTS inputs: on a
+    # phone its list must fit the frame, or the outputs hide below its edge.
+    phone.evaluate("""() => {
+      const tx = new window._bitcoin.Psbt(), B = window._Buffer;
+      const spk = i => B.from('0014' + String(i).padStart(2, '0').repeat(20), 'hex');
+      for (let i = 0; i < window._fn.PREVIEW_OPEN_MAX_INPUTS; i++)
+        tx.addInput({ hash: 'ab'.repeat(32), index: i, witnessUtxo: { script: spk(i), value: 100000n } });
+      for (let i = 0; i < 3; i++) tx.addOutput({ script: spk(50 + i), value: 300000n });
+      window._fn.showCard('cardCreate');
+      document.getElementById('psbtResult').style.display = '';
+      window._fn.renderTxPreview('psbtPreview', tx.toHex());
+    }""")
+    phone_frame = phone.frame_locator("#psbtPreview .tx-preview-frame")
+    phone_frame.locator(".flow-list li").first.wait_for(timeout=15000)
+    phone.wait_for_timeout(500)
+    phone_doc = phone_frame.locator("body").evaluate(
+        "() => ({ rows: document.querySelectorAll('.flow-list li').length, full: document.documentElement.scrollHeight, shown: innerHeight })")
+    test("phone: a 10-input preview fits its frame without inner scrolling",
+         phone_doc["rows"] == 14 and phone_doc["full"] <= phone_doc["shown"] + 4, f"{phone_doc}")
+
+    # Removing a manual coin must shrink a percentage tip with it
+    phone.evaluate("""() => {
+      document.querySelectorAll('[data-utxo] .remove').forEach(b => b.click());
+      document.querySelector('.tip-preset[data-pct="0.99"]').click();
+      for (const sats of [10000000, 100000]) {
+        document.getElementById('addInputButton').click();
+        const v = [...document.querySelectorAll('[data-utxo]')].pop().querySelectorAll('input')[2];
+        v.value = sats; v.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    }""")
+    tip_both = phone.input_value("#tipSats")
+    phone.evaluate("() => document.querySelector('[data-utxo] .remove').click()")
+    tip_one = phone.input_value("#tipSats")
+    test("removing a manual coin recalculates the tip", (tip_both, tip_one) == ("99990", "990"), f"{tip_both} -> {tip_one}")
     phone.close()
 
     section("46. Vendored Dependencies (no CDN)")
