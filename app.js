@@ -533,6 +533,7 @@
       const want = String(txid || '').trim().toLowerCase();
       if (!/^[0-9a-f]{64}$/.test(want)) throw new Error('Invalid txid');
       if (rawTxCache.has(want)) return rawTxCache.get(want);
+      if (window.__OFFLINE_BUILD__) throw new Error('Offline build: no network lookups');
       const base = getMempoolBaseUrl();
       // Bounded: this is awaited inside the Create click; a stalled
       // mempool.space response used to hang creation with no feedback.
@@ -1985,7 +1986,7 @@
       const updateLabel = () => {
         const net  = getSelectedNetwork();
         const addr = decodeAddressFromScript(scriptInput.value.trim(), net);
-        labelSpan.textContent = addr ? addr : 'Invalid scriptPubKey';
+        labelSpan.textContent = addr ? addr : scriptInput.value.trim() ? 'Invalid scriptPubKey' : '';
         colourField(scriptInput, !!addr);
         updateFeeCalc();        // fee recalculates when value box edited
       };
@@ -4339,7 +4340,9 @@
         const pct = totalIn > 0 ? (tipSats / totalIn * 100).toFixed(2) : '0.00';
         tipSummaryEl.textContent = `${tipSats} sats | ${pct}%`;
       } else {
-        tipSummaryEl.textContent = 'No tip';
+        // Before any coin is added the amount is 0, but a selected percentage will apply
+        const pct = document.querySelector('.tip-preset.active')?.dataset.pct;
+        tipSummaryEl.textContent = Number(pct) > 0 && totalIn === 0 ? `${pct}%` : 'No tip';
       }
     }
 

@@ -3204,6 +3204,37 @@ def run_tests(page, base_url):
     reset_fetch()
 
     # ========================================================
+    section("45c. Phone layout")
+    phone = page.context.new_page()
+    phone.set_viewport_size({"width": 390, "height": 844})
+    phone.add_init_script("window.__TEST_MODE__ = true;")
+    phone.goto(page.url)
+    phone.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
+    phone.select_option("#network", "mainnet")
+    phone_addr = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+    test("tip summary names the selected percentage before any coin is added",
+         phone.text_content("#tipSummary") == "0.99%", phone.text_content("#tipSummary"))
+    phone.evaluate("""(a) => {
+      const l = document.createElement('div'); l.className = 'utxo-source-label';
+      l.textContent = 'From: ' + a + ' (P2WPKH) '; document.getElementById('utxoContainer').appendChild(l);
+      document.querySelector('.output-address').value = a;
+    }""", phone_addr)
+    test("phone: nothing runs off the side of the screen",
+         phone.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth"))
+    phone_fit = phone.evaluate("""() => {
+      const box = s => document.querySelector(s).getBoundingClientRect(), card = box('#cardCreate');
+      const inside = s => box(s).right <= card.right && box(s).left >= card.left;
+      const share = (s, row) => box(s).width / box(row).width;
+      return { address: share('.output-address', '[data-output] .row'), fetch: share('#fetchAddress', '#utxoFetchGroup .row'),
+               inside: ['[data-output] .remove', '.utxo-source-label', '#fetchUtxosBtn'].every(inside) };
+    }""")
+    test("phone: address boxes get the full width of their row", phone_fit["address"] > 0.98 and phone_fit["fetch"] > 0.98, f"{phone_fit}")
+    test("phone: buttons and labels stay inside the card", phone_fit["inside"], f"{phone_fit}")
+    phone.click("#addInputButton")
+    test("an empty manual row does not say its script is invalid",
+         "Invalid" not in phone.text_content("[data-utxo] .script-label"))
+    phone.close()
+
     section("46. Vendored Dependencies (no CDN)")
     # ========================================================
     # index.html was switched from 8 pinned CDN (esm.sh/jsdelivr) ES module
@@ -3344,6 +3375,16 @@ def run_tests(page, base_url):
     non_primary = [r for r in offline_requests if r != offline_url]
     test("offline: zero non-primary requests at load", non_primary == [], f"{non_primary}")
     test("offline: no page errors at load", offline_page_errors == [], f"{offline_page_errors}")
+
+    # A typed txid must not even attempt a lookup (the CSP would block it, noisily)
+    offline_csp_errors = []
+    offline_page.on("console", lambda m: offline_csp_errors.append(m.text) if m.type == "error" else None)
+    offline_page.click("#addInputButton")
+    offline_page.fill("[data-utxo] input[placeholder=txid]", "ab" * 32)
+    offline_page.press("[data-utxo] input[placeholder=txid]", "Tab")
+    offline_page.wait_for_timeout(300)
+    test("offline: typing a txid attempts no lookup", offline_csp_errors == [], f"{offline_csp_errors[:1]}")
+    offline_page.click("[data-utxo] .remove")
 
     # --- (b) window.__vendor + test hook present ---
     test("offline: window.__vendor exists", offline_page.evaluate("() => !!window.__vendor") is True)

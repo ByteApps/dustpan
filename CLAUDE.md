@@ -215,7 +215,7 @@ addresses), every taproot input must carry it:
   reject a finalizable PSBT.
 
 ### Transaction Preview (PSBT Decoder submodule)
-`psbt-decoder/` is a **git submodule** of [ObjSal/psbt-decoder](https://github.com/ObjSal/psbt-decoder),
+`psbt-decoder/` is a **git submodule** of [ByteApps/psbt-decoder](https://github.com/ByteApps/psbt-decoder),
 pinned to a reviewed commit (run `git submodule update --init` after cloning; bump the pin
 deliberately with `git -C psbt-decoder checkout <sha>` + commit). It renders the verdict, stats
 and money-flow diagram for the transaction in a **Transaction Preview** block on both cards:
