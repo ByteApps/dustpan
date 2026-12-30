@@ -2568,6 +2568,30 @@ def large_sections(browser, base):
         test(f"new PSBT during the send ({says}): keys and intent stay, the sent one is not shown as unsent",
              bool(first) and same and keys_held() == [False, True] and txid in text() and says in text()
              and tx() == (None if says == "was broadcast." else first), f"{same} {keys_held()} {dialogs}")
+    # The answer comes while the next Create still looks coins up: nothing new is on the page yet
+    srv["posts"].clear()
+    sweep("T.coins('p2wpkh', 1)", True)
+    create()
+    click("#broadcastTx")
+    click("#backToCreate")
+    extra = page.evaluate("() => { const k = T.coins('p2pkh', 1)[0]; T.addCoin(k, true); return [k.txid, k.prev.toHex()]; }")
+    srv["txs"][extra[0]] = extra[1]
+    srv["tx"] = lambda txid, n: None
+    srv["held"].clear()
+    page.click("#createPsbt")
+    page.wait_for_timeout(300)
+    ready = bool(srv["held"]) and page.text_content("#createPsbt").startswith("Checking coins")
+    txid = answer_post()
+    test("answer while a Create is still running: told in an alert, no key and no intent is dropped",
+         ready and keys_held() == [True, True] and page.evaluate("() => !!window._fn.intentSnapshot") and card()["result"] == ""
+         and [t for t, _ in dialogs] == ["alert"] and txid in text() and "was broadcast." in text(), f"{ready} {keys_held()} {card()} {dialogs}")
+    dialogs.clear()
+    srv["tx"] = lambda txid, n: (200, {}, srv["txs"][txid])
+    for t, rt in srv["held"]:
+        rt.fulfill(status=200, headers={"Access-Control-Allow-Origin": "*"}, body=srv["txs"][t])
+    page.wait_for_timeout(500)
+    test("and that Create goes on to sign both coins", tx() is not None and txid_of(tx()) != txid and not dialogs, f"{dialogs}")
+
     srv["posts"].clear()
     sweep("T.coins('p2wpkh', 1)", True)
     create()
@@ -2688,6 +2712,196 @@ def large_sections(browser, base):
       document.getElementById('network').value = 'mainnet'; out.push(F.estimateVsize());
       document.getElementById('network').value = 'testnet'; out.push(F.estimateVsize()); return out; }""")
     test("an address counts by its type, on its own network only", sizes == [42, 54, 42, 54, 42, 54], f"{sizes}")
+
+    # ----------------------------------------------------------
+    section("Large O. The button says it is signing before the page freezes")
+    # ----------------------------------------------------------
+    page.evaluate("""() => {
+      T.stopCounting();
+      const raf = window.requestAnimationFrame, later = window.setTimeout, sign = window._bitcoin.Psbt.prototype.signInput;
+      const held = [];
+      // Paint waits stay open until releasePaint(). 200 is the limit in afterPaint().
+      T.holdPaint = () => { window.requestAnimationFrame = f => (held.push(f), 0);
+        window.setTimeout = (f, ms, ...a) => ms === 200 ? (held.push(f), 0) : later.call(window, f, ms, ...a); };
+      T.releasePaint = () => { window.requestAnimationFrame = raf; window.setTimeout = later; held.splice(0).forEach(f => f()); };
+      T.noFrames = () => { window.requestAnimationFrame = () => 0; };
+      // What the button had shown, and whether a frame came, when the first key was used.
+      T.watchFirst = (sel) => { const b = document.querySelector(sel); let frame = false; T.first = null; T.signCalls = 0;
+        const seen = new MutationObserver(() => raf.call(window, () => { frame = true; }));
+        seen.observe(b, { childList: true, characterData: true, subtree: true });
+        window._bitcoin.Psbt.prototype.signInput = function (...a) {
+          if (!T.signCalls++) { T.first = [b.textContent, b.disabled, frame]; seen.disconnect(); }
+          return sign.apply(this, a); }; };
+    }""")
+    CREATE, COMBINE, ONE_CLICK = "#createPsbt", "#combinePsbt", "Create, Sign & Finalize"
+
+    def button(sel):
+        return [page.text_content(sel), page.is_disabled(sel)]
+
+    def start(sel, hold=True):
+        """Click; with hold the paint wait stays open until release()."""
+        dialogs.clear()
+        page.evaluate("(hold) => { T.countSigning(); if (hold) T.holdPaint(); }", hold)
+        page.click(sel)
+        page.wait_for_timeout(250)
+
+    def release(sel):
+        page.evaluate("() => T.releasePaint()")
+        settle(sel)
+
+    def settle(sel):
+        for _ in range(100):
+            page.wait_for_timeout(100)
+            if page.is_enabled(sel):
+                break
+        page.wait_for_timeout(150)
+
+    def signed():
+        return page.evaluate("() => T.signCalls")
+
+    sweep("T.coins('p2wpkh', 51)", True)
+    page.evaluate("(sel) => T.watchFirst(sel)", CREATE)
+    page.click(CREATE)
+    settle(CREATE)
+    first = page.evaluate("() => T.first")
+    test("Create, 51 keys: said, and painted, before the first signature",
+         first == ["Signing 51 coins, please wait…", True, True] and made() == [51, False, True] and not dialogs, f"{first} {made()} {dialogs}")
+    test("Create: the button is back after it", button(CREATE) == [ONE_CLICK, False], f"{button(CREATE)}")
+
+    sweep("T.coins('p2wpkh', 51)", True)
+    start(CREATE)
+    waiting = [button(CREATE), made(), list(dialogs)]
+    page.evaluate("() => { document.getElementById('createPsbt').onclick(); document.getElementById('feeRate').value = '3'; }")
+    page.wait_for_timeout(100)
+    release(CREATE)
+    paid = page.evaluate("""() => [5100000 - Number(window._fn.lastPsbt.txOutputs[0].value), Math.ceil(window._fn.estimateVsize() * 3),
+      window._fn.formChangedSinceCreate()]""")
+    test("Create, clicked twice in the wait: each coin is signed once", waiting == [["Signing 51 coins, please wait…", True], NOTHING, []]
+         and made() == [51, False, True] and not dialogs, f"{waiting} {made()} {dialogs}")
+    test("Create reads the form after the wait: the fee typed meanwhile is the one paid", abs(paid[0] - paid[1]) <= 1 and paid[2] is False, f"{paid}")
+
+    sweep("T.coins('p2wpkh', 51)", True)
+    start(CREATE)
+    waiting = button(CREATE)
+    page.evaluate("() => window._fn.resetAll()")
+    now = button(CREATE)
+    release(CREATE)
+    test("Create, reset in the wait: button free at once, nothing made or said", waiting[1] and now == ["Create PSBT", False]
+         and made() == NOTHING and not dialogs and button(CREATE) == now, f"{waiting} {now} {made()} {dialogs}")
+
+    sweep("T.coins('p2wpkh', 51)", True)
+    page.fill("#feeRate", "1200")
+    accept[0] = False
+    start(CREATE)
+    waiting = [button(CREATE)[1], list(dialogs)]
+    release(CREATE)
+    test("Create, question refused: asked only after the wait, nothing signed, button back", waiting == [True, []]
+         and [t for t, _ in dialogs] == ["confirm"] and made() == NOTHING and button(CREATE) == [ONE_CLICK, False], f"{waiting} {made()} {dialogs}")
+    sweep("T.coins('p2wpkh', 51)", True)
+    type_key("() => T.key('p2wpkh').kp.toWIF()")
+    start(CREATE)
+    waiting = button(CREATE)[1]
+    release(CREATE)
+    test("Create, a key that does not fit: the error is told, button back", waiting and "Could not sign" in text()
+         and made()[1:] == [False, False] and button(CREATE) == [ONE_CLICK, False], f"{made()} {dialogs} {button(CREATE)}")
+
+    sweep("T.coins('p2wpkh', 51)")
+    start(CREATE)
+    waiting = button(CREATE)
+    release(CREATE)
+    test("Create for a PSBT only: Creating…", waiting == ["Creating…", True] and made() == UNSIGNED
+         and button(CREATE) == ["Create PSBT", False], f"{waiting} {made()} {dialogs}")
+    sweep("T.coins('p2wpkh', 50)", True)
+    start(CREATE)
+    settle(CREATE)
+    test("control: 50 coins do not wait", made() == [50, False, True] and not dialogs, f"{made()} {dialogs}")
+    page.evaluate("() => T.releasePaint()")
+    for how in ("no frames", "hidden tab"):
+        sweep("T.coins('p2wpkh', 51)")
+        if how == "no frames":
+            page.evaluate("() => T.noFrames()")
+        else:
+            page.evaluate("() => Object.defineProperty(document, 'hidden', { value: true, configurable: true })")
+        start(CREATE, hold=how == "hidden tab")
+        page.wait_for_timeout(1500)
+        test(f"control: {how}: Create goes on all the same", made() == UNSIGNED and button(CREATE) == ["Create PSBT", False], f"{made()} {dialogs}")
+        page.evaluate("() => { delete document.hidden; T.releasePaint(); }")
+
+    def to_combine(count=51, keys=True):
+        """A PSBT with the first coin signed elsewhere, uploaded; the other keys are here."""
+        sweep(f"T.coins('p2wpkh', {count})")
+        if keys:
+            page.evaluate("""() => { document.querySelectorAll('#utxoContainer [data-utxo]').forEach((r, i) => i && window._fn.setRowWif(r, COINS[i].kp.toWIF()));
+              window._fn.updateStepLayout(); }""")
+        create()
+        page.evaluate("""(keys) => { const p = T.created(); COINS.forEach((k, i) => keys && i || T.sign(p, i, k, 1));
+          T.upload(p); T.again = () => T.upload(p); }""", keys)
+        page.click("#nextToSign")
+
+    IDLE = ["Combine & Finalize", False]
+    to_combine()
+    page.evaluate("(sel) => T.watchFirst(sel)", COMBINE)
+    page.click(COMBINE)
+    settle(COMBINE)
+    first = page.evaluate("() => T.first")
+    test("Combine, 50 keys here: said, and painted, before the first signature",
+         first == ["Signing 50 coins, please wait…", True, True] and made() == [50, False, True] and not dialogs, f"{first} {made()} {dialogs}")
+    test("Combine: the button is back after it", button(COMBINE) == IDLE, f"{button(COMBINE)}")
+    # The same file once more while the finished transaction is being sent
+    srv["posts"].clear()
+    srv["hold_post"] = True
+    sent = tx()
+    click("#broadcastTx")
+    page.evaluate("() => T.again()")
+    start(COMBINE)
+    waiting = button(COMBINE)
+    txid = answer_post()
+    kept = [sum(keys_held()), page.evaluate("() => !!window._fn.intentSnapshot"), [t for t, _ in dialogs], txid in text()]
+    dialogs.clear()
+    release(COMBINE)
+    test("Combine, an earlier broadcast answered in the wait: keys and intent stay, Combine finishes", waiting[1]
+         and kept == [50, True, ["alert"], True] and signed() == 50 and tx() == sent and not dialogs, f"{waiting} {kept} {signed()} {dialogs}")
+    srv["hold_post"] = False
+
+    to_combine()
+    start(COMBINE)
+    waiting = [button(COMBINE), signed(), list(dialogs)]
+    page.evaluate("() => { document.getElementById('combinePsbt').onclick(); document.getElementById('feeRate').value = '3'; window._fn.updateOutputPercentages(); }")
+    page.wait_for_timeout(100)
+    accept[0] = False
+    release(COMBINE)
+    test("Combine, clicked twice and the form edited in the wait: asked once, after it; refused, no key is used",
+         waiting == [["Signing 50 coins, please wait…", True], 0, []] and [t for t, _ in dialogs] == ["confirm"]
+         and signed() == 0 and tx() is None and button(COMBINE) == IDLE, f"{waiting} {signed()} {dialogs} {button(COMBINE)}")
+    accept[0] = True
+    start(COMBINE)
+    waiting = button(COMBINE)[1]
+    page.click("#psbtList button")
+    release(COMBINE)
+    test("Combine, the file removed in the wait: an error, no key is used, button back", waiting and "Please upload" in text()
+         and signed() == 0 and tx() is None and button(COMBINE) == IDLE, f"{waiting} {signed()} {dialogs}")
+    page.evaluate("() => T.again()")
+    start(COMBINE)
+    waiting = button(COMBINE)[1]
+    click(".step-indicator .step >> nth=0")
+    now = button(COMBINE)
+    dialogs.clear()
+    release(COMBINE)
+    test("Combine, reset in the wait: button free at once, nothing signed or said", waiting and now == IDLE and button(COMBINE) == IDLE
+         and signed() == 0 and tx() is None and not dialogs, f"{waiting} {now} {signed()} {dialogs}")
+    for count, keys in ((3, True), (51, False)):
+        to_combine(count, keys)
+        start(COMBINE)
+        test(f"control: Combine of {count} coins, keys here: {keys}: does not wait", tx() is not None and button(COMBINE) == IDLE and not dialogs,
+             f"{dialogs}")
+        page.evaluate("() => T.releasePaint()")
+    sweep("T.coins('p2wpkh', 1001)", True)
+    start(CREATE)
+    waiting = button(CREATE)
+    page.evaluate("() => window._fn.resetAll()")
+    release(CREATE)
+    test("Create, 1,001 keys: how long it takes", waiting == ["Signing 1,001 coins, please wait… (about a minute)", True]
+         and made() == NOTHING, f"{waiting} {dialogs}")
     page.context.close()
 
 

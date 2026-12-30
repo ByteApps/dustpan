@@ -481,6 +481,7 @@ origin is left out entirely.
   was rejected, or whose outcome is unknown, stays.
 - Messages count inputs from 1 ("Input #1"). bitcoinjs counts from 0: `countingFromOne()` corrects its errors.
 - Create does its network waits before it reads the form; everything after them is synchronous.
+- Above 50 coins the clicked button says "Signing 1,468 coins, please wait…" ("Creating…" for a PSBT). `afterPaint()` waits for that to show, 200 ms at most: in Create as the last wait before the form is read, in Combine (`combining`) before anything is read or asked. Never wait between a question and signing.
 - Broadcast shows the locally computed TXID. Another TXID from the node means "outcome unknown", and
   the keys stay. If the page was reset or another transaction was created or combined during the send, the
   answer is told in an alert only and changes no key or intent. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).

@@ -41,6 +41,8 @@
     // The Create that is running, or null. One left behind by a reset does not
     // block the new page: see updateCreateButton().
     let creating = null;  // { session, progress }
+    // The same for a Combine that waits for its button to be painted.
+    let combining = null;
     let latestLookup = 0;
     const outputVsizes = new Map();  // "network|address" -> vB, see outputVsize()
     // Call before the first await. stale(): the page was reset or the network
@@ -2118,8 +2120,9 @@
         broadcastSection.style.display = 'none';
       }
 
-      // Update Create button text
+      // Update the buttons' text
       updateCreateButton();
+      updateCombineButton();
 
       // Reset to step 1
       setStep(1);
@@ -2132,6 +2135,33 @@
       button.disabled = !!running;
       button.textContent = (running && running.progress) ||
         (allUtxosHaveWif() ? 'Create, Sign & Finalize' : 'Create PSBT');
+    }
+
+    function updateCombineButton() {
+      const running = combining && combining.session === pageSession ? combining : null;
+      const button = document.getElementById('combinePsbt');
+      button.disabled = !!running;
+      button.textContent = running ? running.progress : 'Combine & Finalize';
+    }
+
+    // Signing freezes the page: 1,468 coins took 68 s. With more coins than this
+    // the clicked button says so first.
+    const BUSY_LABEL_COINS = 50;
+
+    function signingLabel(coins) {
+      return `Signing ${coins.toLocaleString('en-US')} coin${coins === 1 ? '' : 's'}, please wait…` +
+        (coins > 1000 ? ' (about a minute)' : '');
+    }
+
+    // Resolves once the browser has painted, or after 200 ms: a tab that gets
+    // hidden paints no frames. The page can change meanwhile, so call this before
+    // the form is read and compare pageSession after it.
+    function afterPaint() {
+      if (document.hidden) return Promise.resolve();
+      return new Promise(resolve => {
+        setTimeout(resolve, 200);
+        requestAnimationFrame(() => setTimeout(resolve, 0));  // the callback itself runs before the paint
+      });
     }
 
     function resetAll() {
@@ -4379,8 +4409,8 @@
       const mine = creating = { session: pageSession, progress: '' };
       updateCreateButton();
       try {
-        await createTransaction((checked, total, stalled) => {
-          mine.progress = stalled ? 'Server not answering, retrying…' : `Checking coins: ${checked} of ${total}`;
+        await createTransaction((text) => {
+          mine.progress = text;
           updateCreateButton();
         });
       } finally {
@@ -4389,7 +4419,7 @@
       }
     };
 
-    async function createTransaction(onProgress) {
+    async function createTransaction(showProgress) {
       // After every await below: a reset or network switch since the click means
       // the form now belongs to a new page. Stop without a word; going on would
       // create, or even sign, a transaction nobody asked for.
@@ -4399,16 +4429,23 @@
         // Before the waits only to answer at once; the check after them decides.
         const typo = inputRowsProblem() || tooLargeProblem();
         if (typo) return alert(typo);
-        // Both waits come before the form is read. Everything after them is
+        // All waits come before the form is read. Everything after them is
         // synchronous, so the form cannot change under a Create in progress.
         // Offline build: no network to fetch from. missingPrevTxProblem() below
         // refuses the coins that cannot do without.
         if (!window.__OFFLINE_BUILD__) {
-          await fetchAllNonWitnessUtxos(onProgress).catch(() => {});
+          await fetchAllNonWitnessUtxos((checked, total, stalled) => showProgress(
+            stalled ? 'Server not answering, retrying…' : `Checking coins: ${checked} of ${total}`)).catch(() => {});
           if (pageSession !== session) return;
         }
         await refreshTipHeightIfStale();
         if (pageSession !== session) return;
+        const coins = document.querySelectorAll('#utxoContainer [data-utxo]').length;  // for the label only
+        if (coins > BUSY_LABEL_COINS) {
+          showProgress(allUtxosHaveWif() ? signingLabel(coins) : 'Creating…');
+          await afterPaint();
+          if (pageSession !== session) return;
+        }
 
         const inputsProblem = inputRowsProblem() || tooLargeProblem();
         if (inputsProblem) return alert(inputsProblem);
@@ -4664,6 +4701,25 @@
 
     // Combine & Finalize: read from accumulator
     document.getElementById('combinePsbt').onclick = async () => {
+      if (combining && combining.session === pageSession) return;
+      const rows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
+      const keys = rows.filter(row => !!getRowWif(row)).length;
+      if (!psbtAccumulator.length || !keys || rows.length <= BUSY_LABEL_COINS) return combineAndFinalize();
+      // The only wait comes before anything is read or asked, so what the user
+      // confirms is what gets signed.
+      const mine = combining = { session: pageSession, progress: signingLabel(keys) };
+      updateCombineButton();
+      try {
+        await afterPaint();
+        if (pageSession === mine.session) combineAndFinalize();
+      } finally {
+        if (combining === mine) combining = null;
+        updateCombineButton();
+      }
+    };
+
+    // Synchronous from start to end; keep it so.
+    function combineAndFinalize() {
       if (psbtAccumulator.length === 0) {
         return alert("Please upload PSBT files or scan QR codes first");
       }
@@ -4793,7 +4849,7 @@
       } catch (e) {
         alert("Error combining/finalizing PSBTs: " + e.message);
       }
-    };
+    }
 
     document.getElementById('broadcastTx').onclick = async () => {
       if (!finalTxHex) return alert("No finalized transaction available");
@@ -4832,7 +4888,7 @@
       const session = pageSession;
       const sentHex = finalTxHex, sentIntent = intentSnapshot;
       const sentRows = document.querySelectorAll('#utxoContainer [data-utxo]');
-      const stillShown = () => pageSession === session && finalTxHex === sentHex && !creating &&
+      const stillShown = () => pageSession === session && finalTxHex === sentHex && !creating && !combining &&
         (intentSnapshot === sentIntent || !intentSnapshot);  // null: this one was already reported sent
       const sentTxid = bitcoin.Transaction.fromHex(sentHex).getId();
       const tellLate = (outcome) => alert(`TXID:\n${sentTxid}\n\nThe transaction sent before ` +
@@ -5332,6 +5388,7 @@
         previousNetwork = e.target.value;
         endPageSession();  // running lookups belong to the old network
         updateCreateButton();
+        updateCombineButton();
         clearHdOrigins();  // derived addresses belong to one network
         rawTxCache.clear();
       }
