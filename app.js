@@ -2369,6 +2369,26 @@
       return outputs;
     }
 
+    // gatherOutputs() skips a row that lacks an address or an amount, and the
+    // skipped money would go to the miner, or leave the tip as the only output.
+    // So Create refuses such a row. A completely empty row is harmless.
+    function outputRowsProblem() {
+      const rows = Array.from(document.querySelectorAll('#outputContainer [data-output]')).map((r, i) => ({
+        n: i + 1,
+        address: r.querySelector('.output-address').value.trim(),
+        value: parseInt(r.querySelector('.output-value').value) || 0,
+      }));
+      const noAddress = rows.find(r => !r.address && r.value > 0);
+      if (noAddress) return `Output #${noAddress.n} has ${noAddress.value} sats but no address. Enter the destination address.`;
+      const noValue = rows.find(r => r.address && r.value <= 0);
+      if (noValue) {
+        return `Output #${noValue.n} has an address but would receive nothing. ` +
+          'Enter an amount, lower the tip or fee rate, or remove the output.';
+      }
+      if (!rows.some(r => r.address)) return 'Add at least one output with address and value.';
+      return null;
+    }
+
     function recalcTipIfPreset() {
       const activeBtn = document.querySelector('.tip-preset.active');
       if (!activeBtn) return;
@@ -3792,8 +3812,9 @@
         if (!feeRateVal || feeRateVal <= 0) return alert('Enter a fee rate.');
 
         recalcWipeOutput();
+        const outputsProblem = outputRowsProblem();
+        if (outputsProblem) return alert(outputsProblem);
         const outputs = gatherOutputs();
-        if (!outputs.length) return alert('Add at least one output with address and value.');
 
         const net = getSelectedNetwork();
 
@@ -3802,6 +3823,15 @@
         const totalOut = outputs.reduce((s, o) => s + o.value, 0);
         const fee = totalIn - totalOut;
         if (fee < 0) return alert('Outputs exceed inputs! Reduce output amounts.');
+        // Whatever the outputs do not claim goes to the miner.
+        const expectedFee = totalIn - getAvailableSats();
+        if (fee - expectedFee > Math.max(1000, expectedFee / 2)) {
+          const ok = confirm(
+            `The miner fee would be ${fee} sats (${(fee / totalIn * 100).toFixed(2)}% of the inputs), ` +
+            `but your fee rate needs about ${expectedFee}.\n\n` +
+            `Anything not assigned to an output goes to the miner. To keep it, tick Wipe on an output.\n\nContinue anyway?`);
+          if (!ok) return;
+        }
 
         const lt = validateLocktime();
         if (lt.error) return alert(lt.error);

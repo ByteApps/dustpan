@@ -472,7 +472,8 @@ Each output row has a value (sats) field, a small read-only percentage label bel
 - **Available sats**: `getAvailableSats()` returns `totalInput - estimatedFee` using rough vsize heuristic `ceil(10.5 + 68*nIn + 31*nOut)`. The `nOut` count includes the tip output when tip sats > 0 (via `getTipOutputCount()`).
 - **Fee rate required**: The fee rate field is collapsible with a chevron toggle and summary showing the current rate + estimated fee when collapsed.
 - **Wipe calculation**: `recalcWipeOutput()` subtracts tip sats from available balance when calculating wipe output value.
-- **Percentage warning**: If outputs don't sum to ~100% of available sats and no wipe output exists, a `confirm()` dialog warns the user. Leftover becomes extra miner fee.
+- **Output rows must be complete** (`outputRowsProblem()`): Create refuses a row with an amount but no address, or an address but no amount, and a form with no destination at all. `gatherOutputs()` skips such rows, so without the check the money went to the miner or the tip became the only output.
+- **Leftover warning**: whatever the outputs do not claim becomes miner fee. Create asks via `confirm()` when the fee exceeds the estimate by more than 1000 sats and by more than half.
 
 ### Tip Section
 Collapsible section below Fee Rate with preset buttons and per-network donation addresses.

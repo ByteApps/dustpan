@@ -4,6 +4,10 @@
 These assert post-hardening behavior. Against unfixed main they must fail.
 """
 
+# Fee rate 700 throughout: these forms leave a round 10,000-110,000 sats as the fee. At a low
+# rate Create would rightly ask about the leftover, which is not what these tests are about
+# (test_psbt_builder.py section 45d is).
+
 from __future__ import annotations
 
 import http.server
@@ -135,7 +139,7 @@ SIGNING_HELPERS_JS = r"""() => {
     rows.forEach(([k, wif]) => T.addRow(k, wif));
     T.dest = T.key('p2wpkh').address;
     F.addOutput(null, T.dest, value || 90000);
-    document.getElementById('feeRate').value = '1';
+    document.getElementById('feeRate').value = '700';
     F.updateOutputPercentages();
   };
   // Count WIF signing without changing it.
@@ -567,7 +571,7 @@ def signing_sections(browser, base):
     page.evaluate("() => { document.getElementById('outputContainer').innerHTML = ''; }")
     page.evaluate("([a, b]) => { window._fn.addOutput(null, a, 90000); window._fn.addOutput(null, b, 90000); }",
                   [w[0]["change"], w[1]["change"]])
-    page.fill("#feeRate", "1")
+    page.fill("#feeRate", "700")
 
     def origins():
         return page.evaluate(
@@ -773,7 +777,7 @@ def signing_sections(browser, base):
         page.click('.tip-preset[data-pct="0"]')
         page.evaluate("(a) => { document.getElementById('outputContainer').innerHTML = '';"
                       " window._fn.addOutput(null, a, 90000); }", wal["change"]["address"])
-        page.fill("#feeRate", "1")
+        page.fill("#feeRate", "700")
         page.fill(".xpub-xfp", wal["xfp"])
         page.uncheck("#softwareSignerOverride")
         return page.locator("#utxoContainer [data-utxo]").count() == 1
@@ -1374,7 +1378,7 @@ def signing_sections(browser, base):
                   T.addRow(T.key('p2wpkh'), wif);
                   window._fn.addOutput(null, T.key('p2wpkh').address, 90000);
                   document.querySelector('.tip-preset[data-pct="0"]').click();
-                  document.getElementById('feeRate').value = '1';
+                  document.getElementById('feeRate').value = '700';
                   window._fn.updateOutputPercentages();
                 }""", wif)
                 dialogs.clear()
@@ -1407,7 +1411,7 @@ def signing_sections(browser, base):
     ready = start_lookup("address")
     state["hold"] = False
     page.evaluate("() => T.addRow(T.key('p2wpkh'), false)")
-    page.evaluate("() => { document.getElementById('feeRate').value = '1'; }")
+    page.evaluate("() => { document.getElementById('feeRate').value = '700'; }")
     state["hold_tx"] = True
     page.click("#createPsbt")
     ready = ready and waiting("tx", 1)
@@ -1598,7 +1602,7 @@ def signing_sections(browser, base):
               T.addRow(T.key('p2wpkh'), true);
               window._fn.addOutput(null, T.key('p2wpkh').address, 90000);
               document.querySelector('.tip-preset[data-pct="0"]').click();
-              document.getElementById('feeRate').value = '1';
+              document.getElementById('feeRate').value = '700';
               window._fn.updateOutputPercentages();
             }""")
             click("#createPsbt")
@@ -1959,7 +1963,7 @@ def main():
                   window._fn.addFetchedInput('dd'.repeat(32), 0, 100000, spk, p2w.address, null, kp.toWIF());
                   document.getElementById('outputContainer').innerHTML = '';
                   window._fn.addOutput(null, dest, 90000);
-                  document.getElementById('feeRate').value = '1';
+                  document.getElementById('feeRate').value = '700';
                   // Create intent
                   const utxos = [{ txid: 'dd'.repeat(32), vout: 0, value: 100000, scriptPubKey: spk, wif: kp.toWIF() }];
                   const psbt = window._fn.createPsbtFromInputs(utxos, [{ address: dest, value: 90000 }], 0, '');

@@ -3280,7 +3280,65 @@ def run_tests(page, base_url):
     phone.evaluate("() => document.querySelector('[data-utxo] .remove').click()")
     tip_one = phone.input_value("#tipSats")
     test("removing a manual coin recalculates the tip", (tip_both, tip_one) == ("99990", "990"), f"{tip_both} -> {tip_one}")
+    # The signing QR must be on the screen whole, or a wallet cannot scan it
+    phone.evaluate("""() => {
+      document.querySelectorAll('.card').forEach(c => c.classList.toggle('hidden', c.id !== 'cardCreate'));
+      const c = document.getElementById('psbtQrCanvas'); c.width = c.height = 350;
+      for (let e = c; e && e.id !== 'cardCreate'; e = e.parentElement) if (getComputedStyle(e).display === 'none') e.style.display = 'block';
+    }""")
+    phone_qr = phone.evaluate("""() => { const r = document.getElementById('psbtQrCanvas').getBoundingClientRect();
+      return { left: r.left, right: r.right, w: r.width, h: r.height, screen: innerWidth, page: document.documentElement.scrollWidth }; }""")
+    test("phone: the signing QR fits the screen and stays square",
+         phone_qr["w"] > 300 and phone_qr["left"] >= 0 and phone_qr["right"] <= phone_qr["screen"] == phone_qr["page"]
+         and abs(phone_qr["w"] - phone_qr["h"]) < 1, f"{phone_qr}")
+    test("empty result boxes are hidden", phone.evaluate(
+        "() => { const r = document.getElementById('combinedResult'); r.textContent = ''; return getComputedStyle(r).display; }") == "none")
     phone.close()
+
+    section("45d. Create refuses to lose money to the miner or the tip")
+    # (coins, address, typed amount or None for Wipe, custom tip or None) -> dialog text, outputs
+    for name, coins, addr, amount, tip, says, outs in [
+        ("normal sweep", [100000], phone_addr, None, None, None, [98728, 990]),
+        ("destination address forgotten", [100000], "", None, None, "no address", None),
+        ("tip uses up the coin", [5200], phone_addr, None, 5000, "receive nothing", None),
+        ("half the coin is not assigned", [100000], phone_addr, 50000, None, "miner fee would be 49010", None),
+        ("nothing filled in", [100000], "", 0, None, "Add at least one output", None),
+    ]:
+        gp = page.context.new_page()
+        gp.route("https://mempool.space/**", lambda route, req: route.abort())
+        gp.add_init_script("window.__TEST_MODE__ = true;")
+        said = []
+        gp.on("dialog", lambda d, said=said: (said.append(d.message), d.dismiss()))
+        gp.goto(page.url)
+        gp.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
+        gp.select_option("#network", "mainnet")
+        gp.wait_for_function("() => document.querySelector('.fee-preset').textContent.includes('N/A')", timeout=15000)
+        gp.fill("#feeRate", "2")
+        gp.evaluate("""([coins, addr, amount, tip]) => {
+          const put = (e, v) => { e.value = v; e.dispatchEvent(new Event('input', { bubbles: true })); };
+          coins.forEach((sats, i) => {
+            document.getElementById('addInputButton').click();
+            const r = [...document.querySelectorAll('[data-utxo]')].pop(), f = r.querySelectorAll('input');
+            put(f[0], 'ab'.repeat(32)); put(f[1], i); put(f[2], sats);
+            put(r.querySelector('.script-input'), '0014' + '11'.repeat(20));
+          });
+          put(document.querySelector('.output-address'), addr);
+          if (amount !== null) { document.querySelector('.output-wipe').click(); put(document.querySelector('.output-value'), amount || ''); }
+          if (tip !== null) put(document.getElementById('tipSats'), tip);
+          window._fn.setLocktimeMode('none');
+          document.getElementById('softwareSignerOverride').checked = true;
+        }""", [coins, addr, amount, tip])
+        gp.click("#createPsbt")
+        if says:
+            for _ in range(80):
+                if said: break
+                gp.wait_for_timeout(100)
+        else:
+            gp.wait_for_selector("#psbtResult", state="visible", timeout=15000)
+        got = gp.evaluate("""() => document.getElementById('psbtResult').style.display === 'none' ? null
+          : window._bitcoin.Psbt.fromHex(document.getElementById('psbtHex').textContent.trim()).txOutputs.map(o => Number(o.value))""")
+        test(f"create, {name}", got == outs and (says in said[0] if says and said else not says and not said), f"outputs={got} said={said}")
+        gp.close()
 
     section("46. Vendored Dependencies (no CDN)")
     # ========================================================
@@ -3482,7 +3540,7 @@ def run_tests(page, base_url):
         document.querySelector('.tip-preset[data-pct="0"]').classList.add('active');
         document.getElementById('tipSats').value = '';
     }""")
-    offline_page.fill("#feeRate", "1")
+    offline_page.fill("#feeRate", "200")
     offline_page.evaluate("() => window._fn.setLocktimeMode('none')")
     offline_page.evaluate("() => { document.getElementById('softwareSignerOverride').checked = true; }")
     offline_page.click("#createPsbt")
