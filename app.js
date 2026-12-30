@@ -695,13 +695,21 @@
       });
     }
 
+    // A row's coin as every reader must see it. The txid is lower case, as in
+    // rawTxCache and in a PSBT. The output index is digits only, NaN for anything
+    // else: parseInt() reads "0zz" as 0, which would match a coin the row does not name.
+    function rowCoin(row) {
+      const [txid, vout] = Array.from(row.querySelectorAll('input'), input => input.value.trim());
+      const index = /^\d+$/.test(vout) ? Number(vout) : NaN;
+      return { txid: txid.toLowerCase(), vout: index <= 0xffffffff ? index : NaN };
+    }
+
     // Outpoints of the input rows already on the page.
     function outpointsOnPage() {
       const keys = new Set();
       document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
-        const inputs = row.querySelectorAll('input');
-        const txid = inputs[0].value.trim().toLowerCase();
-        if (txid) keys.add(`${txid}:${parseInt(inputs[1].value)}`);
+        const { txid, vout } = rowCoin(row);
+        if (txid) keys.add(`${txid}:${vout}`);
       });
       return keys;
     }
@@ -722,8 +730,8 @@
     async function fetchAllNonWitnessUtxos() {
       const txids = new Set();
       document.querySelectorAll('[data-utxo]').forEach(row => {
-        const txid = row.querySelector('input').value.trim();
-        if (txid && txid.length === 64) txids.add(txid);
+        const { txid } = rowCoin(row);
+        if (txid.length === 64) txids.add(txid);
       });
       const promises = Array.from(txids).map(txid => fetchRawTx(txid));
       await Promise.allSettled(promises);
@@ -987,6 +995,9 @@
       feeApplied = seq;
 
       if (fees) {
+        // A slower tier never costs more than a faster one: Slow is applied at load.
+        fees.halfHourFee = Math.min(fees.halfHourFee, fees.fastestFee);
+        fees.hourFee = Math.min(fees.hourFee, fees.halfHourFee);
         feeRates = { key, fastest: fees.fastestFee };
         buttons.forEach(btn => {
           const speed = btn.dataset.speed;
@@ -2132,8 +2143,8 @@
       // Auto-fetch raw tx when txid field loses focus
       const txidInput = div.querySelector('input');
       txidInput.addEventListener('blur', async () => {
-        const tid = txidInput.value.trim();
-        if (tid && tid.length === 64 && !rawTxCache.has(tid)) {
+        const { txid: tid } = rowCoin(div);
+        if (tid.length === 64 && !rawTxCache.has(tid)) {
           try { await fetchRawTx(tid); } catch (e) { /* silent */ }
         }
       });
@@ -2447,11 +2458,11 @@
     function inputRowsProblem() {
       const rows = document.querySelectorAll('#utxoContainer [data-utxo]');
       for (const [i, row] of rows.entries()) {
-        const [txid, vout] = Array.from(row.querySelectorAll('input'), input => input.value.trim());
-        if (!/^[0-9a-f]{64}$/i.test(txid)) {
+        const { txid, vout } = rowCoin(row);
+        if (!/^[0-9a-f]{64}$/.test(txid)) {
           return `Input #${i + 1}: the txid must be exactly 64 characters, 0-9 and a-f, with nothing after it.`;
         }
-        if (!/^\d+$/.test(vout) || Number(vout) > 0xffffffff) {
+        if (!Number.isInteger(vout)) {
           return `Input #${i + 1}: the output index (vout) must be a whole number from 0 to 4294967295, digits only.`;
         }
       }
@@ -2462,13 +2473,12 @@
     function gatherInputs() {
       return Array.from(document.querySelectorAll('#utxoContainer [data-utxo]')).map(row => {
         const inputs = row.querySelectorAll('input');
-        const [txidInput, voutInput, valueInput, scriptInput] = inputs;
+        const [, , valueInput, scriptInput] = inputs;
         const xfpInput = row.querySelector('.hw-xfp');
         const pathInput = row.querySelector('.hw-path');
         const pubkeyInput = row.querySelector('.hw-pubkey');
         return {
-          txid: txidInput.value.trim(),
-          vout: parseInt(voutInput.value),
+          ...rowCoin(row),
           value: parseInt(valueInput.value),
           scriptPubKey: scriptInput.value.trim(),
           xfp: xfpInput ? xfpInput.value.trim() : '',
@@ -2646,13 +2656,14 @@
 
     // A likely typo. Only mainnet has a fee market to compare with; above 1000
     // is unusual anywhere. A preset is no exception: one is applied at load without
-    // a click, and a backend's answer can be wrong.
+    // a click, and a backend's answer can be wrong. One that is wrong in every tier
+    // agrees with itself, so mainnet asks above 200 whatever the fastest rate is.
     function isUnusualFeeRate(feeRate) {
       if (feeRate > 1000) return true;
       if (document.getElementById('network').value !== 'mainnet') return false;
       const fastest = fastestFeeRate();
       if (!fastest) return feeRate > 100;
-      return feeRate > Math.max(10, 3 * fastest);
+      return feeRate > Math.min(200, Math.max(10, 3 * fastest));
     }
 
     // Amounts that are valid but look like a mistake. Returns the questions to
@@ -2950,8 +2961,7 @@
       const map = new Map();
       document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
         const inputs = row.querySelectorAll('input');
-        const txid = inputs[0].value.trim().toLowerCase();
-        const vout = parseInt(inputs[1].value);
+        const { txid, vout } = rowCoin(row);
         const spk = (inputs[3] ? inputs[3].value : '').trim().toLowerCase();
         if (txid && Number.isInteger(vout) && spk) map.set(`${txid}:${vout}`, spk);
       });
@@ -2983,7 +2993,7 @@
         if (!isWitnessProgramScript(spk)) return;
         if (inp.finalScriptSig && inp.finalScriptSig.length > 0) {
           const txid = Buffer.from(psbt.txInputs[i].hash).reverse().toString('hex');
-          bad.push(`input ${i} (${txid}:${psbt.txInputs[i].index})`);
+          bad.push(`Input #${i + 1} (${txid}:${psbt.txInputs[i].index})`);
         }
       });
       if (!bad.length) return null;
@@ -3007,7 +3017,7 @@
         const spk = rows.get(`${txid}:${txIn.index}`);
         if (!spk || !isWitnessProgramScript(spk)) return;
         if (txIn.script.length > 0 || !txIn.witness || txIn.witness.length === 0) {
-          bad.push(`input ${i} (${txid}:${txIn.index})`);
+          bad.push(`Input #${i + 1} (${txid}:${txIn.index})`);
         }
       });
       if (!bad.length) return null;
@@ -3248,7 +3258,7 @@
         let problems;
         try { problems = problemsOf(i, outpoint); }
         catch (e) { problems = [`could not be checked (${e.message || e})`]; }
-        [...new Set(problems)].forEach(p => lines.push(`input ${i} (${outpoint}) ${p}`));
+        [...new Set(problems)].forEach(p => lines.push(`Input #${i + 1} (${outpoint}) ${p}`));
       });
       if (!lines.length) return null;
       return `${lines.join('\n')}\n\nDustpan only accepts signatures that lock in every input and output. ` +
@@ -3345,6 +3355,14 @@
         catch (e) { /* fall through */ }
       }
       return null;
+    }
+
+    // bitcoinjs counts inputs from 0 in its errors; every message here counts from 1.
+    function countingFromOne(work) {
+      try { return work(); } catch (e) {
+        throw new Error(String(e.message || e).replace(/\binput #(\d+)/gi,
+          (all, n) => all.replace(n, Number(n) + 1)));
+      }
     }
 
     // True when a PSBT input already carries a signature (partial or final),
@@ -3644,7 +3662,7 @@
     function formState(utxos, outputs, locktime) {
       return {
         content: JSON.stringify([
-          utxos.map(u => [u.txid.toLowerCase(), u.vout, u.value, u.scriptPubKey.toLowerCase()]),
+          utxos.map(u => [u.txid, u.vout, u.value, u.scriptPubKey.toLowerCase()]),
           outputs.map(o => [o.address, o.value]),
         ]),
         locktime: locktime.error ? 'invalid' : locktime.value,
@@ -3681,7 +3699,7 @@
 
     function formatIntentInputs(ins) {
       return ins.map((inp, i) =>
-        `  #${i}: ${inp.hash}:${inp.index} seq=${inp.sequence >>> 0}`
+        `  #${i + 1}: ${inp.hash}:${inp.index} seq=${inp.sequence >>> 0}`
       ).join('\n');
     }
 
@@ -3710,7 +3728,7 @@
         if (a.hash !== b.hash || Number(a.index) !== Number(b.index) || Number(a.sequence) !== Number(b.sequence)) {
           return {
             ok: false,
-            error: `Input #${i} does not match the transaction you created.\n\nIntended:\n${formatIntentInputs(want.inputs)}\n\nGot:\n${formatIntentInputs(got.inputs)}`,
+            error: `Input #${i + 1} does not match the transaction you created.\n\nIntended:\n${formatIntentInputs(want.inputs)}\n\nGot:\n${formatIntentInputs(got.inputs)}`,
           };
         }
       }
@@ -3753,13 +3771,13 @@
         if (!known.has(outpoint)) known.set(outpoint, []);
         known.get(outpoint).push({ from, value, script });
       };
-      gatherInputs().forEach(u => add(`${u.txid.toLowerCase()}:${u.vout}`, 'this page',
+      gatherInputs().forEach(u => add(`${u.txid}:${u.vout}`, 'this page',
         u.value >= 0 ? BigInt(u.value) : null, u.scriptPubKey.toLowerCase() || null));
-      const names = new Map();  // outpoint -> "input N (outpoint)"
+      const names = new Map();  // outpoint -> "Input #N (outpoint)"
       if (!psbts.length) {
         gatherInputs().forEach((u, i) => {
-          const outpoint = `${u.txid.toLowerCase()}:${u.vout}`;
-          if (!names.has(outpoint)) names.set(outpoint, `input ${i} (${outpoint})`);
+          const outpoint = `${u.txid}:${u.vout}`;
+          if (!names.has(outpoint)) names.set(outpoint, `Input #${i + 1} (${outpoint})`);
         });
       }
       for (const psbt of psbts) {
@@ -3767,7 +3785,7 @@
           const inp = psbt.data.inputs[i];
           const txid = Buffer.from(txIn.hash).reverse().toString('hex');
           const outpoint = `${txid}:${txIn.index}`;
-          if (!names.has(outpoint)) names.set(outpoint, `input ${i} (${outpoint})`);
+          if (!names.has(outpoint)) names.set(outpoint, `Input #${i + 1} (${outpoint})`);
           const addOut = (from, o) =>
             add(outpoint, from, BigInt(o.value), Buffer.from(o.script).toString('hex'));
           if (inp.witnessUtxo) addOut('the PSBT (witnessUtxo)', inp.witnessUtxo);
@@ -3807,7 +3825,7 @@
     // comes from its previous transaction when the PSBT carries it (checked
     // against the txid), else the page's row, else the PSBT's own claim.
     function foreignPsbtTotals(psbt) {
-      const rows = new Map(gatherInputs().map(u => [`${u.txid.toLowerCase()}:${u.vout}`, u.value]));
+      const rows = new Map(gatherInputs().map(u => [`${u.txid}:${u.vout}`, u.value]));
       const unknown = [];
       let totalIn = 0, claimed = false;
       psbt.txInputs.forEach((txIn, i) => {
@@ -3826,7 +3844,7 @@
           value = Number(inp.witnessUtxo.value);
           claimed = true;
         }
-        if (value === undefined) unknown.push(i);
+        if (value === undefined) unknown.push(`#${i + 1}`);
         else totalIn += value;
       });
       const totalOut = psbt.txOutputs.reduce((s, o) => s + Number(o.value), 0);
@@ -3964,9 +3982,10 @@
       const box = document.getElementById(containerId);
       if (!box) return;
       if (!hex) { box.style.display = 'none'; box.innerHTML = ''; return; }
-      // A new transaction: a confirmed TXID belongs to the earlier one. Any
-      // other message (rejected, outcome unknown) stays to be acted on.
-      if (broadcastConfirmed()) document.getElementById('broadcastResult').innerText = '';
+      // A new final transaction: a confirmed TXID belongs to the earlier one. Any
+      // other message (rejected, outcome unknown) stays to be acted on. A preview
+      // on the Create card replaces nothing on the Broadcast card.
+      if (containerId === 'finalTxPreview' && broadcastConfirmed()) document.getElementById('broadcastResult').innerText = '';
       const offline = !!window.__OFFLINE_BUILD__;
       box.innerHTML = `
         <div class="tx-preview-toggle">
@@ -4024,6 +4043,20 @@
         if (f.contentWindow === e.source) f.style.height = Math.min(Math.max(h, 160), 8000) + 'px';
       });
     });
+
+    // A new PSBT after a confirmed broadcast: take the sent transaction off the
+    // Broadcast card. Without its TXID it would look ready to broadcast; with it,
+    // "Sent to the network" would seem to be about the new one. A transaction
+    // that was rejected, or whose outcome is unknown, stays.
+    function forgetSentTransaction() {
+      if (!broadcastConfirmed()) return;
+      finalPsbt = null;
+      finalTxHex = null;
+      renderTxPreview('finalTxPreview', null);
+      document.getElementById('combinedResult').innerText = '';
+      document.getElementById('broadcastResult').innerText = '';
+      document.getElementById('broadcastSection').style.display = 'none';  // until the next Combine
+    }
 
     function hidePsbtResult() {
       renderTxPreview('psbtPreview', null);
@@ -4191,16 +4224,16 @@
             const wifVal = getRowWif(utxoRows[i]);
             if (!wifVal) continue;
             try {
-              signInputWithWif(psbt, i, wifVal, net);
+              countingFromOne(() => signInputWithWif(psbt, i, wifVal, net));
             } catch (e) {
-              signFailures.push(`input ${i} (${utxos[i].txid}:${utxos[i].vout}): ${e.message}`);
+              signFailures.push(`Input #${i + 1} (${utxos[i].txid}:${utxos[i].vout}): ${e.message}`);
             }
           }
           if (signFailures.length) {
             throw new Error('Could not sign:\n' + signFailures.join('\n'));
           }
 
-          psbt.finalizeAllInputs();
+          countingFromOne(() => psbt.finalizeAllInputs());
           const signedHex = psbt.extractTransaction().toHex();
           const signedErr = checkFinalTx(signedHex, psbt);  // self-check
           if (signedErr) throw new Error(signedErr);
@@ -4237,6 +4270,7 @@
         document.getElementById('qrDisplay').style.display = 'none';
         if (window._qrInterval) { clearInterval(window._qrInterval); window._qrInterval = null; }
         document.getElementById('wifSignResult').style.display = 'none';
+        forgetSentTransaction();
         // Show the result before the preview iframe work so a decoder/preview
         // failure cannot leave a successful PSBT invisible to the user.
         document.getElementById('psbtResult').style.display = '';
@@ -4396,10 +4430,9 @@
         utxoRows.forEach(row => {
           const wifVal = getRowWif(row);
           if (!wifVal) return;
-          const inputs = row.querySelectorAll('input');
-          const txid = inputs[0].value.trim().toLowerCase();
-          const vout = parseInt(inputs[1].value);
-          wifByOutpoint.set(`${txid}:${vout}`, wifVal);
+          const { txid, vout } = rowCoin(row);
+          // Without a valid output index the row matches no input: reported below.
+          wifByOutpoint.set(`${txid}:${Number.isInteger(vout) ? vout : '(invalid output index)'}`, wifVal);
         });
 
         let wifSigned = 0;
@@ -4422,10 +4455,10 @@
             return;
           }
           try {
-            signInputWithWif(combined, i, wifVal, network);
+            countingFromOne(() => signInputWithWif(combined, i, wifVal, network));
             wifSigned++;
           } catch (e) {
-            signFailures.push(`input ${i} (${txid}:${txIn.index}): ${e.message}`);
+            signFailures.push(`Input #${i + 1} (${txid}:${txIn.index}): ${e.message}`);
           }
         });
         if (signFailures.length) {
@@ -4449,7 +4482,7 @@
 
         const preErr = checkPsbtFinalizedInputs(combined);
         if (preErr) throw new Error(preErr);
-        combined.finalizeAllInputs();
+        countingFromOne(() => combined.finalizeAllInputs());
         const extractedHex = combined.extractTransaction().toHex();
         const postErr = checkFinalTx(extractedHex, combined);
         if (postErr) throw new Error(postErr);
@@ -5143,7 +5176,7 @@
         isWif, fetchUtxosFromWif, allUtxosHaveWif, someUtxosHaveWif,
         getRowWif, setRowWif, clearRowWif, syncWifUi, bindWifControls,
         escapeHtml, validateUtxoShape, rememberAddressOrigin,
-        outputOriginFields, knownOriginFor, setHdFingerprint, clearHdOrigins, gatherInputs,
+        outputOriginFields, knownOriginFor, setHdFingerprint, clearHdOrigins, gatherInputs, outpointsOnPage,
         // Sighash policy
         sighashName, isStrictDerSignature, checkPsbtSighashes, checkFinalTxSighashes, checkFinalTx,
         checkPrevoutsAgree, foreignPsbtTotals,

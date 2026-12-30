@@ -74,6 +74,8 @@ pattern as Fee Rate/Tip/Lock Time) sits near the network dropdown.
   backend.
 - **Fee rates belong to one network and backend** (`feeKey`): switching either clears them (and a rate
   set by a preset, which is applied again when the new rates arrive), and a late answer is dropped.
+- **A slower tier never costs more than a faster one**: `fetchFeeRates()` clamps Med to Fast and Slow to
+  Med, whichever endpoint answered. Slow is applied at load, so {300, 300, 900} must give Slow 300.
 - **Fee-rate fallback chain** (`fetchFeeRates()`): tries mempool.space's `/v1/fees/recommended`
   first; on failure (404/timeout/bad shape, which includes a used rate that is not a finite number
   above 0) falls back to stock esplora's `/fee-estimates` (a JSON
@@ -423,9 +425,10 @@ Coldcard rejects the whole PSBT ("Missing redeem script for output #1"). A wrong
 origin is left out entirely.
 
 ### Confirmations and Running Lookups
-- `isUnusualFeeRate()`: Create asks on mainnet above 3 times the fastest fetched rate (and above 10), or
+- `isUnusualFeeRate()`: Create asks on mainnet above `min(200, max(10, 3 x fastest fetched rate))`, or
   above 100 when none is known (a fetched rate above 1000 counts as none); on every network above 1000.
   A preset's rate is no exception: one is applied at load without a click, and the backend can be wrong.
+  The 200 is for a backend that is wrong in every tier. The question names the fastest rate when known.
   The question about a fee over 25% comes only when no other fee question does.
 - `confirmIfFormChanged()`: if the form was edited after Create, Combine, Broadcast, Download and
   the final-transaction QR ask first and list the outputs of the real transaction.
@@ -434,6 +437,13 @@ origin is left out entirely.
   previous transaction (in the PSBT, or in `rawTxCache`) must agree on each coin's amount and script,
   and the output index must exist. A key signs over the PSBT's amount while the user sees the page's,
   so a disagreement is refused. Create checks the rows before it builds anything.
+- `rowCoin(row)` is the only reader of a row's txid and output index. The txid is lower case, like the keys
+  of `rawTxCache`. The index is digits only, at most 4294967295, else NaN: `parseInt` reads "0zz" as 0. A WIF
+  row edited to such an index after Create matches no input at Combine and is reported.
+- A new "Create PSBT" after a confirmed broadcast takes the sent transaction off the Broadcast card
+  (`forgetSentTransaction()`), so it is neither offered again nor taken for the new one. A transaction that
+  was rejected, or whose outcome is unknown, stays.
+- Messages count inputs from 1 ("Input #1"). bitcoinjs counts from 0: `countingFromOne()` corrects its errors.
 - Create does its network waits before it reads the form; everything after them is synchronous.
 - Broadcast shows the locally computed TXID. Another TXID from the node means "outcome unknown", and
   the keys stay. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).

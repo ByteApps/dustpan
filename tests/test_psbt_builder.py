@@ -2527,8 +2527,8 @@ def run_tests(page, base_url):
     test("rowScriptsByOutpoint: both rows mapped", len(rows) == 2 and
          rows.get("f25dd96b51a5a8e0561eaf9468609b6b215efeef779dd4579374fba974b9c642:0", "").startswith("0014"))
     err = page.evaluate("(h) => window._fn.checkFinalTxWitness(h)", BAD_TX)
-    test("checkFinalTxWitness: flags the P2PKH-style input 0", err is not None and "input 0" in err, str(err)[:80])
-    test("checkFinalTxWitness: does not flag the correct input 1", err is not None and "input 1" not in err)
+    test("checkFinalTxWitness: flags the P2PKH-style input 0", err is not None and "Input #1 (" in err, str(err)[:80])
+    test("checkFinalTxWitness: does not flag the correct input 1", err is not None and "Input #2" not in err)
     test("checkFinalTxWitness: explains the Coldcard Q bug and the fix",
          err is not None and "Coldcard Q" in err and "-signed.psbt" in err)
     test("checkFinalTxWitness: unparsable hex is left to the node (null)", page.evaluate("() => window._fn.checkFinalTxWitness('zz')") is None)
@@ -2541,7 +2541,7 @@ def run_tests(page, base_url):
     page.click("#broadcastTx")
     time.sleep(1)
     test("broadcast: refused with the witness explanation",
-         any("Not broadcasting" in d and "input 0" in d for d in _all_dialogs), f"{_all_dialogs}")
+         any("Not broadcasting" in d and "Input #1 (" in d for d in _all_dialogs), f"{_all_dialogs}")
 
     # Scanned raw tx with the same defect is rejected before it is accepted
     _all_dialogs.clear()
@@ -2597,13 +2597,13 @@ def run_tests(page, base_url):
     }""")
     test("checkPsbtFinalizedInputs: correct finalized PSBT passes", r["okErr"] is None)
     test("checkPsbtFinalizedInputs: legacy finalScriptSig on P2WPKH flagged",
-         r["badErr"] is not None and "input 0" in r["badErr"] and "Coldcard Q" in r["badErr"], str(r["badErr"])[:80])
+         r["badErr"] is not None and "Input #1 (" in r["badErr"] and "Coldcard Q" in r["badErr"], str(r["badErr"])[:80])
     page.evaluate("() => { window._fn.showCard('cardBroadcast'); document.getElementById('combineSection').style.display = ''; }")
     _all_dialogs.clear()
     page.click("#combinePsbt")
     time.sleep(1)
     test("combine: rejects the legacy-finalized PSBT with the explanation",
-         any("input 0" in d and "Coldcard Q" in d for d in _all_dialogs), f"{[d[:80] for d in _all_dialogs]}")
+         any("Input #1 (" in d and "Coldcard Q" in d for d in _all_dialogs), f"{[d[:80] for d in _all_dialogs]}")
     page.evaluate("() => { window._fn.psbtAccumulator.length = 0; window._fn.renderPsbtList(); window._fn.showCard('cardCreate'); }")
 
     # Create-time warnings: xfp + path but no pubkey; account-level path with pubkey
@@ -3338,7 +3338,7 @@ def run_tests(page, base_url):
     # Form: coins, kind (script of the coins), to [(address kind, amount)], tip (custom sats),
     # preset, rate ("fast" = click that preset), wif, decline (which question gets "no"),
     # summary (of the tip), net, fastest (the fetched rate; None = the fetch failed). A case
-    # about another question at 300 to 1000 sat/vB sets fastest, so its rate is not unusual.
+    # about another question at 300 to 1000 sat/vB is on testnet, where that rate is not unusual.
     M, big = 1000000, 10000000
     three = dict(coins=[big], to=[("wpkh", 5000000)], tip=600000, rate=1001)
     three_said = [ask_rate(1001, 4400000, "44.00"), ask_fee(4400000, "44.00", 141141), ask_tip(600000, "6.00")]
@@ -3370,8 +3370,8 @@ def run_tests(page, base_url):
         ("fee 1001 over", [ask_fee(1221, "1.22", 220)], [98779], dict(tip=0, to=[("wpkh", 98779)])),
         ("fee half over", [], [91750], dict(tip=0, rate=50, to=[("wpkh", 91750)])),
         ("fee more than half over", [ask_fee(8251, "8.25", 5500)], [91749], dict(tip=0, rate=50, to=[("wpkh", 91749)])),
-        ("fee 10,000 over", [], [935000], dict(coins=[M], tip=0, rate=500, fastest=400, to=[("wpkh", 935000)])),
-        ("fee 10,001 over", [ask_fee(65001, "6.50", 55000)], [934999], dict(coins=[M], tip=0, rate=500, fastest=400, to=[("wpkh", 934999)])),
+        ("fee 10,000 over", [], [935000], dict(coins=[M], tip=0, rate=500, net="testnet", to=[("wpkh", 935000)])),
+        ("fee 10,001 over", [ask_fee(65001, "6.50", 55000)], [934999], dict(coins=[M], tip=0, rate=500, net="testnet", to=[("wpkh", 934999)])),
         # Taproot inputs are 58 vB, not 68: Wipe pays no more than the rate, and the
         # 10,000 sats that may stay unassigned count from that lower fee
         ("20 Taproot coins, Wipe", [], [334390, 3960], dict(coins=[20000] * 20, kind="tr", rate=50)),
@@ -3381,18 +3381,18 @@ def run_tests(page, base_url):
          dict(coins=[20000] * 21, kind="tr", tip=0, rate=50, to=[("wpkh", 347000)])),
         ("21 Taproot coins, fee 10,001 over", [ask_fee(73001, "34.76", 63000)], [136999],
          dict(coins=[10000] * 21, kind="tr", tip=0, rate=50, to=[("wpkh", 136999)])),
-        ("fee rate 1000", [], [9760000, 99000], dict(coins=[big], rate=1000, fastest=400)),
+        ("fee rate 1000", [], [9760000, 99000], dict(coins=[big], rate=1000, net="testnet")),
         ("fee rate 1001, accepted", [ask_rate(1001, 141141, "1.41")], [9759859, 99000], dict(coins=[big], rate=1001)),
         ("fee rate 1001, declined", [ask_rate(1001, 141141, "1.41")], None, dict(coins=[big], rate=1001, decline=0)),
         # A mistyped rate below 1000: Wipe pays the estimate, so only the fee's share tells
-        ("Wipe at 700, accepted", [ask_share(77000, "77.00", 700)], [23000], dict(tip=0, rate=700, fastest=400)),
-        ("Wipe at 700, declined", [ask_share(77000, "77.00", 700)], None, dict(tip=0, rate=700, fastest=400, decline=0)),
+        ("Wipe at 700, accepted", [ask_share(77000, "77.00", 700)], [23000], dict(tip=0, rate=700, net="testnet")),
+        ("Wipe at 700, declined", [ask_share(77000, "77.00", 700)], None, dict(tip=0, rate=700, net="testnet", decline=0)),
         ("Wipe, fee exactly 25%", [], [33000], dict(coins=[44000], tip=0, rate=100)),
         ("fee exactly 25%", [], [33000], dict(coins=[44000], tip=0, rate=100, to=[("wpkh", 33000)])),
         ("fee one sat above 25%", [ask_share_wipe(11001, "25.00", 100, 11000)], [32999],
          dict(coins=[44000], tip=0, rate=100, to=[("wpkh", 32999)])),
         ("fee above 25% and tip above 5%", [ask_share(42300, "42.30", 300), ask_tip(6000, "6.00")], [51700, 6000],
-         dict(tip=6000, rate=300, fastest=400)),
+         dict(tip=6000, rate=300, net="testnet")),
         ("rate above 1000 and fee above 25%: one fee question", [ask_rate(1001, 110110, "55.05")], [89890],
          dict(coins=[200000], tip=0, rate=1001)),
         ("three questions, all accepted", three_said, [5000000, 600000], three),
@@ -3401,12 +3401,12 @@ def run_tests(page, base_url):
         ("WIF, normal sweep", [], [98728, 990], dict(wif=True)),
         ("WIF, amount 1e5", [no_digits("Output #1")], None, dict(wif=True, to=[("wpkh", "1e5")])),
         ("WIF, custom tip of 293", [tip_dust(293)], None, dict(wif=True, tip=293)),
-        ("WIF, Wipe at 700, declined", [ask_share(77000, "77.00", 700)], None, dict(wif=True, tip=0, rate=700, fastest=400, decline=0)),
-        ("WIF, Wipe at 700, accepted", [ask_share(77000, "77.00", 700)], [23000], dict(wif=True, tip=0, rate=700, fastest=400)),
+        ("WIF, Wipe at 700, declined", [ask_share(77000, "77.00", 700)], None, dict(wif=True, tip=0, rate=700, net="testnet", decline=0)),
+        ("WIF, Wipe at 700, accepted", [ask_share(77000, "77.00", 700)], [23000], dict(wif=True, tip=0, rate=700, net="testnet")),
         ("WIF, fee question declined", [ask_fee(1221, "1.22", 220)], None, dict(wif=True, tip=0, to=[("wpkh", 98779)], decline=0)),
         ("WIF, fee question accepted", [ask_fee(1221, "1.22", 220)], [98779], dict(wif=True, tip=0, to=[("wpkh", 98779)])),
     ]
-    # A mistyped rate: above 3 times the fastest one and above 10, or above 100 when none is known
+    # A mistyped rate: above 3 times the fastest one and above 10, always above 200, or above 100 when none is known
     one = dict(coins=[M], tip=0)
     def at(rate, *says, **form):
         built = None if "decline" in form else [M - math.ceil(110 * rate)]
@@ -3420,6 +3420,12 @@ def run_tests(page, base_url):
         ("fastest 20, 60", at(60, fastest=20)),
         ("fastest 20, 61", at(61, ask_rate_now(61, 20, 6710, "0.67"), fastest=20)),
         ("fastest 20, 61, WIF, declined", at(61, ask_rate_now(61, 20, 6710, "0.67"), fastest=20, wif=True, decline=0)),
+        ("fastest 66, 198", at(198, fastest=66)),
+        ("fastest 66, 199", at(199, ask_rate_now(199, 66, 21890, "2.19"), fastest=66)),
+        ("fastest 67, 200", at(200, fastest=67)),
+        ("fastest 67, 201", at(201, ask_rate_now(201, 67, 22110, "2.21"), fastest=67)),
+        ("fastest 400, 200", at(200, fastest=400)),
+        ("fastest 400, 201", at(201, ask_rate_now(201, 400, 22110, "2.21"), fastest=400)),
         ("fastest 400, 1001", at(1001, ask_rate_now(1001, 400, 110110, "11.01"), fastest=400)),
         ("testnet, 1000", at(1000, net="testnet")),
         ("testnet, fastest 1, 1000", at(1000, net="testnet", fastest=1)),
@@ -3430,16 +3436,22 @@ def run_tests(page, base_url):
     ]]
     def fees(fast, medium, slow):  # text, because 1e999 is a legal JSON number
         return f'{{"fastestFee": {fast}, "halfHourFee": {medium}, "hourFee": {slow}}}'
-    slow_900 = dict(coins=[100000000], wif=True, rate=None, fastest=2, fees=fees(2, 2, 900))  # rate None: nothing clicked or typed
-    cases += [("fast preset at 900, which is the fastest rate: not asked about", [], [M - 99000], dict(one, rate="fast", fastest=900)),
+    # A backend wrong in every tier; rate None: nothing clicked or typed
+    slow_900 = dict(coins=[100000000], wif=True, rate=None, fastest=900, fees=fees(900, 900, 900))
+    cases += [("fast preset at 900, which is the fastest rate, declined", [ask_rate_now(900, 900, 99000, "9.90")], None,
+               dict(one, rate="fast", fastest=900, decline=0)),
               ("fast preset at 1100: a backend can be wrong", [ask_rate(1100, 121000, "12.10")], [M - 121000],
                dict(one, rate="fast", fastest=1100)),
-              ("slow rate of 900 applied at load, fastest 2, declined", [ask_rate_now(900, 2, 126900, "0.13")], None,
+              ("fast preset at 60", [], [M - 6600], dict(one, rate="fast", fastest=60)),
+              ("slow rate of 900 applied at load, declined", [ask_rate_now(900, 900, 126900, "0.13")], None,
                dict(slow_900, decline=0)),
-              ("slow rate of 900 applied at load, fastest 2, accepted", [ask_rate_now(900, 2, 126900, "0.13")],
+              ("slow rate of 900 applied at load, accepted", [ask_rate_now(900, 900, 126900, "0.13")],
                [98883100, 990000], slow_900),
+              ("rates 300, 300, 900: Slow is 300, applied at load and asked about", [ask_rate_now(300, 300, 42300, "0.04")],
+               [98967700, 990000], dict(slow_900, fastest=300, fees=fees(300, 300, 900))),
+              ("rates 2, 2, 900: Slow is 2", [], [99009718, 990000], dict(slow_900, fastest=2, fees=fees(2, 2, 900))),
               ("slow rate of 40 applied at load, fastest 60", [], [M - 4400], dict(one, wif=True, rate=None, fastest=60, fees=fees(60, 50, 40))),
-              ("typed rate, fastest 1000, 900", *at(900, fastest=1000)),
+              ("typed rate, fastest 1000, 900", *at(900, ask_rate_now(900, 1000, 99000, "9.90"), fastest=1000)),
               ("typed rate, fastest 1001 counts as none known, 900", *at(900, ask_rate(900, 99000, "9.90"), fastest=1001)),
               ("typed rate, fastest 300000 counts as none known, 900, declined",
                *at(900, ask_rate(900, 99000, "9.90"), fastest=300000, decline=0)),
@@ -3622,7 +3634,7 @@ def run_tests(page, base_url):
 
     # Create succeeded, then a second one was declined: nothing new is signed, and
     # Broadcast still holds the first transaction and says that it is the old one
-    gp, said, no, _ = open_form(dict(wif=True, tip=0, fastest=400))
+    gp, said, no, _ = open_form(dict(wif=True, tip=0, net="testnet"))
     posted = []
     gp.on("request", lambda req: posted.append(req.post_data) if req.method == "POST" else None)
     first = create(gp, True)
@@ -3672,6 +3684,17 @@ def run_tests(page, base_url):
         return gp.evaluate("() => [document.getElementById('feeRate').value, "
                            "...[...document.querySelectorAll('.fee-preset')].map(b => b.dataset.rate || b.textContent)]")
     test("control: a usable fee answer is applied", after_refresh() == ["1", "3", "2", "1"], f"{after_refresh()}")
+    # A slower tier never costs more than a faster one, whichever endpoint answered
+    for fast, medium, slow, want in ((300, 300, 900, [300, 300, 300]), (5, 9, 7, [5, 5, 5]), (5, 3, 4, [5, 3, 3]),
+                                     (5, 9, 2, [5, 5, 2]), (30, 20, 10, [30, 20, 10])):
+        want = [str(want[2]), *map(str, want)]
+        bodies["/v1/fees/recommended"] = fees(fast, medium, slow)
+        got = after_refresh()
+        test(f"rates {fast}, {medium}, {slow}: no slower tier costs more", got == want, f"{got}")
+        bodies["/v1/fees/recommended"] = "{}"
+        bodies["/fee-estimates"] = f'{{"1": {fast - 0.5}, "3": {medium - 0.5}, "6": {slow - 0.5}}}'
+        got = after_refresh()
+        test(f"fee estimates {fast}, {medium}, {slow}: no slower tier costs more", got == want, f"{got}")
     for bad in ("0", "-5", '"20"', '"NaN"', "null", "1e999", "-1e999", "NaN"):
         for place in range(3):
             rates_sent = [30, 20, 10]
@@ -4045,6 +4068,98 @@ def run_tests(page, base_url):
     seen = ui.evaluate(state)
     test("a new Create clears the old TXID and makes Broadcast green",
          seen["primary"] and seen["said"] == "", f"{seen}")
+    test("a new Create after a one-click send: the sent transaction is gone, no Broadcast button without one",
+         ui.evaluate("() => !window._fn.finalTxHex && !window._fn.finalPsbt && document.getElementById('finalTxPreview').innerHTML === ''"
+                     " && document.getElementById('broadcastSection').style.display === 'none'"))
+    one_click()  # starts with a reset
+    ui.click("#broadcastTx")
+    ui.wait_for_function("() => document.getElementById('broadcastResult').textContent.startsWith('Broadcasted TXID')")
+    # The same page, a second sweep: other coin, new key, no reset
+    ui.click("#backToCreate")
+    ui.evaluate("""() => {
+      document.querySelectorAll('#utxoContainer > *').forEach(e => e.remove());
+      const b = window._bitcoin, kp = window._ECPair.makeRandom({ network: b.networks.bitcoin });
+      const p = b.payments.p2wpkh({ pubkey: kp.publicKey, network: b.networks.bitcoin });
+      window._fn.addFetchedInput('13'.repeat(32), 0, 100000, window._Buffer.from(p.output).toString('hex'),
+        p.address, null, kp.toWIF());
+      window._fn.updateStepLayout();
+    }""")
+    ui.click("#createPsbt")
+    ui.wait_for_selector("#broadcastTx", state="visible")
+    seen = ui.evaluate(state)
+    test("a new final transaction clears the old TXID and makes Broadcast green",
+         seen["primary"] and seen["said"] == "", f"{seen}")
+
+    # A sweep signed elsewhere, combined, sent; then a new Create
+    ui.evaluate("""() => {
+      const F = window._fn, b = window._bitcoin, net = b.networks.bitcoin;
+      F.resetAll();
+      F.setLocktimeMode('none');
+      window.cold = ['14', '15'].map(byte => {
+        const kp = window._ECPair.makeRandom({ network: net }), p = b.payments.p2wpkh({ pubkey: kp.publicKey, network: net });
+        return { kp, txid: byte.repeat(32), address: p.address, spk: window._Buffer.from(p.output).toString('hex') };
+      });
+      window.addCold = i => { const k = window.cold[i]; F.addFetchedInput(k.txid, 0, 100000, k.spk, k.address); F.updateStepLayout(); };
+      window.signCold = i => {
+        const p = b.Psbt.fromHex(document.getElementById('psbtHex').textContent.trim(), { network: net });
+        p.signInput(0, window.cold[i].kp);
+        F.addPsbtToList('signed.psbt', 'file', new Uint8Array(p.toBuffer()));
+      };
+      window.addCold(0);
+    }""")
+    ui.fill("#feeRate", "2")
+    ui.fill(".output-address", ui_addr)
+
+    def create_and_go():
+        ui.evaluate("() => { document.getElementById('psbtHex').textContent = ''; }")  # the previous one
+        ui.click("#createPsbt")
+        ui.wait_for_function("() => document.getElementById('psbtHex').textContent !== ''")
+        ui.click("#nextToSign")
+
+    def broadcast_card():
+        return {**ui.evaluate(state), "done": ui.text_content("#combinedDone"),
+                "txid": ui.evaluate("() => { const h = document.getElementById('combinedResult').textContent.trim();"
+                                    " return h && window._bitcoin.Transaction.fromHex(h).getId(); }")}
+
+    create_and_go()
+    ui.evaluate("() => window.signCold(0)")
+    ui.click("#combinePsbt")
+    ui.wait_for_selector("#broadcastTx", state="visible")
+    seen = broadcast_card()
+    test("combined, not sent: ready to broadcast", seen["primary"] and seen["done"].startswith("Combined and finalized"), f"{seen}")
+    answer["as"] = "rejected"
+    ui.click("#broadcastTx")
+    ui.wait_for_function("() => document.getElementById('broadcastResult').textContent.startsWith('Broadcast REJECTED')")
+    ui.click("#backToCreate")
+    create_and_go()
+    test("a new Create after a rejection keeps that transaction and its message",
+         "REJECTED" in broadcast_card()["said"] and bool(broadcast_card()["txid"]), f"{broadcast_card()}")
+    answer["as"] = "ok"
+    ui.click("#broadcastTx")
+    ui.wait_for_function("() => document.getElementById('broadcastResult').textContent.startsWith('Broadcasted TXID')")
+    sent = broadcast_card()["txid"]
+    ui.click("#backToCreate")
+    # First the same coin again, which leaves the layout as it is, then another one
+    for coin in (0, 1):
+        if coin:
+            ui.evaluate("() => { document.querySelectorAll('#utxoContainer > *').forEach(e => e.remove()); window.addCold(1); }")
+        create_and_go()
+        seen = broadcast_card()
+        test(f"a new Create after a sent combine, coin {coin}: the sent transaction is not offered again",
+             not seen["txid"] and seen["said"] == seen["done"] == "" and not ui.is_visible("#broadcastTx")
+             and ui.evaluate("() => window._fn.finalTxHex") is None and ui.is_visible("#combinePsbt"), f"{seen}")
+        if not coin:  # sent again, for the second round
+            ui.evaluate("() => window.signCold(0)")
+            ui.click("#combinePsbt")
+            ui.wait_for_selector("#broadcastTx", state="visible")
+            ui.click("#broadcastTx")
+            ui.wait_for_function("() => document.getElementById('broadcastResult').textContent.startsWith('Broadcasted TXID')")
+            ui.click("#backToCreate")
+    ui.evaluate("() => window.signCold(1)")
+    ui.click("#combinePsbt")
+    ui.wait_for_selector("#broadcastTx", state="visible")
+    seen = broadcast_card()
+    test("the new combine is ready to broadcast", seen["txid"] not in (None, "", sent) and seen["primary"] and seen["said"] == "" and seen["done"].startswith("Combined and finalized"), f"{seen}")
 
     ui.evaluate("() => { window._fn.resetAll(); window._fn.showCard('cardBroadcast'); document.getElementById('combineSection').style.display = ''; document.getElementById('broadcastSection').style.display = ''; }")
     ui.evaluate(set_result, "02" * 120)
