@@ -3305,10 +3305,13 @@ def run_tests(page, base_url):
                         "Enter an amount, lower the tip or fee rate, or remove the output.").format
     dust = ("Output #{} would receive {} sats, below the {} sat minimum for its address type. "
             "Nodes would not relay the transaction. Raise the amount or remove the output.").format
+    dust_wipe = ("Output #{} would receive {} sats, below the 294 sat minimum for its address type. "
+                 "Nodes would not relay the transaction. Lower the tip or fee rate, or add more coins.").format
     tip_dust = ("Tip: {} sats is below the 294 sat minimum. "
                 "Nodes would not relay the transaction. Raise the tip or choose No Tip.").format
     ask_fee = ("The miner fee would be {} sats ({}% of the inputs), but your fee rate needs about {}.\n\n"
                "Anything not assigned to an output goes to the miner. To keep it, tick Wipe on an output." + GO_ON).format
+    ask_share = ("The miner fee would be {} sats ({}% of the inputs) at a fee rate of {} sat/vB." + GO_ON).format
     ask_rate = ("The fee rate is {} sat/vB, which is unusually high. "
                 "The miner fee would be {} sats ({}% of the inputs)." + GO_ON).format
     ask_tip = ("The tip is {} sats, {}% of the inputs." + GO_ON).format
@@ -3351,22 +3354,35 @@ def run_tests(page, base_url):
         ("fee 10,001 over", [ask_fee(65001, "6.50", 55000)], [934999], dict(coins=[M], tip=0, rate=500, to=[("wpkh", 934999)])),
         # Wipe prices a Taproot input 10 vB too high (10,500 sats for 21 coins, 11,000 for
         # 100). The estimate allows for that, so only sats left unassigned beyond it are asked about
-        ("20 Taproot coins, Wipe", [], [126370, 1980], dict(coins=[10000] * 20, kind="tr", rate=50)),
-        ("21 Taproot coins, Wipe", [], [132871, 2079], dict(coins=[10000] * 21, kind="tr", rate=50)),
+        ("20 Taproot coins, Wipe", [], [324390, 3960], dict(coins=[20000] * 20, kind="tr", rate=50)),
+        ("21 Taproot coins, Wipe", [], [340792, 4158], dict(coins=[20000] * 21, kind="tr", rate=50)),
         ("100 Taproot coins, Wipe", [], [914497, 9900], dict(coins=[10000] * 100, kind="tr", rate=11)),
-        ("21 Taproot coins, fee 10,000 over", [], [126500],
-         dict(coins=[10000] * 21, kind="tr", tip=0, rate=50, to=[("wpkh", 126500)])),
+        ("21 Taproot coins, fee 10,000 over", [], [336500],
+         dict(coins=[20000] * 21, kind="tr", tip=0, rate=50, to=[("wpkh", 336500)])),
         ("21 Taproot coins, fee 10,001 over", [ask_fee(83501, "39.76", 73500)], [126499],
          dict(coins=[10000] * 21, kind="tr", tip=0, rate=50, to=[("wpkh", 126499)])),
         ("fee rate 1000", [], [9760000, 99000], dict(coins=[big], rate=1000)),
         ("fee rate 1001, accepted", [ask_rate(1001, 141141, "1.41")], [9759859, 99000], dict(coins=[big], rate=1001)),
         ("fee rate 1001, declined", [ask_rate(1001, 141141, "1.41")], None, dict(coins=[big], rate=1001, decline=0)),
+        # A mistyped rate below 1000: Wipe pays the estimate, so only the fee's share tells
+        ("Wipe at 700, accepted", [ask_share(77000, "77.00", 700)], [23000], dict(tip=0, rate=700)),
+        ("Wipe at 700, declined", [ask_share(77000, "77.00", 700)], None, dict(tip=0, rate=700, decline=0)),
+        ("Wipe, fee exactly 25%", [], [33000], dict(coins=[44000], tip=0, rate=100)),
+        ("fee exactly 25%", [], [33000], dict(coins=[44000], tip=0, rate=100, to=[("wpkh", 33000)])),
+        ("fee one sat above 25%", [ask_share(11001, "25.00", 100)], [32999],
+         dict(coins=[44000], tip=0, rate=100, to=[("wpkh", 32999)])),
+        ("fee above 25% and tip above 5%", [ask_share(42300, "42.30", 300), ask_tip(6000, "6.00")], [51700, 6000],
+         dict(tip=6000, rate=300)),
+        ("rate above 1000 and fee above 25%: one fee question", [ask_rate(1001, 110110, "55.05")], [89890],
+         dict(coins=[200000], tip=0, rate=1001)),
         ("three questions, all accepted", three_said, [5000000, 600000], three),
         *[(f"three questions, no to #{i + 1}", three_said[:i + 1], None, dict(three, decline=i)) for i in range(3)],
         # Private keys only: Create would also sign and finalize
         ("WIF, normal sweep", [], [98728, 990], dict(wif=True)),
         ("WIF, amount 1e5", [no_digits("Output #1")], None, dict(wif=True, to=[("wpkh", "1e5")])),
         ("WIF, custom tip of 293", [tip_dust(293)], None, dict(wif=True, tip=293)),
+        ("WIF, Wipe at 700, declined", [ask_share(77000, "77.00", 700)], None, dict(wif=True, tip=0, rate=700, decline=0)),
+        ("WIF, Wipe at 700, accepted", [ask_share(77000, "77.00", 700)], [23000], dict(wif=True, tip=0, rate=700)),
         ("WIF, fee question declined", [ask_fee(1221, "1.22", 220)], None, dict(wif=True, tip=0, to=[("wpkh", 98779)], decline=0)),
         ("WIF, fee question accepted", [ask_fee(1221, "1.22", 220)], [98779], dict(wif=True, tip=0, to=[("wpkh", 98779)])),
     ]
@@ -3376,13 +3392,16 @@ def run_tests(page, base_url):
             (f"amount {bad} without address", [no_digits("Output #2")], None, dict(to=[("wpkh", W), ("", bad)])),
             (f"tip {bad}", [no_digits("Tip")], None, dict(tip=bad)),
         ]
-    for kind, limit in [("pkh", 546), ("sh", 540), ("wpkh", 294), ("wsh", 330), ("tr", 330), ("v2", 330)]:
+    for kind, limit in [("pkh", 546), ("sh", 540), ("wpkh", 294), ("wsh", 330), ("tr", 330), ("v2", 330),
+                        ("v2, 2 bytes,", 240), ("v2, 40 bytes,", 354)]:
         cases += [
             (f"{kind} output of {limit}", [], [limit, 99718 - limit], dict(tip=0, to=[(kind, limit), ("wpkh", W)])),
             (f"{kind} output of {limit - 1}", [dust(1, limit - 1, limit)], None, dict(tip=0, to=[(kind, limit - 1), ("wpkh", W)])),
         ]
-    cases += [("Wipe leaves 294", [], [294], dict(coins=[514])),
-              ("Wipe leaves 293", [dust(1, 293, 294)], None, dict(coins=[513]))]
+    cases += [("Wipe leaves 294", [], [294], dict(coins=[349], rate=0.5)),
+              ("Wipe leaves 293", [dust_wipe(1, 293)], None, dict(coins=[513])),
+              ("second output, Wipe, leaves 293", [dust_wipe(2, 293)], None,
+               dict(tip=0, to=[("wpkh", 99425), ("wpkh", W)]))]
     # One input at 100 sat/vB: the fee is the estimate plus half of it, then 1 sat more
     for kind, estimate in [("pkh", 19000), ("sh", 13300), ("tr", 11000), ("wsh", 19000)]:
         fee = estimate * 3 // 2
@@ -3393,16 +3412,17 @@ def run_tests(page, base_url):
              [M - fee - 1], dict(form, to=[("wpkh", M - fee - 1)])),
         ]
 
-    for name, says, outs, form in cases:
+    def open_form(form):
+        """A new page with the form filled in, the dialogs it shows, and which of them get "no"."""
         form = {"coins": [100000], "kind": "wpkh", "to": [("wpkh", W)], "tip": None, "preset": None,
                 "rate": 2, "wif": False, "decline": None, "summary": None, **form}
         gp = page.context.new_page()
         gp.route("https://mempool.space/**", lambda route, req: route.abort())
         gp.add_init_script("window.__TEST_MODE__ = true;")
-        said = []
-        def answer(d, said=said, decline=form["decline"]):
+        said, no = [], [form["decline"]]
+        def answer(d):
             said.append(d.message)
-            d.dismiss() if decline == len(said) - 1 else d.accept()
+            d.dismiss() if len(said) - 1 in no else d.accept()
         gp.on("dialog", answer)
         gp.goto(page.url)
         gp.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
@@ -3420,8 +3440,8 @@ def run_tests(page, base_url):
             pkh: '76a914' + '11'.repeat(20) + '88ac', sh: 'a914' + '11'.repeat(20) + '87',
             wpkh: '0014' + '11'.repeat(20), wsh: '0020' + '11'.repeat(32), tr: '5120' + g,
           };
-          const address = kind => kind === '' ? '' : kind === 'v2'
-            ? b.address.toBech32(new Uint8Array(32).fill(17), 2, 'bc')
+          const address = kind => kind === '' ? '' : kind.startsWith('v2')
+            ? b.address.toBech32(new Uint8Array(parseInt(kind.slice(4)) || 32).fill(17), 2, 'bc')
             : b.address.fromOutputScript(window._Buffer.from(scripts[kind], 'hex'), b.networks.bitcoin);
           form.coins.forEach((sats, i) => {
             document.getElementById('addInputButton').click();
@@ -3429,7 +3449,7 @@ def run_tests(page, base_url):
             put(f[0], 'ab'.repeat(32)); put(f[1], i); put(f[2], sats);
             put(r.querySelector('.script-input'), form.wif
               ? window._Buffer.from(b.payments.p2wpkh({ pubkey: key.publicKey }).output).toString('hex') : scripts[form.kind]);
-            if (form.wif) window._fn.setRowWif(r, key.toWIF());
+            if (form.wif) put(r.querySelector('.wif-key'), key.toWIF());
           });
           form.to.forEach(([kind, amount], i) => {
             if (i > 0) window._fn.addOutput();
@@ -3446,13 +3466,14 @@ def run_tests(page, base_url):
           const create = document.getElementById('createPsbt'), run = create.onclick;
           create.onclick = async e => { await run(e); window._createDone = true; };
         }""", form)
-        if gp.query_selector("[data-type]"):
-            gp.locator("[data-type]").press_sequentially("e")
-        typed = gp.evaluate("() => [...document.querySelectorAll('.output-value, #tipSats')].map(e => e.value)")
-        summary = gp.text_content("#tipSummary")
+        return gp, said, no, form
+
+    def create(gp, wif=False):
+        """Clicks Create; returns the amounts of what it made, None for nothing."""
+        gp.evaluate("() => { window._createDone = false; }")
         gp.click("#createPsbt")
         gp.wait_for_function("() => window._createDone", timeout=15000)
-        got = gp.evaluate("""wif => {
+        return gp.evaluate("""wif => {
           const shown = id => document.getElementById(id).style.display !== 'none';
           const sats = list => list.map(o => Number(o.value));
           const text = id => document.getElementById(id).textContent.trim();
@@ -3461,11 +3482,68 @@ def run_tests(page, base_url):
           if (wif && signed) return sats(window._bitcoin.Transaction.fromHex(text('wifSignedTxHex')).outs);
           if (signed) return 'signed';
           return shown('psbtResult') ? sats(window._bitcoin.Psbt.fromHex(text('psbtHex')).txOutputs) : null;
-        }""", form["wif"])
+        }""", wif)
+
+    for name, says, outs, form in cases:
+        gp, said, _, form = open_form(form)
+        if gp.query_selector("[data-type]"):
+            gp.locator("[data-type]").press_sequentially("e")
+        typed = gp.evaluate("() => [...document.querySelectorAll('.output-value, #tipSats')].map(e => e.value)")
+        summary = gp.text_content("#tipSummary")
+        got = create(gp, form["wif"])
         kept = gp.evaluate("() => [...document.querySelectorAll('.output-value, #tipSats')].map(e => e.value)") == typed
         test(f"create, {name}", got == outs and said == says and kept and form["summary"] in (None, summary),
              f"outputs={got} said={said} kept={kept} summary={summary}")
         gp.close()
+
+    # Create succeeded, then a second one was declined: nothing new is signed, and
+    # Broadcast still holds the first transaction and says that it is the old one
+    gp, said, no, _ = open_form(dict(wif=True, tip=0))
+    posted = []
+    gp.on("request", lambda req: posted.append(req.post_data) if req.method == "POST" else None)
+    first = create(gp, True)
+    signed = lambda: gp.evaluate("() => [window._fn.finalTxHex, document.getElementById('wifSignedTxHex').textContent]")
+    old, asked = signed(), list(said)
+    gp.click("#backToCreate")
+    gp.fill("#feeRate", "700")
+    said.clear()
+    no[:] = [0]
+    create(gp, True)
+    test("create, second WIF Create declined: nothing signed, still on the Create card",
+         first == [99780] and asked == [] and old[0] == old[1] != "" and signed() == old
+         and said == [ask_share(77000, "77.00", 700)] and gp.is_visible("#cardCreate"), f"{first} {asked} {said}")
+    said.clear()
+    gp.click('.step[data-step="2"]')
+    changed = ("The form changed after you clicked Create. Those changes are NOT in this transaction.\n\n"
+               "It will actually send:\n  #0: " + gp.input_value(".output-address") + " = 99780 sats (0.0009978 BTC)\n\n"
+               "To use the changed form, cancel and click Create again.\n\nContinue with the transaction above?")
+    gp.click("#broadcastTx")
+    gp.wait_for_timeout(300)
+    test("create, second WIF Create declined: Broadcast names the first transaction, no sends nothing",
+         gp.is_visible("#cardBroadcast") and said == [changed] and posted == [], f"{said} {posted}")
+    said.clear()
+    no.clear()
+    gp.click("#broadcastTx")
+    gp.wait_for_timeout(300)
+    test("create, second WIF Create declined: Broadcast after yes sends the first transaction",
+         said[:1] == [changed] and posted == [old[0]], f"{said} {posted}")
+    gp.close()
+
+    # The preset tip follows the coins across 294 sats, both ways
+    gp, said, _, _ = open_form(dict(coins=[29696]))
+    built = [create(gp)]
+    gp.click("#addInputButton")
+    fields = gp.locator("[data-utxo]").last.locator("input")
+    fields.nth(0).fill("cd" * 32)
+    fields.nth(1).fill("0")
+    fields.nth(2).fill("1000")
+    gp.locator("[data-utxo] .script-input").last.fill(P2WPKH_SCRIPT)
+    built.append(create(gp))
+    gp.locator("[data-utxo] .remove").last.click()
+    built.append(create(gp))
+    test("create, preset tip crosses 294 when a coin is added and removed",
+         built == [[29476], [29975, 303], [29476]] and said == [], f"{built} {said}")
+    gp.close()
 
     section("46. Vendored Dependencies (no CDN)")
     # ========================================================

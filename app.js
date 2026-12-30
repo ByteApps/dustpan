@@ -2376,11 +2376,24 @@
       [/^0014.{40}$/i,       294, 68],   // P2WPKH
       [/^5120.{64}$/i,       330, 58],   // P2TR
     ];
-    const OTHER_SCRIPT = [null, 330, 148];  // P2WSH, unknown witness versions
+    // Anything else, P2WSH included, is sized as a P2PKH input. scriptSizes()
+    // computes the dust limit of a witness script. No address decodes to any
+    // other kind of script, so its 546 is only a fallback: the highest limit in
+    // the table, because refusing too much is safer than building a transaction
+    // that nodes drop.
+    const OTHER_SCRIPT = [null, 546, 148];
     const TIP_DUST_LIMIT = 294;             // every tip address is P2WPKH
 
     function scriptSizes(scriptHex) {
-      const [, dustLimit, inputVsize] = SCRIPT_SIZES.find(([re]) => re.test(scriptHex)) || OTHER_SCRIPT;
+      const known = SCRIPT_SIZES.find(([re]) => re.test(scriptHex));
+      const [, dustLimit, inputVsize] = known || OTHER_SCRIPT;
+      // Bitcoin Core's rule for a witness script the table lacks: a version
+      // (0 to 16), then one push of the remaining 2 to 40 bytes.
+      const bytes = scriptHex.length / 2;
+      if (!known && /^(00|5[1-9a-f]|60)([0-9a-f]{2})+$/i.test(scriptHex) &&
+          bytes >= 4 && bytes <= 42 && parseInt(scriptHex.slice(2, 4), 16) === bytes - 2) {
+        return { dustLimit: 3 * (bytes + 76), inputVsize };
+      }
       return { dustLimit, inputVsize };
     }
 
@@ -2415,6 +2428,7 @@
         n: i + 1,
         address: r.querySelector('.output-address').value.trim(),
         value: parseInt(r.querySelector('.output-value').value) || 0,
+        wipe: r.querySelector('.output-wipe').checked,
       }));
       const noAddress = rows.find(r => !r.address && r.value > 0);
       if (noAddress) return `Output #${noAddress.n} has ${noAddress.value} sats but no address. Enter the destination address.`;
@@ -2428,7 +2442,9 @@
         const limit = dustLimitFor(r.address);
         if (r.value < limit) {
           return `Output #${r.n} would receive ${r.value} sats, below the ${limit} sat minimum for its address type. ` +
-            'Nodes would not relay the transaction. Raise the amount or remove the output.';
+            'Nodes would not relay the transaction. ' +
+            // The amount of the Wipe output is calculated, and its field disabled.
+            (r.wipe ? 'Lower the tip or fee rate, or add more coins.' : 'Raise the amount or remove the output.');
         }
       }
       const tipSats = parseInt(tipInput.value) || 0;
@@ -2459,11 +2475,15 @@
         totalIn - getAvailableSats());
       // Whatever the outputs do not claim goes to the miner.
       if (fee - estimate > Math.max(1000, Math.min(estimate / 2, 10000))) {
-        const wiping = document.querySelector('#outputContainer .output-wipe:checked');
         questions.push(`The miner fee would be ${fee} sats (${pct(fee)}% of the inputs), ` +
           `but your fee rate needs about ${estimate}.\n\n` +
-          'Anything not assigned to an output goes to the miner.' +
-          (wiping ? '' : ' To keep it, tick Wipe on an output.'));
+          'Anything not assigned to an output goes to the miner. To keep it, tick Wipe on an output.');
+      }
+      // A mistyped rate raises the estimate too, and Wipe always pays the
+      // estimate, so neither question above would notice.
+      if (questions.length === 0 && fee * 4 > totalIn) {
+        questions.push(`The miner fee would be ${fee} sats (${pct(fee)}% of the inputs) ` +
+          `at a fee rate of ${feeRate} sat/vB.`);
       }
       const tipSats = parseInt(document.getElementById('tipSats').value) || 0;
       if (tipSats * 20 > totalIn) {

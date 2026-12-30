@@ -425,7 +425,8 @@ def signing_sections(browser, base):
     # ----------------------------------------------------------
     def create_unsigned(kind, rows_js="[[k, false]]"):
         page.evaluate("([kind]) => { const k = window.K = T.key(kind); const k2 = window.K2 = T.key(kind);"
-                      f" T.form({rows_js}); }}", [kind])
+                      # fee of 10,000 sats, small enough that Create does not ask about it
+                      f" const rows = {rows_js}; T.form(rows, rows.length * 100000 - 10000); }}", [kind])
         create()
         built = page.evaluate("() => ({ vis: document.getElementById('psbtResult').style.display,"
                               " n: T.created().data.inputs.length, intent: !!window._fn.intentSnapshot,"
