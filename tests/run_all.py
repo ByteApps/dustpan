@@ -198,13 +198,26 @@ def build_plan(args):
     return suites, phases
 
 
+def show_failure(name):
+    """Print the failed checks: on CI the log file is gone after the run."""
+    lines = open(os.path.join(_LOG_DIR, f"{name}.log"), errors="replace").read().splitlines()
+    failed = [l for l in lines if l.lstrip().startswith("\u2717")]
+    aborted = not failed or any("Traceback (most recent call last)" in l for l in lines)
+    for line in failed[:30] + (["  ... end of its log:"] + lines[-40:] if aborted else []):
+        print(f"    | {line[:1000]}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--testnet4", action="store_true",
                     help="include the suites that broadcast on real testnet4 (funds return to the WIF)")
     ap.add_argument("--only", help="comma-separated suite names to run")
+    ap.add_argument("--require", action="store_true",
+                    help="with --only: a selected suite that would be skipped fails instead (for CI)")
     ap.add_argument("--list", action="store_true", help="print the plan and exit")
     args = ap.parse_args()
+    if args.require and not args.only:
+        ap.error("--require needs --only")
 
     suites, phases = build_plan(args)
     if args.list:
@@ -230,6 +243,14 @@ def main():
             th.join()
         for s in runnable:
             print(f"  {s.status} {s.name}: {s.detail} [{s.seconds:.0f}s]")
+            if s.status == "FAIL":
+                show_failure(s.name)
+
+    if args.require:
+        for name in args.only.split(","):
+            if suites[name].status == "SKIP":
+                suites[name].status = "FAIL"
+                suites[name].detail = f"required, but would be skipped: {suites[name].detail}"
 
     print(f"\n{'=' * 64}")
     worst = 0

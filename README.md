@@ -312,6 +312,7 @@ Every pull request and push to `main` runs GitHub Actions (`.github/workflows/ci
 | Playwright (unit + security + pages) | Browser unit suite, security hardening, domain-root static hosting (`dustpan.byteapps.com`) with mocked APIs, decoder embed/signature integration |
 | Offline build | `tools/build-offline.py` + CSP/`__OFFLINE_BUILD__` checks |
 | Regtest E2E + connect + Coldcard sim | Bitcoin Core (sha256-verified download), `server.py --regtest` / `--connect`, bitcoin-cli Coldcard simulation |
+| Coldcard firmware simulator (Mk4 + Q) | `cc-regtest` + `cc-mixed`: Coldcard's own firmware, built from the commit in `ci/coldcard-firmware.pin`, signs Dustpan's PSBTs on regtest |
 
 The merge gate job is named exactly **`All checks passed`**. It fails if any required job failed, was cancelled, or was skipped. No path filters; fork PRs get a read-only `GITHUB_TOKEN` and no secrets.
 
@@ -320,7 +321,7 @@ The merge gate job is named exactly **`All checks passed`**. It fails if any req
 | Suite | Why excluded |
 |-------|----------------|
 | `comparison` (`test_core_tx_comparison.py`) | Needs the private companion `prime/ui-automation/node-env.sh` Pi node |
-| `cc-regtest` / `cc-mixed` / `cc-testnet4` / `cc-website` | Need Coldcard firmware simulator (`COLDCARD_FIRMWARE`) or a physical MK4 |
+| `cc-testnet4` / `cc-website` | Need a funded `TESTNET4_WIF`, and the Coldcard simulator or a physical MK4 |
 | `test_testnet4_e2e.py` | Needs a funded `TESTNET4_WIF` (real testnet4 coins) |
 | Interactive Coldcard volume tests | Need a mounted COLDCARD disk / human interaction |
 
