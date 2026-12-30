@@ -782,6 +782,7 @@
       input.value = validated.url;
       statusEl.textContent = `Connected. Chain tip height: ${probe.height}.`;
       updateBackendSummary();
+      fetchFeeRates();
     }
 
     function resetBackendOverride() {
@@ -790,6 +791,7 @@
       document.getElementById('backendUrl').value = '';
       document.getElementById('backendStatus').textContent = 'Reset to mempool.space (default).';
       updateBackendSummary();
+      fetchFeeRates();
     }
 
     function getMempoolBaseUrl() {
@@ -804,6 +806,35 @@
       return 'https://mempool.space/api';
     }
 
+    // Fee rates belong to one network and backend. feeKey is the pair last asked;
+    // feeRates holds its answer, null while there is none.
+    let feeKey = null, feeRates = null;
+    let feeSeq = 0, feeApplied = 0;
+
+    function currentFeeKey() {
+      return `${document.getElementById('network').value}|${getMempoolBaseUrl()}`;
+    }
+
+    // The fastest rate fetched for the selected network and backend, or null.
+    // An answer above 1000 is more likely wrong than true, so it counts as none.
+    function fastestFeeRate() {
+      const fastest = feeRates && feeRates.key === currentFeeKey() ? feeRates.fastest : null;
+      return isUsableFeeRate(fastest) && fastest <= 1000 ? fastest : null;
+    }
+
+    // JSON can carry 0, a negative number, text, or 1e999 (read as Infinity).
+    function isUsableFeeRate(rate) {
+      return Number.isFinite(rate) && rate > 0;
+    }
+
+    function clearFeeRates(label) {
+      feeRates = null;
+      document.querySelectorAll('.fee-preset').forEach(btn => {
+        delete btn.dataset.rate;
+        btn.textContent = `${{ fast: 'Fast', medium: 'Med', slow: 'Slow' }[btn.dataset.speed]}: ${label}`;
+      });
+    }
+
     async function fetchFeeRates() {
       // Offline build: no mempool.space to ask. Fee rate is manual-only (see
       // the offline-init block below, which hides the preset buttons and
@@ -811,6 +842,19 @@
       if (window.__OFFLINE_BUILD__) return;
       const buttons = document.querySelectorAll('.fee-preset');
       const base = getMempoolBaseUrl();
+      const key = currentFeeKey(), seq = ++feeSeq;
+      if (key !== feeKey) {
+        feeKey = key;
+        clearFeeRates('--');
+        // A rate set by a preset came from the old network or backend. The same
+        // preset is applied again once the new rates are here. A typed one stays.
+        if (document.querySelector('.fee-preset.active')) {
+          document.getElementById('feeRate').value = '';
+          updateOutputPercentages();
+        }
+      }
+      // A late answer: for another network or backend, or older than one in use.
+      const stale = () => key !== currentFeeKey() || seq < feeApplied;
 
       // Primary: mempool.space's /v1/fees/recommended shape.
       let fees = null;
@@ -818,12 +862,14 @@
         const resp = await fetch(`${base}/v1/fees/recommended`, { signal: AbortSignal.timeout(10000) });
         if (!resp.ok) throw new Error(`Fee API error: ${resp.status}`);
         const data = await resp.json();
-        if (typeof data.fastestFee !== 'number' || typeof data.halfHourFee !== 'number'
-          || typeof data.hourFee !== 'number') throw new Error('Unexpected fee response shape');
+        if (![data.fastestFee, data.halfHourFee, data.hourFee].every(isUsableFeeRate)) {
+          throw new Error('Unexpected fee response shape');
+        }
         fees = data;
       } catch {
         fees = null;
       }
+      if (stale()) return;
 
       // Fallback: stock esplora's /fee-estimates -- a plain JSON map of
       // confirmation-target (string) -> sat/vB (float), e.g. {"1": 87.9,
@@ -835,7 +881,7 @@
           const resp = await fetch(`${base}/fee-estimates`, { signal: AbortSignal.timeout(10000) });
           if (!resp.ok) throw new Error(`fee-estimates error: ${resp.status}`);
           const est = await resp.json();
-          const at = k => (typeof est[k] === 'number' && isFinite(est[k])) ? est[k] : null;
+          const at = k => isUsableFeeRate(est[k]) ? est[k] : null;
           const e1 = at('1'), e3 = at('3'), e6 = at('6'), e144 = at('144'), e1008 = at('1008');
           if (e1 === null && e3 === null && e6 === null) throw new Error('Unexpected fee-estimates shape');
           fees = {
@@ -848,9 +894,12 @@
         } catch {
           fees = null;
         }
+        if (stale()) return;
       }
+      feeApplied = seq;
 
       if (fees) {
+        feeRates = { key, fastest: fees.fastestFee };
         buttons.forEach(btn => {
           const speed = btn.dataset.speed;
           if (speed === 'fast') btn.textContent = `Fast: ${fees.fastestFee}`;
@@ -861,16 +910,14 @@
         });
         // Default to slow if no fee rate is set
         if (!document.getElementById('feeRate').value) {
-          const slowBtn = document.querySelector('.fee-preset[data-speed="slow"]');
-          if (slowBtn) slowBtn.click();
+          const preset = document.querySelector('.fee-preset.active')
+            || document.querySelector('.fee-preset[data-speed="slow"]');
+          if (preset) preset.click();
         }
       } else {
         // Total failure (both endpoints down/unreachable/unparsable): fall
         // back to manual entry, same as the pre-existing failure behavior.
-        buttons.forEach(btn => {
-          btn.textContent = btn.dataset.speed === 'fast' ? 'Fast: N/A'
-            : btn.dataset.speed === 'medium' ? 'Med: N/A' : 'Slow: N/A';
-        });
+        clearFeeRates('N/A');
       }
     }
 
@@ -2260,10 +2307,7 @@
         .reduce((s, r) => s + (+r.querySelectorAll('input')[2].value || 0), 0);
       const feeRateSat = parseFloat(document.getElementById('feeRate').value) || 0;
       if (!feeRateSat || totalIn === 0) return totalIn;
-      const nIn  = document.querySelectorAll('[data-utxo]').length;
-      const nOut = Math.max(1, document.querySelectorAll('[data-output]').length) + getTipOutputCount();
-      const roughVsize = Math.ceil(10.5 + 68 * nIn + 31 * nOut);
-      const estFee = Math.ceil(feeRateSat * roughVsize);
+      const estFee = Math.ceil(feeRateSat * estimateVsize());
       return Math.max(0, totalIn - estFee);
     }
 
@@ -2294,6 +2338,24 @@
             pubkey: Buffer.from(d.pubkey).toString('hex'),
             xpub: w.xpub,
           };
+        }
+      }
+      return null;
+    }
+
+    // Create refuses a row whose txid or output index is not exactly that. bitcoinjs
+    // ignores junk after 64 hex characters, so such a row would be signed but never
+    // compared with its previous transaction; parseInt() reads 1e5 as output 1. The
+    // message does not repeat the text: it could be a key pasted in the wrong field.
+    function inputRowsProblem() {
+      const rows = document.querySelectorAll('#utxoContainer [data-utxo]');
+      for (const [i, row] of rows.entries()) {
+        const [txid, vout] = Array.from(row.querySelectorAll('input'), input => input.value.trim());
+        if (!/^[0-9a-f]{64}$/i.test(txid)) {
+          return `Input #${i + 1}: the txid must be exactly 64 characters, 0-9 and a-f, with nothing after it.`;
+        }
+        if (!/^\d+$/.test(vout) || Number(vout) > 0xffffffff) {
+          return `Input #${i + 1}: the output index (vout) must be a whole number from 0 to 4294967295, digits only.`;
         }
       }
       return null;
@@ -2397,6 +2459,35 @@
       return { dustLimit, inputVsize };
     }
 
+    // 8 bytes of amount, 1 of script length, then the script. 31 (P2WPKH) while
+    // the address is empty or invalid.
+    function outputVsize(address) {
+      try { return 9 + bitcoin.address.toOutputScript(address, getSelectedNetwork()).length; }
+      catch { return 31; }
+    }
+
+    // Size in vB of the transaction the form describes, by script type, with
+    // the longest signatures. The page's fee, Wipe and Create's questions all
+    // use this one number.
+    function estimateVsize() {
+      const rows = Array.from(document.querySelectorAll('[data-utxo]'));
+      const scripts = rows.map(row => row.querySelectorAll('input')[3].value.trim());
+      const addresses = Array.from(document.querySelectorAll('#outputContainer [data-output] .output-address'))
+        .map(input => input.value.trim());
+      const nOut = Math.max(1, addresses.length) + getTipOutputCount();
+      let vsize = 10.5 + 31 * (nOut - addresses.length);  // the tip is P2WPKH
+      // Above 252, a count of inputs or outputs takes 3 bytes instead of 1.
+      vsize += (scripts.length > 252 ? 2 : 0) + (nOut > 252 ? 2 : 0);
+      for (const script of scripts) vsize += script ? scriptSizes(script).inputVsize : 68;
+      for (const address of addresses) vsize += outputVsize(address);
+      // Next to a SegWit input, a P2PKH input carries an empty witness: 1/4 vB.
+      const legacy = rows.filter((row, i) => /^76a914/i.test(scripts[i]));
+      if (legacy.length < rows.length) vsize += legacy.length / 4;
+      // An uncompressed key (its WIF has 51 characters, not 52) is 32 bytes longer.
+      vsize += 32 * legacy.filter(row => (getRowWif(row) || '').length === 51).length;
+      return Math.ceil(vsize);
+    }
+
     // 0 for an invalid address: createPsbtFromInputs() reports that one.
     function dustLimitFor(address) {
       try {
@@ -2435,7 +2526,9 @@
       const noValue = rows.find(r => r.address && r.value <= 0);
       if (noValue) {
         return `Output #${noValue.n} has an address but would receive nothing. ` +
-          'Enter an amount, lower the tip or fee rate, or remove the output.';
+          // The amount of the Wipe output is calculated, and its field disabled.
+          (noValue.wipe ? 'Lower the tip or fee rate, or add more coins.'
+            : 'Enter an amount, lower the tip or fee rate, or remove the output.');
       }
       if (!rows.some(r => r.address)) return 'Add at least one output with address and value.';
       for (const r of rows.filter(r => r.address)) {
@@ -2443,7 +2536,6 @@
         if (r.value < limit) {
           return `Output #${r.n} would receive ${r.value} sats, below the ${limit} sat minimum for its address type. ` +
             'Nodes would not relay the transaction. ' +
-            // The amount of the Wipe output is calculated, and its field disabled.
             (r.wipe ? 'Lower the tip or fee rate, or add more coins.' : 'Raise the amount or remove the output.');
         }
       }
@@ -2455,35 +2547,41 @@
       return null;
     }
 
+    // A likely typo. Only mainnet has a fee market to compare with; above 1000
+    // is unusual anywhere. A preset is no exception: one is applied at load without
+    // a click, and a backend's answer can be wrong.
+    function isUnusualFeeRate(feeRate) {
+      if (feeRate > 1000) return true;
+      if (document.getElementById('network').value !== 'mainnet') return false;
+      const fastest = fastestFeeRate();
+      if (!fastest) return feeRate > 100;
+      return feeRate > Math.max(10, 3 * fastest);
+    }
+
     // Amounts that are valid but look like a mistake. Returns the questions to
     // ask before Create; `fee` is what the transaction would really pay.
-    function costlyAmountQuestions(utxos, totalIn, fee) {
+    function costlyAmountQuestions(totalIn, fee) {
       const questions = [];
       const pct = sats => (sats / totalIn * 100).toFixed(2);
       const feeRate = parseFloat(document.getElementById('feeRate').value);
-      if (feeRate > 1000) {
+      if (isUnusualFeeRate(feeRate)) {
+        const fastest = fastestFeeRate();
         questions.push(`The fee rate is ${feeRate} sat/vB, which is unusually high. ` +
+          (fastest ? `The fastest current rate is ${fastest} sat/vB. ` : '') +
           `The miner fee would be ${fee} sats (${pct(fee)}% of the inputs).`);
       }
-      // The larger of two estimates. By input type, because the flat 68 vB of
-      // getAvailableSats() would call a correct P2PKH fee too high. And the fee
-      // getAvailableSats() sets aside, which the page shows and Wipe pays: for
-      // Taproot it is the higher one, and nothing is unassigned.
-      const nOut = Math.max(1, document.querySelectorAll('[data-output]').length) + getTipOutputCount();
-      const inputsVsize = utxos.reduce((s, u) => s + scriptSizes(u.scriptPubKey).inputVsize, 0);
-      const estimate = Math.max(Math.ceil(feeRate * Math.ceil(10.5 + inputsVsize + 31 * nOut)),
-        totalIn - getAvailableSats());
+      const estimate = Math.ceil(feeRate * estimateVsize());
       // Whatever the outputs do not claim goes to the miner.
       if (fee - estimate > Math.max(1000, Math.min(estimate / 2, 10000))) {
         questions.push(`The miner fee would be ${fee} sats (${pct(fee)}% of the inputs), ` +
           `but your fee rate needs about ${estimate}.\n\n` +
           'Anything not assigned to an output goes to the miner. To keep it, tick Wipe on an output.');
       }
-      // A mistyped rate raises the estimate too, and Wipe always pays the
-      // estimate, so neither question above would notice.
+      // Small coins can lose a large share to a rate that is not unusual.
       if (questions.length === 0 && fee * 4 > totalIn) {
-        questions.push(`The miner fee would be ${fee} sats (${pct(fee)}% of the inputs) ` +
-          `at a fee rate of ${feeRate} sat/vB.`);
+        questions.push(`The miner fee would be ${fee} sats (${pct(fee)}% of the inputs)` + (fee > estimate
+          ? `, but your fee rate of ${feeRate} sat/vB needs about ${estimate}. Ticking Wipe on an output keeps the rest.`
+          : ` at a fee rate of ${feeRate} sat/vB.`));
       }
       const tipSats = parseInt(document.getElementById('tipSats').value) || 0;
       if (tipSats * 20 > totalIn) {
@@ -3536,9 +3634,20 @@
       return { ok: true };
     }
 
+    // The output a cached previous transaction has at an outpoint: undefined when
+    // that transaction is not known, null when it has no such output.
+    function cachedPrevout(txid, vout) {
+      if (!rawTxCache.has(txid) || !Number.isInteger(vout)) return undefined;
+      try {
+        const prev = bitcoin.Transaction.fromHex(rawTxCache.get(txid));
+        return prev.getId() === txid ? prev.outs[vout] || null : undefined;
+      } catch (e) { return undefined; }
+    }
+
     // Every amount and script known for one coin must agree: the page's rows,
-    // each PSBT's witnessUtxo, and its previous transaction when that has the
-    // right txid. A key signs over the PSBT's amount while the user sees the
+    // each PSBT's witnessUtxo, its previous transaction when that has the right
+    // txid, and the one this page fetched. Without a PSBT it checks the rows,
+    // which Create does before it builds anything. A key signs over the PSBT's amount while the user sees the
     // page's, so a disagreement must stop everything before any signing.
     // An amount or script that is missing or unreadable is no disagreement.
     function checkPrevoutsAgree(...psbts) {
@@ -3550,6 +3659,12 @@
       gatherInputs().forEach(u => add(`${u.txid.toLowerCase()}:${u.vout}`, 'this page',
         u.value >= 0 ? BigInt(u.value) : null, u.scriptPubKey.toLowerCase() || null));
       const names = new Map();  // outpoint -> "input N (outpoint)"
+      if (!psbts.length) {
+        gatherInputs().forEach((u, i) => {
+          const outpoint = `${u.txid.toLowerCase()}:${u.vout}`;
+          if (!names.has(outpoint)) names.set(outpoint, `input ${i} (${outpoint})`);
+        });
+      }
       for (const psbt of psbts) {
         psbt.txInputs.forEach((txIn, i) => {
           const inp = psbt.data.inputs[i];
@@ -3571,6 +3686,12 @@
       }
       const lines = [];
       names.forEach((name, outpoint) => {
+        const [txid, vout] = outpoint.split(':');
+        const prevout = cachedPrevout(txid, parseInt(vout));
+        if (prevout === null) lines.push(`${name}: the previous transaction has no output ${vout}`);
+        else if (prevout) {
+          add(outpoint, 'the previous transaction', BigInt(prevout.value), Buffer.from(prevout.script).toString('hex'));
+        }
         for (const [field, what, unit] of [['value', 'amount', ' sats'], ['script', 'script', '']]) {
           const have = (known.get(outpoint) || []).filter(k => k[field] !== null);
           const other = have.find(k => k[field] !== have[0][field]);
@@ -3863,6 +3984,9 @@
       const session = pageSession;
       let kept = false;  // this click has replaced lastPsbt
       try {
+        // Before the waits only to answer at once; the check after them decides.
+        const typo = inputRowsProblem();
+        if (typo) return alert(typo);
         // Both waits come before the form is read. Everything after them is
         // synchronous, so the form cannot change under a Create in progress.
         // Attempt to fetch any missing raw transactions for nonWitnessUtxo.
@@ -3876,6 +4000,8 @@
         await refreshTipHeightIfStale();
         if (pageSession !== session) return;
 
+        const inputsProblem = inputRowsProblem();
+        if (inputsProblem) return alert(inputsProblem);
         const utxoRows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
         const utxos = gatherInputs();
         // The rule: every input needs either its private key (WIF) or complete
@@ -3912,6 +4038,11 @@
           if (!ok) return;
         }
 
+        // A typed amount, script or output index can contradict the previous
+        // transaction just fetched.
+        const rowsErr = checkPrevoutsAgree();
+        if (rowsErr) throw new Error(rowsErr);
+
         const feeRateVal = parseFloat(document.getElementById('feeRate').value);
         if (!feeRateVal || feeRateVal <= 0) return alert('Enter a fee rate.');
 
@@ -3927,7 +4058,7 @@
         const totalOut = outputs.reduce((s, o) => s + o.value, 0);
         const fee = totalIn - totalOut;
         if (fee < 0) return alert('Outputs exceed inputs! Reduce output amounts.');
-        for (const question of costlyAmountQuestions(utxos, totalIn, fee)) {
+        for (const question of costlyAmountQuestions(totalIn, fee)) {
           if (!confirm(`${question}\n\nContinue anyway?`)) return;
         }
 
@@ -3941,7 +4072,6 @@
         }
 
         const psbt = createPsbtFromInputs(utxos, outputs, 0, '', lt.value);
-        // A typed amount can contradict the previous transaction just fetched.
         const prevoutErr = checkPrevoutsAgree(psbt);
         if (prevoutErr) throw new Error(prevoutErr);
         document.getElementById('feeCalc').textContent = `Transaction fee: ${fee} sats`;
@@ -4411,7 +4541,7 @@
           document.getElementById('feeRate').value = rate;
           document.querySelectorAll('.fee-preset').forEach(b => b.classList.remove('active'));
           btn.classList.add('active');
-          updateFeeCalc();
+          updateOutputPercentages();  // the Wipe amount follows the rate
         }
       });
     });
@@ -4785,22 +4915,21 @@
       hidePsbtResult();
       const feeRateSat = parseFloat(document.getElementById('feeRate').value) || 0;
       const utxos = document.querySelectorAll('[data-utxo]');
-      const nIn   = utxos.length;
-      const nOut  = Math.max(1, document.querySelectorAll('[data-output]').length) + getTipOutputCount();
       const totalIn = Array.from(utxos).reduce((s, r) => s + (+r.querySelectorAll('input')[2].value || 0), 0);
 
       let feeText = '';
-      const roughVsize = Math.ceil(10.5 + 68 * nIn + 31 * nOut);
       let estFee = 0;
       if (totalIn > 0 && feeRateSat > 0) {
-        estFee = Math.ceil(feeRateSat * roughVsize);
-        const available = Math.max(0, totalIn - estFee);
+        const vsize = estimateVsize();
+        estFee = Math.ceil(feeRateSat * vsize);
         const totalOut = Array.from(document.querySelectorAll('#outputContainer [data-output]'))
           .reduce((s, r) => s + (parseInt(r.querySelector('.output-value').value) || 0), 0)
           + (parseInt(document.getElementById('tipSats').value) || 0);
-        const remaining = Math.max(0, totalIn - totalOut);
-        const remainPct = totalIn > 0 ? (remaining / totalIn * 100).toFixed(2) : '0.00';
-        feeText = `Estimated fee: ${estFee} sats (${roughVsize} vB) | Available: ${remaining} sats (${remainPct}%)`;
+        const sats = n => n.toLocaleString('en-US');
+        feeText = `Estimated fee: ${sats(estFee)} sats (${vsize} vB, ${(estFee / totalIn * 100).toFixed(2)}%)`;
+        // Money no output claims goes to the miner on top of the estimate.
+        const unassigned = totalIn - totalOut - estFee;
+        if (unassigned > 0) feeText += ` | Unassigned: ${sats(unassigned)} sats`;
       } else if (totalIn > 0) {
         feeText = '(enter fee rate to estimate fee)';
       }
@@ -4845,6 +4974,11 @@
 
     document.getElementById('utxoContainer')
         .addEventListener('input', () => { updateOutputPercentages(); });
+    // Address types differ in size, so the Wipe amount follows the address too.
+    // (The amount fields have their own listener.)
+    document.getElementById('outputContainer').addEventListener('input', (e) => {
+      if (e.target.classList.contains('output-address')) updateOutputPercentages();
+    });
     document.getElementById('feeRate')
         .addEventListener('input', () => {
           document.querySelectorAll('.fee-preset').forEach(b => b.classList.remove('active'));
@@ -4895,7 +5029,7 @@
         get hdState() { return hd; },
         get XPUB_ADDRESS_TYPES() { return XPUB_ADDRESS_TYPES; },
         refreshAllScriptLabels, downloadPsbt,
-        getAvailableSats, gatherOutputs, updateOutputPercentages,
+        getAvailableSats, estimateVsize, gatherOutputs, updateOutputPercentages,
         handleWipeToggle, recalcWipeOutput, renderQrToCanvas, hidePsbtResult,
         addPsbtToList, removePsbtFromList, renderPsbtList,
         handleScannedQR, handleBBQrPart,

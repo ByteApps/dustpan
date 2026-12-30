@@ -15,6 +15,7 @@ Usage:
 
 import http.server
 import json
+import math
 import os
 import re
 import socket
@@ -660,7 +661,7 @@ def run_tests(page, base_url):
     fee_text = page.evaluate("() => document.getElementById('feeCalc').textContent")
     test("fee calc shows estimated fee", "Estimated fee" in fee_text, f"got '{fee_text}'")
     test("fee calc shows vB", "vB" in fee_text, f"got '{fee_text}'")
-    test("fee calc shows available", "Available" in fee_text, f"got '{fee_text}'")
+    test("fee calc shows what is not assigned", "| Unassigned: " in fee_text, f"got '{fee_text}'")
 
     # ========================================================
     section("17. Integration: Create PSBT Download")
@@ -713,14 +714,14 @@ def run_tests(page, base_url):
     page.evaluate("() => document.getElementById('utxoContainer').innerHTML = ''")
     page.evaluate("() => document.getElementById('outputContainer').innerHTML = ''")
     page.evaluate(f"""() => {{
-        window._fn.addInput(null, "", 0, 100000, "{P2WPKH_SCRIPT}");
+        window._fn.addInput(null, "{FAKE_TXID}", 0, 100000, "{P2WPKH_SCRIPT}");
         window._fn.addOutput(null, "{MAINNET_P2WPKH}", 50000);
     }}""")
     page.evaluate("() => document.getElementById('feeRate').value = ''")
 
     _all_dialogs.clear()
     page.click("#createPsbt")
-    time.sleep(2)
+    page.wait_for_timeout(2000)  # not time.sleep(): the route must answer the lookup
     test("missing fee rate shows alert", len(_all_dialogs) > 0 and "fee" in _all_dialogs[-1].lower(),
          f"got {_all_dialogs}")
 
@@ -734,7 +735,7 @@ def run_tests(page, base_url):
         document.getElementById('tipSats').value = '';
     }""")
     page.click("#createPsbt")
-    time.sleep(1)
+    page.wait_for_timeout(1000)  # not time.sleep(): the route must answer the lookup
     test("no outputs shows alert", len(_all_dialogs) > 0 and "output" in _all_dialogs[-1].lower(),
          f"got {_all_dialogs}")
 
@@ -1094,17 +1095,17 @@ def run_tests(page, base_url):
     test("gatherOutputs first value", gathered[0]["value"] == 50000)
     test("gatherOutputs second value", gathered[1]["value"] == 40000)
 
-    # Test 10: Fee rate required for PSBT creation (use empty txid to avoid network fetch delays)
+    # Test 10: Fee rate required for PSBT creation
     page.evaluate("() => document.getElementById('utxoContainer').innerHTML = ''")
     page.evaluate("() => document.getElementById('outputContainer').innerHTML = ''")
     page.evaluate(f"""() => {{
-        window._fn.addInput(null, "", 0, 100000, "{P2WPKH_SCRIPT}");
+        window._fn.addInput(null, "{FAKE_TXID}", 0, 100000, "{P2WPKH_SCRIPT}");
         window._fn.addOutput(null, "{MAINNET_P2WPKH}", 90000);
     }}""")
     page.evaluate("() => { document.getElementById('feeRate').value = ''; }")
     _all_dialogs.clear()
     page.click("#createPsbt")
-    time.sleep(2)
+    page.wait_for_timeout(2000)  # not time.sleep(): the route must answer the lookup
     test("fee rate required for create", len(_all_dialogs) > 0 and "fee" in _all_dialogs[-1].lower(),
          f"got {_all_dialogs}")
 
@@ -3303,6 +3304,8 @@ def run_tests(page, base_url):
     no_digits = "{}: the amount must be a whole number of sats, digits only.".format
     receives_nothing = ("Output #{} has an address but would receive nothing. "
                         "Enter an amount, lower the tip or fee rate, or remove the output.").format
+    wipe_nothing = ("Output #1 has an address but would receive nothing. "
+                    "Lower the tip or fee rate, or add more coins.")
     dust = ("Output #{} would receive {} sats, below the {} sat minimum for its address type. "
             "Nodes would not relay the transaction. Raise the amount or remove the output.").format
     dust_wipe = ("Output #{} would receive {} sats, below the 294 sat minimum for its address type. "
@@ -3312,13 +3315,19 @@ def run_tests(page, base_url):
     ask_fee = ("The miner fee would be {} sats ({}% of the inputs), but your fee rate needs about {}.\n\n"
                "Anything not assigned to an output goes to the miner. To keep it, tick Wipe on an output." + GO_ON).format
     ask_share = ("The miner fee would be {} sats ({}% of the inputs) at a fee rate of {} sat/vB." + GO_ON).format
+    ask_share_wipe = ("The miner fee would be {} sats ({}% of the inputs), but your fee rate of {} sat/vB needs about {}. "
+                      "Ticking Wipe on an output keeps the rest." + GO_ON).format
     ask_rate = ("The fee rate is {} sat/vB, which is unusually high. "
                 "The miner fee would be {} sats ({}% of the inputs)." + GO_ON).format
+    ask_rate_now = ("The fee rate is {} sat/vB, which is unusually high. The fastest current rate is {} sat/vB. "
+                    "The miner fee would be {} sats ({}% of the inputs)." + GO_ON).format
     ask_tip = ("The tip is {} sats, {}% of the inputs." + GO_ON).format
 
     # name, dialogs expected (complete text, in order), outputs built (None = nothing), form.
     # Form: coins, kind (script of the coins), to [(address kind, amount)], tip (custom sats),
-    # preset, rate, wif, decline (which question gets "no"), summary (of the tip).
+    # preset, rate ("fast" = click that preset), wif, decline (which question gets "no"),
+    # summary (of the tip), net, fastest (the fetched rate; None = the fetch failed). A case
+    # about another question at 300 to 1000 sat/vB sets fastest, so its rate is not unusual.
     M, big = 1000000, 10000000
     three = dict(coins=[big], to=[("wpkh", 5000000)], tip=600000, rate=1001)
     three_said = [ask_rate(1001, 4400000, "44.00"), ask_fee(4400000, "44.00", 141141), ask_tip(600000, "6.00")]
@@ -3326,7 +3335,7 @@ def run_tests(page, base_url):
         ("normal sweep", [], [98728, 990], {}),
         ("destination address forgotten", ["Output #1 has 98728 sats but no address. Enter the destination address."],
          None, dict(to=[("", W)])),
-        ("tip uses up the coin", [receives_nothing(1)], None, dict(coins=[5200], tip=5000)),
+        ("tip uses up the coin", [wipe_nothing], None, dict(coins=[5200], tip=5000)),
         ("nothing filled in", ["Add at least one output with address and value."], None, dict(to=[("", NONE)])),
         ("address with a blank amount", [receives_nothing(1)], None, dict(to=[("wpkh", NONE)])),
         ("address with amount 0", [receives_nothing(2)], None, dict(to=[("wpkh", W), ("wpkh", "0")])),
@@ -3350,29 +3359,29 @@ def run_tests(page, base_url):
         ("fee 1001 over", [ask_fee(1221, "1.22", 220)], [98779], dict(tip=0, to=[("wpkh", 98779)])),
         ("fee half over", [], [91750], dict(tip=0, rate=50, to=[("wpkh", 91750)])),
         ("fee more than half over", [ask_fee(8251, "8.25", 5500)], [91749], dict(tip=0, rate=50, to=[("wpkh", 91749)])),
-        ("fee 10,000 over", [], [935000], dict(coins=[M], tip=0, rate=500, to=[("wpkh", 935000)])),
-        ("fee 10,001 over", [ask_fee(65001, "6.50", 55000)], [934999], dict(coins=[M], tip=0, rate=500, to=[("wpkh", 934999)])),
-        # Wipe prices a Taproot input 10 vB too high (10,500 sats for 21 coins, 11,000 for
-        # 100). The estimate allows for that, so only sats left unassigned beyond it are asked about
-        ("20 Taproot coins, Wipe", [], [324390, 3960], dict(coins=[20000] * 20, kind="tr", rate=50)),
-        ("21 Taproot coins, Wipe", [], [340792, 4158], dict(coins=[20000] * 21, kind="tr", rate=50)),
-        ("100 Taproot coins, Wipe", [], [914497, 9900], dict(coins=[10000] * 100, kind="tr", rate=11)),
-        ("21 Taproot coins, fee 10,000 over", [], [336500],
-         dict(coins=[20000] * 21, kind="tr", tip=0, rate=50, to=[("wpkh", 336500)])),
-        ("21 Taproot coins, fee 10,001 over", [ask_fee(83501, "39.76", 73500)], [126499],
-         dict(coins=[10000] * 21, kind="tr", tip=0, rate=50, to=[("wpkh", 126499)])),
-        ("fee rate 1000", [], [9760000, 99000], dict(coins=[big], rate=1000)),
+        ("fee 10,000 over", [], [935000], dict(coins=[M], tip=0, rate=500, fastest=400, to=[("wpkh", 935000)])),
+        ("fee 10,001 over", [ask_fee(65001, "6.50", 55000)], [934999], dict(coins=[M], tip=0, rate=500, fastest=400, to=[("wpkh", 934999)])),
+        # Taproot inputs are 58 vB, not 68: Wipe pays no more than the rate, and the
+        # 10,000 sats that may stay unassigned count from that lower fee
+        ("20 Taproot coins, Wipe", [], [334390, 3960], dict(coins=[20000] * 20, kind="tr", rate=50)),
+        ("21 Taproot coins, Wipe", [], [351292, 4158], dict(coins=[20000] * 21, kind="tr", rate=50)),
+        ("100 Taproot coins, Wipe", [], [925497, 9900], dict(coins=[10000] * 100, kind="tr", rate=11)),
+        ("21 Taproot coins, fee 10,000 over", [], [347000],
+         dict(coins=[20000] * 21, kind="tr", tip=0, rate=50, to=[("wpkh", 347000)])),
+        ("21 Taproot coins, fee 10,001 over", [ask_fee(73001, "34.76", 63000)], [136999],
+         dict(coins=[10000] * 21, kind="tr", tip=0, rate=50, to=[("wpkh", 136999)])),
+        ("fee rate 1000", [], [9760000, 99000], dict(coins=[big], rate=1000, fastest=400)),
         ("fee rate 1001, accepted", [ask_rate(1001, 141141, "1.41")], [9759859, 99000], dict(coins=[big], rate=1001)),
         ("fee rate 1001, declined", [ask_rate(1001, 141141, "1.41")], None, dict(coins=[big], rate=1001, decline=0)),
         # A mistyped rate below 1000: Wipe pays the estimate, so only the fee's share tells
-        ("Wipe at 700, accepted", [ask_share(77000, "77.00", 700)], [23000], dict(tip=0, rate=700)),
-        ("Wipe at 700, declined", [ask_share(77000, "77.00", 700)], None, dict(tip=0, rate=700, decline=0)),
+        ("Wipe at 700, accepted", [ask_share(77000, "77.00", 700)], [23000], dict(tip=0, rate=700, fastest=400)),
+        ("Wipe at 700, declined", [ask_share(77000, "77.00", 700)], None, dict(tip=0, rate=700, fastest=400, decline=0)),
         ("Wipe, fee exactly 25%", [], [33000], dict(coins=[44000], tip=0, rate=100)),
         ("fee exactly 25%", [], [33000], dict(coins=[44000], tip=0, rate=100, to=[("wpkh", 33000)])),
-        ("fee one sat above 25%", [ask_share(11001, "25.00", 100)], [32999],
+        ("fee one sat above 25%", [ask_share_wipe(11001, "25.00", 100, 11000)], [32999],
          dict(coins=[44000], tip=0, rate=100, to=[("wpkh", 32999)])),
         ("fee above 25% and tip above 5%", [ask_share(42300, "42.30", 300), ask_tip(6000, "6.00")], [51700, 6000],
-         dict(tip=6000, rate=300)),
+         dict(tip=6000, rate=300, fastest=400)),
         ("rate above 1000 and fee above 25%: one fee question", [ask_rate(1001, 110110, "55.05")], [89890],
          dict(coins=[200000], tip=0, rate=1001)),
         ("three questions, all accepted", three_said, [5000000, 600000], three),
@@ -3381,21 +3390,60 @@ def run_tests(page, base_url):
         ("WIF, normal sweep", [], [98728, 990], dict(wif=True)),
         ("WIF, amount 1e5", [no_digits("Output #1")], None, dict(wif=True, to=[("wpkh", "1e5")])),
         ("WIF, custom tip of 293", [tip_dust(293)], None, dict(wif=True, tip=293)),
-        ("WIF, Wipe at 700, declined", [ask_share(77000, "77.00", 700)], None, dict(wif=True, tip=0, rate=700, decline=0)),
-        ("WIF, Wipe at 700, accepted", [ask_share(77000, "77.00", 700)], [23000], dict(wif=True, tip=0, rate=700)),
+        ("WIF, Wipe at 700, declined", [ask_share(77000, "77.00", 700)], None, dict(wif=True, tip=0, rate=700, fastest=400, decline=0)),
+        ("WIF, Wipe at 700, accepted", [ask_share(77000, "77.00", 700)], [23000], dict(wif=True, tip=0, rate=700, fastest=400)),
         ("WIF, fee question declined", [ask_fee(1221, "1.22", 220)], None, dict(wif=True, tip=0, to=[("wpkh", 98779)], decline=0)),
         ("WIF, fee question accepted", [ask_fee(1221, "1.22", 220)], [98779], dict(wif=True, tip=0, to=[("wpkh", 98779)])),
     ]
+    # A mistyped rate: above 3 times the fastest one and above 10, or above 100 when none is known
+    one = dict(coins=[M], tip=0)
+    def at(rate, *says, **form):
+        built = None if "decline" in form else [M - math.ceil(110 * rate)]
+        return list(says), built, dict(one, rate=rate, **form)
+    cases += [(f"typed rate, {name}", *case) for name, case in [
+        ("none known, 100", at(100)),
+        ("none known, 100.5", at(100.5, ask_rate(100.5, 11055, "1.11"))),
+        ("none known, 101, declined", at(101, ask_rate(101, 11110, "1.11"), decline=0)),
+        ("fastest 3, 10", at(10, fastest=3)),
+        ("fastest 3, 10.5", at(10.5, ask_rate_now(10.5, 3, 1155, "0.12"), fastest=3)),
+        ("fastest 20, 60", at(60, fastest=20)),
+        ("fastest 20, 61", at(61, ask_rate_now(61, 20, 6710, "0.67"), fastest=20)),
+        ("fastest 20, 61, WIF, declined", at(61, ask_rate_now(61, 20, 6710, "0.67"), fastest=20, wif=True, decline=0)),
+        ("fastest 400, 1001", at(1001, ask_rate_now(1001, 400, 110110, "11.01"), fastest=400)),
+        ("testnet, 1000", at(1000, net="testnet")),
+        ("testnet, fastest 1, 1000", at(1000, net="testnet", fastest=1)),
+        ("testnet, 1001", at(1001, ask_rate(1001, 110110, "11.01"), net="testnet")),
+        ("regtest, 1000", at(1000, net="regtest")),
+        ("fastest 3 and a fee above 25%: one question",
+         ([ask_rate_now(300, 3, 33000, "33.00")], [67000], dict(tip=0, rate=300, fastest=3))),
+    ]]
+    def fees(fast, medium, slow):  # text, because 1e999 is a legal JSON number
+        return f'{{"fastestFee": {fast}, "halfHourFee": {medium}, "hourFee": {slow}}}'
+    slow_900 = dict(coins=[100000000], wif=True, rate=None, fastest=2, fees=fees(2, 2, 900))  # rate None: nothing clicked or typed
+    cases += [("fast preset at 900, which is the fastest rate: not asked about", [], [M - 99000], dict(one, rate="fast", fastest=900)),
+              ("fast preset at 1100: a backend can be wrong", [ask_rate(1100, 121000, "12.10")], [M - 121000],
+               dict(one, rate="fast", fastest=1100)),
+              ("slow rate of 900 applied at load, fastest 2, declined", [ask_rate_now(900, 2, 126900, "0.13")], None,
+               dict(slow_900, decline=0)),
+              ("slow rate of 900 applied at load, fastest 2, accepted", [ask_rate_now(900, 2, 126900, "0.13")],
+               [98883100, 990000], slow_900),
+              ("slow rate of 40 applied at load, fastest 60", [], [M - 4400], dict(one, wif=True, rate=None, fastest=60, fees=fees(60, 50, 40))),
+              ("typed rate, fastest 1000, 900", *at(900, fastest=1000)),
+              ("typed rate, fastest 1001 counts as none known, 900", *at(900, ask_rate(900, 99000, "9.90"), fastest=1001)),
+              ("typed rate, fastest 300000 counts as none known, 900, declined",
+               *at(900, ask_rate(900, 99000, "9.90"), fastest=300000, decline=0)),
+              ("typed rate, fastest 1e999 is no answer, 900, declined",
+               *at(900, ask_rate(900, 99000, "9.90"), fees=fees("1e999", 2, 1), decline=0))]
     for bad in ("1e5", "1.5", "-5", "typed e"):
         cases += [
             (f"amount {bad}", [no_digits("Output #1")], None, dict(to=[("wpkh", bad)])),
             (f"amount {bad} without address", [no_digits("Output #2")], None, dict(to=[("wpkh", W), ("", bad)])),
             (f"tip {bad}", [no_digits("Tip")], None, dict(tip=bad)),
         ]
-    for kind, limit in [("pkh", 546), ("sh", 540), ("wpkh", 294), ("wsh", 330), ("tr", 330), ("v2", 330),
-                        ("v2, 2 bytes,", 240), ("v2, 40 bytes,", 354)]:
+    for kind, limit, fee in [("pkh", 546, 288), ("sh", 540, 284), ("wpkh", 294, 282), ("wsh", 330, 306), ("tr", 330, 306),
+                             ("v2", 330, 306), ("v2, 2 bytes,", 240, 246), ("v2, 40 bytes,", 354, 322)]:
         cases += [
-            (f"{kind} output of {limit}", [], [limit, 99718 - limit], dict(tip=0, to=[(kind, limit), ("wpkh", W)])),
+            (f"{kind} output of {limit}", [], [limit, 100000 - fee - limit], dict(tip=0, to=[(kind, limit), ("wpkh", W)])),
             (f"{kind} output of {limit - 1}", [dust(1, limit - 1, limit)], None, dict(tip=0, to=[(kind, limit - 1), ("wpkh", W)])),
         ]
     cases += [("Wipe leaves 294", [], [294], dict(coins=[349], rate=0.5)),
@@ -3403,7 +3451,7 @@ def run_tests(page, base_url):
               ("second output, Wipe, leaves 293", [dust_wipe(2, 293)], None,
                dict(tip=0, to=[("wpkh", 99425), ("wpkh", W)]))]
     # One input at 100 sat/vB: the fee is the estimate plus half of it, then 1 sat more
-    for kind, estimate in [("pkh", 19000), ("sh", 13300), ("tr", 11000), ("wsh", 19000)]:
+    for kind, estimate in [("pkh", 19000), ("sh", 13300), ("tr", 10000), ("wsh", 19000)]:
         fee = estimate * 3 // 2
         form = dict(coins=[M], kind=kind, tip=0, rate=100)
         cases += [
@@ -3415,34 +3463,51 @@ def run_tests(page, base_url):
     def open_form(form):
         """A new page with the form filled in, the dialogs it shows, and which of them get "no"."""
         form = {"coins": [100000], "kind": "wpkh", "to": [("wpkh", W)], "tip": None, "preset": None,
-                "rate": 2, "wif": False, "decline": None, "summary": None, **form}
+                "rate": 2, "wif": False, "decline": None, "summary": None, "net": "mainnet", "fastest": None, "fees": None, **form}
+        answer = form["fees"] or (fees(form["fastest"], 1, 1) if form["fastest"] else None)
         gp = page.context.new_page()
-        gp.route("https://mempool.space/**", lambda route, req: route.abort())
+        gp.route("https://mempool.space/**", lambda route, req: route.fulfill(
+            status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"}, body=answer)
+            if answer and req.url.endswith("/v1/fees/recommended") else route.abort())
         gp.add_init_script("window.__TEST_MODE__ = true;")
         said, no = [], [form["decline"]]
-        def answer(d):
+        def reply(d):
             said.append(d.message)
             d.dismiss() if len(said) - 1 in no else d.accept()
-        gp.on("dialog", answer)
+        gp.on("dialog", reply)
         gp.goto(page.url)
         gp.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
-        gp.select_option("#network", "mainnet")
-        gp.wait_for_function("() => document.querySelector('.fee-preset').textContent.includes('N/A')", timeout=15000)
-        gp.fill("#feeRate", str(form["rate"]))
+        gp.select_option("#network", form["net"])
+        want = f"Fast: {form['fastest'] or 'N/A'}"
+        gp.wait_for_function("([t, any]) => { const l = document.querySelector('.fee-preset').textContent;"
+                             " return any ? !l.endsWith('--') : l === t; }", arg=[want, bool(form["fees"])], timeout=15000)
+        if form["fees"]:
+            label = gp.text_content(".fee-preset")
+            test(f"setup, fee answer {form['fees']}: {want}", label == want, label)
+        if form["rate"] == "fast":
+            gp.click('.fee-preset[data-speed="fast"]')
+        elif form["rate"] is not None:
+            gp.fill("#feeRate", str(form["rate"]))
         gp.evaluate("""form => {
+          window._worked = 0;  // inputs added to a PSBT, and signatures
+          for (const f of ['addInput', 'signInput']) {
+            const proto = window._bitcoin.Psbt.prototype, real = proto[f];
+            proto[f] = function (...a) { window._worked++; return real.apply(this, a); };
+          }
           const put = (e, v) => {
             if (v === 'typed e') { e.dataset.type = 'e'; v = ''; }  // needs real keys, below
             e.value = v; e.dispatchEvent(new Event('input', { bubbles: true }));
           };
-          const b = window._bitcoin, key = window._ECPair.makeRandom();
+          const b = window._bitcoin, net = window._fn.getSelectedNetwork();
+          const key = window._ECPair.makeRandom({ network: net });
           const g = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798';
           const scripts = {
             pkh: '76a914' + '11'.repeat(20) + '88ac', sh: 'a914' + '11'.repeat(20) + '87',
             wpkh: '0014' + '11'.repeat(20), wsh: '0020' + '11'.repeat(32), tr: '5120' + g,
           };
           const address = kind => kind === '' ? '' : kind.startsWith('v2')
-            ? b.address.toBech32(new Uint8Array(parseInt(kind.slice(4)) || 32).fill(17), 2, 'bc')
-            : b.address.fromOutputScript(window._Buffer.from(scripts[kind], 'hex'), b.networks.bitcoin);
+            ? b.address.toBech32(new Uint8Array(parseInt(kind.slice(4)) || 32).fill(17), 2, net.bech32)
+            : b.address.fromOutputScript(window._Buffer.from(scripts[kind], 'hex'), net);
           form.coins.forEach((sats, i) => {
             document.getElementById('addInputButton').click();
             const r = [...document.querySelectorAll('[data-utxo]')].pop(), f = r.querySelectorAll('input');
@@ -3492,13 +3557,61 @@ def run_tests(page, base_url):
         summary = gp.text_content("#tipSummary")
         got = create(gp, form["wif"])
         kept = gp.evaluate("() => [...document.querySelectorAll('.output-value, #tipSats')].map(e => e.value)") == typed
-        test(f"create, {name}", got == outs and said == says and kept and form["summary"] in (None, summary),
-             f"outputs={got} said={said} kept={kept} summary={summary}")
+        worked = gp.evaluate("() => window._worked") > 0
+        test(f"create, {name}", got == outs and said == says and kept and form["summary"] in (None, summary)
+             and worked == (outs is not None), f"outputs={got} said={said} kept={kept} summary={summary} worked={worked}")
         gp.close()
+
+    # The size behind the fee, Wipe and the questions; the fee line; Wipe follows what changes the size
+    gp, said, _, _ = open_form(dict(coins=[160000] * 3, rate=5))
+    line = lambda: gp.text_content("#feeCalc")
+    wipe_value = lambda: int(gp.input_value(".output-value"))
+    test("fee line with Wipe: size, fee and share, nothing unassigned",
+         line() == "Estimated fee: 1,385 sats (277 vB, 0.29%)", line())
+    test("fee line equals what Wipe pays", 480000 - wipe_value() - 4752 == 1385, f"{wipe_value()}")
+    p2tr = gp.evaluate("""() => window._bitcoin.address.toBech32(window._Buffer.from(
+      '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798', 'hex'), 1, 'bc')""")
+    p2wpkh, before = gp.input_value(".output-address"), wipe_value()
+    gp.fill(".output-address", p2tr)
+    test("Wipe follows the address: P2TR costs 12 vB more", before - wipe_value() == 60, f"{before} {wipe_value()}")
+    gp.fill(".output-address", p2wpkh)
+    test("Wipe follows the address back", wipe_value() == before, f"{before} {wipe_value()}")
+    script = gp.locator("[data-utxo] .script-input").first
+    for spk, more in (("76a914" + "11" * 20 + "88ac", 80), ("a914" + "11" * 20 + "87", 23), ("5120" + "11" * 32, -10),
+                      ("", 0), ("0020" + "11" * 32, 80)):
+        script.fill(spk)
+        # 276.5 vB before rounding; next to SegWit inputs a P2PKH input adds a quarter
+        want = math.ceil(276.5 + more + (0.25 if spk.startswith("76") else 0)) * 5
+        paid = 480000 - 4752 - wipe_value()
+        test(f"Wipe follows a manual row's script ({spk[:4] or 'empty'})", paid == want, f"{paid} {want}")
+    script.fill("0014" + "11" * 20)
+    gp.locator(".output-wipe").click()
+    gp.fill(".output-value", "400000")
+    test("fee line names money no output claims",
+         line() == "Estimated fee: 1,385 sats (277 vB, 0.29%) | Unassigned: 73,863 sats", line())
+    for amount in ("473863", "474000", "480000"):
+        gp.fill(".output-value", amount)
+        test(f"fee line, output of {amount}: nothing unassigned", line() == "Estimated fee: 1,385 sats (277 vB, 0.29%)", line())
+    test("the fee line changes no typed amount", gp.input_value(".output-value") == "480000" and said == [], f"{said}")
+    sizes = gp.evaluate("""() => {
+      const F = window._fn, out = [], add = (id, html, n) => {
+        document.getElementById(id).innerHTML = html.repeat(n);
+        out.push(F.estimateVsize ? F.estimateVsize() : null);
+      };
+      document.querySelector('.tip-preset[data-pct="0"]').click();
+      const row = '<div data-utxo><input><input><input value="1000"><input value="0014' + '11'.repeat(20) + '"></div>';
+      add('utxoContainer', row, 252); add('utxoContainer', row, 253); add('utxoContainer', row, 1);
+      const o = '<div data-output><input class="output-address"><input class="output-value"></div>';
+      add('outputContainer', o, 252); add('outputContainer', o, 253); add('outputContainer', o, 0);
+      return out;
+    }""")
+    test("size: a count above 252 takes 2 bytes more",
+         sizes == [17178, 17248, 110, 7891, 7924, 110], f"{sizes}")
+    gp.close()
 
     # Create succeeded, then a second one was declined: nothing new is signed, and
     # Broadcast still holds the first transaction and says that it is the old one
-    gp, said, no, _ = open_form(dict(wif=True, tip=0))
+    gp, said, no, _ = open_form(dict(wif=True, tip=0, fastest=400))
     posted = []
     gp.on("request", lambda req: posted.append(req.post_data) if req.method == "POST" else None)
     first = create(gp, True)
@@ -3527,6 +3640,145 @@ def run_tests(page, base_url):
     gp.wait_for_timeout(300)
     test("create, second WIF Create declined: Broadcast after yes sends the first transaction",
          said[:1] == [changed] and posted == [old[0]], f"{said} {posted}")
+    gp.close()
+
+    # An unusable fee answer is never applied: the other endpoint is asked, then manual entry
+    gp = page.context.new_page()
+    bodies = {"/v1/fees/recommended": fees(3, 2, 1), "/fee-estimates": ""}
+    def fee_answer(route, req):
+        body = next((b for end, b in bodies.items() if req.url.endswith(end)), None)
+        if body is None:
+            return route.abort()
+        route.fulfill(status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"}, body=body)
+    gp.route("https://mempool.space/**", fee_answer)
+    gp.add_init_script("window.__TEST_MODE__ = true;")
+    gp.goto(page.url)
+    gp.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
+    gp.select_option("#network", "mainnet")
+    def after_refresh():
+        gp.fill("#feeRate", "")
+        gp.evaluate("async () => { await window._fn.fetchFeeRates(); }")
+        return gp.evaluate("() => [document.getElementById('feeRate').value, "
+                           "...[...document.querySelectorAll('.fee-preset')].map(b => b.dataset.rate || b.textContent)]")
+    test("control: a usable fee answer is applied", after_refresh() == ["1", "3", "2", "1"], f"{after_refresh()}")
+    for bad in ("0", "-5", '"20"', '"NaN"', "null", "1e999", "-1e999", "NaN"):
+        for place in range(3):
+            rates_sent = [30, 20, 10]
+            rates_sent[place] = bad
+            bodies["/v1/fees/recommended"] = fees(*rates_sent)
+            bodies["/fee-estimates"] = '{"1": 8.5, "3": 6, "6": 4}'
+            got = after_refresh()
+            test(f"fee answer with {bad} at place {place + 1}: the other endpoint is used", got == ["4", "9", "6", "4"], f"{got}")
+        bodies["/fee-estimates"] = f'{{"1": {bad}, "3": {bad}, "6": {bad}}}'
+        got = after_refresh()
+        test(f"both fee answers with {bad}: manual entry", got == ["", "Fast: N/A", "Med: N/A", "Slow: N/A"], f"{got}")
+        bodies["/fee-estimates"] = f'{{"1": {bad}, "3": 6, "6": 4}}'
+        got = after_refresh()
+        test(f"fee estimates with {bad} for the next block: the next target is used",
+             got == (["4", "6", "6", "4"] if bad != "NaN" else ["", "Fast: N/A", "Med: N/A", "Slow: N/A"]), f"{got}")
+    gp.close()
+
+    # Fee rates belong to one network and backend: switching clears them, a late answer is dropped
+    gp = page.context.new_page()
+    held, asked = [], []
+    def hold_fees(route, req):
+        if req.url.endswith("/v1/fees/recommended"):
+            held.append(route)
+        elif req.url.endswith("/fee-estimates"):
+            asked.append(req.url)
+            route.abort()
+        elif req.url.endswith("/blocks/tip/height"):
+            route.fulfill(status=200, content_type="text/plain", body="900000", headers={"Access-Control-Allow-Origin": "*"})
+        else:
+            route.abort()
+    own = "http://127.0.0.1:19998/api"
+    gp.route("https://mempool.space/**", hold_fees)
+    gp.route(own + "/**", hold_fees)
+    gp.add_init_script("window.__TEST_MODE__ = true;")
+    said = []
+    gp.on("dialog", lambda d: (said.append(d.message), d.accept()))
+    gp.goto(page.url)
+    gp.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
+
+    def pending(where):
+        """The oldest unanswered fee request to that backend, or None (a later check then fails)."""
+        for _ in range(50):
+            hit = [h for h in held if h.request.url.startswith(where + "/v1/")]
+            if hit:
+                held.remove(hit[0])
+                return hit[0]
+            gp.wait_for_timeout(50)
+        return None
+
+    def answer_fees(route, fast):
+        if route is None:
+            return
+        if fast is None:
+            route.fulfill(status=500, body="err", headers={"Access-Control-Allow-Origin": "*"})
+        else:
+            route.fulfill(status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"},
+                          body=json.dumps({"fastestFee": fast, "halfHourFee": fast - 1, "hourFee": fast - 2}))
+        gp.wait_for_timeout(250)
+
+    shown = lambda: gp.evaluate("""() => [document.getElementById('feeRate').value,
+      ...[...document.querySelectorAll('.fee-preset')].flatMap(b => [b.textContent, b.dataset.rate || null])]""")
+    rates = lambda f, value: [str(value), f"Fast: {f}", str(f), f"Med: {f - 1}", str(f - 1), f"Slow: {f - 2}", str(f - 2)]
+    none = lambda value, t: [str(value), f"Fast: {t}", None, f"Med: {t}", None, f"Slow: {t}", None]
+    space, tnet = "https://mempool.space/api", "https://mempool.space/testnet4/api"
+    late = pending(tnet)
+    gp.select_option("#network", "mainnet")
+    gp.wait_for_timeout(250)
+    unused = [h for h in held if h.request.url.startswith(space)][:-1]  # the page load asked for mainnet too
+    held[:] = [h for h in held if h not in unused]
+    answer_fees(pending(space), 20)
+    test("fee rates of the selected network are shown", shown() == rates(20, 18), f"{shown()}")
+    answer_fees(late, 900)
+    test("late fee answer of the previous network is dropped", shown() == rates(20, 18), f"{shown()}")
+    gp.click('.fee-preset[data-speed="fast"]')
+    gp.select_option("#network", "testnet")
+    test("switching network clears the old rates, and the rate a preset had set", shown() == none("", "--"), f"{shown()}")
+    late = pending(tnet)
+    gp.select_option("#network", "mainnet")
+    asked.clear()
+    answer_fees(late, None)
+    test("late fee failure of the previous network: ignored, no second request", shown() == none("", "--") and asked == [],
+         f"{shown()} {asked}")
+    answer_fees(pending(space), 30)
+    test("the new rates arrive: the chosen preset is applied again", shown() == rates(30, 30), f"{shown()}")
+
+    gp.fill("#feeRate", "7")
+    gp.fill("#backendUrl", own)
+    gp.click("#backendApply")
+    gp.wait_for_function("() => document.getElementById('backendStatus').textContent.startsWith('Connected')", timeout=10000)
+    test("switching backend clears the old rates, a typed rate stays", shown() == none(7, "--"), f"{shown()}")
+    late = pending(own)
+    gp.click("#backendResetBtn")
+    answer_fees(late, 900)
+    test("late fee answer of the previous backend is dropped", shown() == none(7, "--"), f"{shown()}")
+    answer_fees(pending(space), 20)
+    gp.click("#refreshFees")
+    first = pending(space)
+    gp.click("#refreshFees")
+    answer_fees(pending(space), 25)
+    answer_fees(first, None)
+    test("an older failure does not replace a newer answer", shown() == rates(25, 7), f"{shown()}")
+    gp.click("#refreshFees")
+    answer_fees(pending(space), None)
+    test("failed refresh: no rate is kept behind N/A", shown() == none(7, "N/A"), f"{shown()}")
+    gp.click('.fee-preset[data-speed="fast"]')
+    test("a preset without a rate does nothing", gp.input_value("#feeRate") == "7" and said == [], f"{said}")
+    # Wipe follows a clicked preset at once
+    gp.click("#refreshFees")
+    answer_fees(pending(space), 25)
+    gp.evaluate("""([spk, a]) => { document.querySelector('.tip-preset[data-pct="0"]').click();
+      window._fn.addFetchedInput('ab'.repeat(32), 0, 100000, spk, a); window._fn.updateOutputPercentages(); }""",
+                [P2WPKH_SCRIPT, MAINNET_P2WPKH])
+    gp.fill("#feeRate", "7")
+    gp.click('.fee-preset[data-speed="fast"]')
+    test("Wipe follows a clicked preset", gp.input_value(".output-value") == str(100000 - 110 * 25), gp.input_value(".output-value"))
+    for route in unused + held:  # an open request at close prints a traceback
+        route.abort()
+    gp.wait_for_timeout(100)
     gp.close()
 
     # The preset tip follows the coins across 294 sats, both ways
@@ -3745,7 +3997,8 @@ def run_tests(page, base_url):
         document.querySelector('.tip-preset[data-pct="0"]').classList.add('active');
         document.getElementById('tipSats').value = '';
     }""")
-    offline_page.fill("#feeRate", "200")
+    # 100 is the highest rate not asked about while no current rate is known
+    offline_page.fill("#feeRate", "100")
     offline_page.evaluate("() => window._fn.setLocktimeMode('none')")
     offline_page.evaluate("() => { document.getElementById('softwareSignerOverride').checked = true; }")
     offline_page.click("#createPsbt")

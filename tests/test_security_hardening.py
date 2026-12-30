@@ -80,12 +80,12 @@ SIGNING_HELPERS_JS = r"""() => {
   let n = 1;
   T.key = (type) => {
     const net = F.getSelectedNetwork();
-    const kp = window._ECPair.makeRandom({ network: net });
+    const kp = window._ECPair.makeRandom({ network: net, compressed: type !== 'p2pkh uncompressed' });
     const pubkey = B.from(kp.publicKey);
-    const wpkh = btc.payments.p2wpkh({ pubkey, network: net });
+    const wpkh = pubkey.length === 33 ? btc.payments.p2wpkh({ pubkey, network: net }) : null;
     const pay = type === 'p2wpkh' ? wpkh
       : type === 'p2sh-p2wpkh' ? btc.payments.p2sh({ redeem: wpkh, network: net })
-      : type === 'p2pkh' ? btc.payments.p2pkh({ pubkey, network: net })
+      : type.startsWith('p2pkh') ? btc.payments.p2pkh({ pubkey, network: net })
       : btc.payments.p2tr({ internalPubkey: F.toXOnly(pubkey), network: net });
     const prev = new btc.Transaction();
     prev.version = 2;
@@ -155,7 +155,7 @@ def signing_sections(browser, base):
     """Output metadata, sighash policy, HD origin registry, form edits (A-D)."""
     state = {"tip": 900000, "accept": True, "posts": [], "utxos": {}, "hold": False, "held": [],
              "hold_tx": False, "held_tx": [], "hold_tip": False, "held_tip": [],
-             "hold_post": False, "held_post": []}
+             "hold_post": False, "held_post": [], "txs": {}, "tx_asked": []}
     dialogs: list[tuple[str, str]] = []
     page = browser.new_context().new_page()
     page.add_init_script("window.__TEST_MODE__ = true;")
@@ -180,6 +180,12 @@ def signing_sections(browser, base):
                 state["held_tip"].append(rt)
                 return None
             return rt.fulfill(status=200, content_type="text/plain", body=str(state["tip"]))
+        if "/tx/" in url and url.endswith("/hex"):
+            txid = url.split("/tx/")[1].split("/")[0]
+            state["tx_asked"].append(txid)
+            if txid in state["txs"]:
+                return rt.fulfill(status=200, content_type="text/plain", body=state["txs"][txid],
+                                  headers={"Access-Control-Allow-Origin": "*"})
         if state["hold_tx"] and "/tx/" in url and url.endswith("/hex"):
             state["held_tx"].append(rt)
             return None
@@ -1603,7 +1609,7 @@ def signing_sections(browser, base):
               T.addRow(T.key('p2wpkh'), true);
               window._fn.addOutput(null, T.key('p2wpkh').address, 90000);
               document.querySelector('.tip-preset[data-pct="0"]').click();
-              document.getElementById('feeRate').value = '700';
+              document.getElementById('feeRate').value = '90';
               window._fn.updateOutputPercentages();
             }""")
             click("#createPsbt")
@@ -1684,6 +1690,158 @@ def signing_sections(browser, base):
     create()
     test("a failed Create after a good one: the old transaction cannot be sent without its intent",
          ready and "Could not sign" in text() and nothing_made() == [], f"{ready} {nothing_made()} {dialogs}")
+
+    # ----------------------------------------------------------
+    section("Signing O. A row that contradicts its previous transaction is refused")
+    # ----------------------------------------------------------
+    def edited(kind, wif, edit, known=True):
+        """The real Create with one row whose previous transaction the backend knows (or not)."""
+        page.select_option("#network", "testnet")
+        txid, raw = page.evaluate("""([kind, wif, edit]) => {
+          const k = window.K = T.key(kind);
+          T.form([[k, wif]]);
+          const f = document.querySelectorAll('#utxoContainer [data-utxo] input');
+          const typed = edit[1] === 'other script' ? T.key(kind).spk : edit[1] === 'uppercase' ? k.txid.toUpperCase() : edit[1];
+          if (edit[0] !== null) f[edit[0]].value = typed.replace('TXID', k.txid).replace('CUT', k.txid.slice(1));
+          if (edit[2]) f[2].value = edit[2];
+          document.getElementById('feeRate').value = '90';
+          T.countSigning();
+          T.built = 0;
+          const proto = window._bitcoin.Psbt.prototype, real = T.realAdd = T.realAdd || proto.addInput;
+          proto.addInput = function (...a) { T.built++; return real.apply(this, a); };
+          return [k.txid, k.prev.toHex()];
+        }""", [kind, wif, edit])
+        state["txs"] = {txid: raw} if known else {}
+        state["tx_asked"].clear()
+        page.wait_for_timeout(50)
+        create()
+        for _ in range(50):
+            if dialogs or page.evaluate("() => T.built") > 0:
+                break
+            page.wait_for_timeout(100)
+        page.wait_for_timeout(100)
+        calls, built = page.evaluate("""() => { T.stopCounting(); window._bitcoin.Psbt.prototype.addInput = T.realAdd;
+          return [T.signCalls, T.built]; }""")
+        return txid, calls, built
+
+    for kind in ("p2wpkh", "p2tr", "p2sh-p2wpkh", "p2pkh"):
+        for wif in (True, False):
+            for what, edit, says in (
+                    ("a higher amount", [2, "195000"], ("the amount is 195000 sats according to this page",
+                                                        "100000 sats according to the previous transaction")),
+                    ("a lower amount", [2, "95000"], ("the amount is 95000 sats according to this page",)),
+                    ("another script", [3, "other script"], ("the script is", "according to the previous transaction")),
+                    ("an output index that does not exist", [1, "1"], ("the previous transaction has no output 1",))):
+                txid, calls, built = edited(kind, wif, edit)
+                vout = edit[1] if edit[0] == 1 else "0"
+                test(f"Create, {kind} (WIF: {wif}), {what}: refused, nothing built or signed",
+                     calls == 0 and built == 0 and nothing_made() == [] and [t for t, _ in dialogs] == ["alert"]
+                     and f"input 0 ({txid}:{vout})" in text() and "Nothing was signed" in text()
+                     and all(x in text() for x in says) and state["tx_asked"] == [txid], f"{calls} {built} {dialogs}")
+        _, calls, built = edited(kind, True, [None, None])
+        test(f"control: {kind}, true row: created and signed", calls == 1 and built == 1 and not dialogs and bool(final_hex()),
+             f"{calls} {built} {dialogs}")
+    for kind in ("p2wpkh", "p2tr"):
+        _, calls, built = edited(kind, True, [2, "95000"], known=False)
+        test(f"control: {kind}, previous transaction not available: Create goes on", calls == 1 and built == 1
+             and not dialogs and bool(final_hex()), f"{calls} {built} {dialogs}")
+
+    # Junk after a txid would skip that comparison, yet be signed; an index like 0e1 would be misread
+    BAD_TXID = "Input #1: the txid must be exactly 64 characters, 0-9 and a-f, with nothing after it."
+    BAD_VOUT = "Input #1: the output index (vout) must be a whole number from 0 to 4294967295, digits only."
+    for field, says, values in (
+            (0, BAD_TXID, ("TXIDzz", "TXID\u200b", "\u200bTXID", "TXID:0", "TXID 0", "TXIDab", "0xTXID", "CUT", "zCUT", "")),
+            (1, BAD_VOUT, ("0zz", "0\u200b", "0:0", "0 1", "0.5", "0x0", "0e1", "-0", "-1", "+0", "4294967296", "99999999999999999999", ""))):
+        for value in values:
+            for wif in (True, False):
+                _, calls, built = edited("p2wpkh", wif, [field, value, "195000"])
+                test(f"Create, {'vout' if field else 'txid'} {ascii(value)} (WIF: {wif}): refused, nothing asked, built or signed",
+                     dialogs == [("alert", says)] and calls == 0 and built == 0 and nothing_made() == []
+                     and state["tx_asked"] == [], f"{calls} {built} {dialogs} {state['tx_asked']}")
+    for what, edit in (("uppercase txid", [0, "uppercase"]), ("spaces around the txid", [0, "  TXID "]),
+                       ("spaces around the output index", [1, " 0 "])):
+        txid, calls, built = edited("p2wpkh", True, edit)
+        test(f"control: {what}: created and signed", calls == 1 and built == 1 and not dialogs and bool(final_hex())
+             and state["tx_asked"] == [txid], f"{calls} {built} {dialogs}")
+        txid, calls, built = edited("p2wpkh", True, edit + ["195000"])
+        test(f"{what}: still compared with the previous transaction", calls == 0 and built == 0
+             and "the amount is 195000 sats according to this page" in text(), f"{calls} {built} {dialogs}")
+    _, calls, built = edited("p2wpkh", True, [1, "4294967295"], known=False)
+    test("control: the highest output index is accepted", calls == 1 and built == 1 and not dialogs, f"{calls} {built} {dialogs}")
+    state["txs"] = {}
+
+    # The check that decides comes after the waits: the row is edited while Create waits
+    for kind in ("tx", "tip"):
+        for field, says in ((0, BAD_TXID), (1, BAD_VOUT)):
+            ready = start_create(kind, True)
+            page.evaluate("i => { document.querySelectorAll('#utxoContainer [data-utxo] input')[i].value += 'zz'; }", field)
+            answer(kind)
+            test(f"row {'vout' if field else 'txid'} edited while Create waits for {WHERE[kind]}: refused, nothing signed",
+                 ready and dialogs == [("alert", says)] and nothing_made() == [], f"{ready} {dialogs} {nothing_made()}")
+    page.evaluate("() => { T.form([[T.key('p2wpkh'), true], [T.key('p2wpkh'), true]]); T.countSigning();"
+                  " document.querySelectorAll('#utxoContainer [data-utxo]')[1].querySelector('input').value += 'zz'; }")
+    create()
+    test("the second row is named", dialogs == [("alert", BAD_TXID.replace("#1", "#2"))] and nothing_made() == [], f"{dialogs}")
+
+    # Combine finds rows by outpoint, so the key of a malformed row signs nothing
+    ready = foreign(" document.querySelectorAll('#utxoContainer [data-utxo] input')[0].value += 'zz';")
+    calls = combine(True)
+    test("Combine: the key of a row with a malformed txid signs nothing", ready and calls == 0 and final_hex() is None
+         and "1 WIF input(s) on the Create step are not in the uploaded PSBT" in text(), f"{ready} {calls} {dialogs}")
+
+    # Combine: page and PSBT agree with each other, but not with the previous transaction
+    page.evaluate("() => window._fn.rawTxCache.clear()")
+    cached = " window._fn.rawTxCache.set({0}.txid, {0}.prev.toHex());"
+    same_lie = ("p.data.inputs[{0}].witnessUtxo.value = 195000n;"
+                " document.querySelectorAll('#utxoContainer [data-utxo]')[{0}].querySelectorAll('input')[2].value = '195000';")
+    for i, k in ((0, "k"), (1, "k2")):
+        ready = foreign(same_lie.format(i) + cached.format(k))
+        refused(f"Combine, input {i}: page and PSBT contradict the fetched transaction: refused", ready,
+                f"input {i} ({outpoint(k.upper())})", "195000 sats", "100000 sats according to the previous transaction")
+    ready = foreign(cached.format("k") + cached.format("k2"))
+    calls = combine(True)
+    test("control: Combine, everything agrees with the fetched transactions: signed", ready and calls == 1
+         and bool(final_hex()) and len(dialogs) == 1, f"{calls} {dialogs}")
+
+    # ----------------------------------------------------------
+    section("Signing P. Wipe pays the chosen rate: real signed transactions")
+    # ----------------------------------------------------------
+    def sweep(kinds, dest, rate):
+        """All-WIF sweep through the real Create. Returns (fee, real vsize, estimated vsize)."""
+        page.select_option("#network", "testnet")
+        page.evaluate("""([kinds, dest, rate]) => {
+          const F = window._fn;
+          T.form([]);
+          F.rawTxCache.clear();
+          kinds.forEach(kind => { const k = T.key(kind); F.rawTxCache.set(k.txid, k.prev.toHex()); T.addRow(k, true); });
+          document.getElementById('feeRate').value = String(rate);
+          document.querySelector('.output-address').value = T.key(dest).address;
+          document.querySelector('.output-wipe').click();
+        }""", [kinds, dest, rate])
+        create()
+        until_signed()
+        return page.evaluate("""n => {
+          const F = window._fn;
+          if (!F.finalTxHex) return null;
+          const tx = window._bitcoin.Transaction.fromHex(F.finalTxHex);
+          return [n * 100000 - tx.outs.reduce((s, o) => s + Number(o.value), 0), tx.virtualSize(),
+                  F.estimateVsize ? F.estimateVsize() : null];
+        }""", len(kinds))
+
+    ALL = ["p2wpkh", "p2sh-p2wpkh", "p2tr", "p2pkh"]
+    sets = [([k] * n, f"{n} {k}") for k in ALL for n in (1, 5)] + [
+        (["p2pkh uncompressed"], "1 p2pkh uncompressed"), (["p2pkh uncompressed"] * 5 + ["p2tr"], "5 p2pkh uncompressed + 1 p2tr"),
+        (ALL, "1 of each"), (ALL * 3, "3 of each"), (["p2pkh"] * 12 + ["p2tr"], "12 p2pkh + 1 p2tr"),
+        (["p2wpkh"] * 253, "253 p2wpkh")]
+    for kinds, name in sets:
+        for dest in ("p2wpkh", "p2tr"):
+            for rate in (1, 7) if len(kinds) < 100 else (1,):
+                got = sweep(kinds, dest, rate)
+                paid = got[0] / got[1] if got else 0
+                print(f"    rate {rate}: {name} to {dest}: fee {got and got[0]}, {got and got[1]} vB "
+                      f"(estimate {got and got[2]}), {paid:.4f} sat/vB = {paid / rate:.4f} of the rate")
+                test(f"{name} to {dest} at {rate} sat/vB: pays the rate, at most 5% more",
+                     bool(got) and rate <= paid <= rate * 1.05 and not dialogs, f"{got} {dialogs}")
 
     # ----------------------------------------------------------
     section("Signing N. A network event without a change cancels nothing")
