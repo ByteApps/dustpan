@@ -882,16 +882,19 @@
     }
 
     // The coins above whose amounts were not compared, or null when there is nothing
-    // to ask. Your own node may simply lack txindex, so there Create goes on.
+    // to ask: `skipped` were not looked up, because there are too many transactions,
+    // `failed` were. Your own node may simply lack txindex, so there Create goes on.
     function uncheckedAmounts(utxos) {
       if (window.__OFFLINE_BUILD__ || !usesMempoolSpace()) return null;
       const atRisk = amountsAtRisk(utxos);
-      const unchecked = utxos.map((u, i) => ({ ...u, name: `Input #${i + 1}` }))
-        .filter(u => atRisk.has(u.txid) && !rawTxCache.has(u.txid));
-      if (!unchecked.length) return null;
-      // Nested SegWit coins are looked up in any case, so for them it was not the number.
-      const tooMany = atRisk.size > CROSS_CHECK_MAX_TXS && unchecked.some(u => isWitnessScript(u.scriptPubKey));
-      return { names: unchecked.map(u => u.name), tooMany };
+      const rows = document.querySelectorAll('#utxoContainer [data-utxo]');
+      const lookedUp = new Set(lookedUpTxids(utxos, rows));
+      const skipped = [], failed = [];
+      utxos.forEach((u, i) => {
+        if (!atRisk.has(u.txid) || rawTxCache.has(u.txid)) return;
+        (lookedUp.has(u.txid) ? failed : skipped).push(`Input #${i + 1}`);
+      });
+      return skipped.length || failed.length ? { skipped, failed } : null;
     }
 
     // The one question Create asks about coins whose previous transactions it does
@@ -910,18 +913,24 @@
           `A hardware wallet or Sparrow will refuse it.${nestedHint(legacy)}`);
         if (!unchecked) said.push(`The ${one ? 'amount of this coin' : 'amounts of these coins'} could not be checked.`);
       }
-      if (unchecked) {
-        const one = unchecked.names.length === 1;
-        const names = shortList(unchecked.names);
-        said.push(`The ${one ? 'amount of this coin' : 'amounts of these coins'} ` + (unchecked.tooMany
-          ? `${one ? 'was' : 'were'} not double-checked, because this sweep has too many coins to check (more than ${CROSS_CHECK_MAX_TXS}): ${names}.`
-          : `could not be double-checked, because mempool.space did not send ${one ? 'its transaction' : 'their transactions'}: ${names}.`));
+      const skipped = unchecked ? unchecked.skipped : [], failed = unchecked ? unchecked.failed : [];
+      if (skipped.length) {
+        const one = skipped.length === 1;
+        said.push(`The ${one ? 'amount of this coin was' : 'amounts of these coins were'} not double-checked, because this sweep has ` +
+          `too many coins to check (they come from more than ${CROSS_CHECK_MAX_TXS} transactions): ${shortList(skipped)}.`);
+      }
+      if (failed.length) {
+        const one = failed.length === 1;
+        said.push(`The ${one ? 'amount of this coin' : 'amounts of these coins'} could not be double-checked, because mempool.space ` +
+          `did not send ${one ? 'its transaction' : 'their transactions'}: ${shortList(failed)}.`);
       }
       said.push('If an amount is wrong, the miner fee could be much higher than shown.');
+      const fewer = 'sweep fewer coins at a time, so that Dustpan can check them';
       const safer = window.__OFFLINE_BUILD__ ? 'create the PSBT with the online page'
-        : unchecked && unchecked.tooMany ? `sweep at most ${CROSS_CHECK_MAX_TXS} coins at a time, so that Dustpan can check them`
-        : 'try again in a moment';
-      said.push(`Press Cancel and ${safer} (safer), or OK to continue anyway.`);
+        : !skipped.length ? 'try again in a moment'
+        : legacy.length || failed.length ? `${fewer}, and try the others again in a moment` : fewer;
+      said.push(`Press Cancel and ${safer} (safer), or OK to continue anyway.` +
+        (window.__OFFLINE_BUILD__ || usesMempoolSpace() ? '' : ' If it keeps failing, your node needs txindex=1.'));
       return said.join('\n\n');
     }
 
@@ -937,15 +946,19 @@
     // and its signature covers the amount, so a wrong one makes an invalid
     // transaction. But P2WPKH signs only its own amount, so several such coins
     // signed here are looked up too: see crossCheckedTxids().
+    function lookedUpTxids(utxos, rows) {
+      const crossChecked = crossCheckedTxids(utxos);
+      return utxos.filter((u, i) =>
+        isEditableRow(rows[i]) || !isWitnessScript(u.scriptPubKey) || crossChecked.has(u.txid)).map(u => u.txid);
+    }
+
     async function fetchAllNonWitnessUtxos(onProgress = () => {}) {
       const session = pageSession;
       const asked = new Set();
       for (;;) {  // again for rows added during the wait
         const rows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
         const inputs = gatherInputs();
-        const crossChecked = crossCheckedTxids(inputs);
-        const coins = inputs.filter((u, i) =>
-          isEditableRow(rows[i]) || !isWitnessScript(u.scriptPubKey) || crossChecked.has(u.txid)).map(u => u.txid);
+        const coins = lookedUpTxids(inputs, rows);
         const missing = coins.filter(txid => txid.length === 64 && !rawTxCache.has(txid) && !asked.has(txid));
         if (!missing.length) return;
         missing.forEach(txid => asked.add(txid));
@@ -1647,7 +1660,7 @@
             const e = batch[j];
             const path = `${e.chain}/${e.index}`;
             if (r.status === 'rejected') {
-              failed.push({ path, reason: r.reason.message });
+              failed.push({ path, reason: r.reason.message, tooMany: !!r.reason.tooMany });
               return;
             }
             const keys = r.value.map(u => `${u.txid}:${u.vout}`);
@@ -1723,9 +1736,11 @@
           ? ` No UTXOs on: ${empty.slice(0, 8).join(', ')}${empty.length > 8 ? ` +${empty.length - 8} more` : ''}.`
           : '';
         const skipNote = skippedUtxoNote(skipped);
+        // Asking again cannot help an address with too many coins.
+        const retry = failed.filter(f => !f.tooMany).map(f => f.path);
         const failNote = failed.length
           ? `⚠ Could not check: ${failed.map(f => `${f.path} (${f.reason})`).join(', ')}. ` +
-            'These may hold funds. Press Import to retry them. '
+            (retry.length ? `These may hold funds. Press Import to retry ${retry.length === failed.length ? 'them' : shortList(retry)}. ` : '')
           : '';
         if (totalUtxoCount === 0) {
           let summary;
@@ -2170,8 +2185,11 @@
       const combineSection = document.getElementById('combineSection');
       const broadcastSection = document.getElementById('broadcastSection');
       if (wifMode) {
+        const wasHidden = broadcastSection.style.display === 'none';
         combineSection.style.display = 'none';
         broadcastSection.style.display = '';
+        // Only then: this runs on every change of the rows.
+        if (wasHidden && finalTxHex) finalTransactionShown();
       } else {
         combineSection.style.display = '';
         broadcastSection.style.display = 'none';
@@ -2245,6 +2263,11 @@
         updateBroadcastButton();        // stays disabled if a newer one is shown by now
       }, LOOK_FIRST_MS));
     }
+
+    // In a hidden tab the time runs out unseen, so it starts again when the tab is shown.
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && finalTxHex) finalTransactionShown();
+    });
 
     // The only place that sets the Broadcast button's text and whether it can be used.
     function updateBroadcastButton() {
@@ -4122,17 +4145,23 @@
       return '';
     }
 
-    // "1 legacy coin (its address starts with 1)", "60 legacy coins (addresses starting with 1)"
+    // "1 legacy coin (its address starts with 1)", "60 legacy coins (addresses starting with 1)".
+    // A P2SH coin here may be nested SegWit, so it is only called a coin.
     function countLegacy(coins) {
       const start = addressStart(coins);
-      if (coins.length === 1) return `1 legacy coin${start && ` (its address starts with ${start})`}`;
-      return `${coins.length.toLocaleString('en-US')} legacy coins${start && ` (addresses starting with ${start})`}`;
+      const kind = coins.some(u => isP2shScript(u.scriptPubKey)) ? 'coin' : 'legacy coin';
+      if (coins.length === 1) return `1 ${kind}${start && ` (its address starts with ${start})`}`;
+      return `${coins.length.toLocaleString('en-US')} ${kind}s${start && ` (addresses starting with ${start})`}`;
     }
 
+    // Both ways give the row a public key, from which its redeemScript follows. A WIF
+    // in the fetch field would not do: that looks up SegWit and Taproot addresses only.
     function nestedHint(coins) {
-      const nested = coins.filter(u => isP2shScript(u.scriptPubKey.toLowerCase()));
-      return nested.length
-        ? `\n\nA nested SegWit coin (its address starts with ${addressStart(nested)}) does not need it once its private key or public key is known.` : '';
+      const nested = coins.filter(u => isP2shScript(u.scriptPubKey));
+      if (!nested.length) return '';
+      const start = addressStart(nested);
+      return `\n\nA nested SegWit coin (its address starts with ${start}) does not need its previous transaction if you enter ` +
+        `its private key (WIF) in its row, or add it with the wallet's ${start === '3' ? 'ypub' : 'upub'} instead of its address.`;
     }
 
     function missingPrevTxProblem(utxos) {
@@ -4147,7 +4176,8 @@
           `Nothing was created. Create the PSBT with the online page, then sign it here.${nestedHint(missing)}`;
       }
       return `${what}, and ${one ? 'that' : 'those'} could not be fetched: ${names}.\n\n` +
-        `Nothing was created. Try again in a moment.${usesMempoolSpace() ? '' : ' If it keeps failing, your node needs txindex=1.'}${nestedHint(missing)}`;
+        `Nothing was created. Try again in a moment. If it keeps failing, ${!usesMempoolSpace() ? 'your node needs txindex=1'
+          : one ? 'remove this coin and sweep it later' : 'remove these coins and sweep them later'}.${nestedHint(missing)}`;
     }
 
     // Every amount and script known for one coin must agree: the page's rows,
@@ -5011,12 +5041,29 @@
       const unknownOutcome = (reason) =>
         'may or may not have been broadcast: its outcome is unknown. ' +
         `Look up its TXID before spending the same coins again.\n\n${reason}`;
+      // The TXID of a confirmed send stays, whatever a second click is answered.
+      const sentBefore = () => broadcastConfirmed() &&
+        document.getElementById('broadcastResult').textContent.toLowerCase().includes(sentTxid);
+      const showResult = (message) => {
+        if (!sentBefore()) document.getElementById('broadcastResult').innerText = message;
+      };
+      const tell = (message) => alert(message +
+        (sentBefore() ? '\n\nAn earlier attempt was accepted, so its TXID stays on the page.' : ''));
+      const tellUnknown = (message, reason) => {
+        showResult(`TXID:\n${sentTxid}\n\nThis transaction ${unknownOutcome(reason)}`);
+        alert(!sentBefore() ? message : 'This transaction was already sent; its TXID stays on the page. ' +
+          `Sending it again got no clear answer.\n\n${reason}`);
+      };
+      // Page work around a send. An error in it says nothing about the send.
+      const pageWork = (work) => {
+        try { work(); } catch (e) { console.error('[Broadcast] page update failed:', e.name); }
+      };
 
       // One POST at a time for a transaction: the node rejects a second one, and
       // that answer would replace the TXID. Released before the outcome is told.
       const post = async () => {
         sends.add(sentHex);
-        updateBroadcastButton();
+        pageWork(updateBroadcastButton);
         try {
           const response = await fetch(broadcastUrl, {
             method: 'POST',
@@ -5024,74 +5071,88 @@
             body: sentHex,
             signal: AbortSignal.timeout(BROADCAST_TIMEOUT_MS),
           });
-          return { response, body: (await response.text()).trim() };
+          return { status: response.status, ok: response.ok, body: (await response.text()).trim() };
+        } catch (error) {
+          return { error };
         } finally {
           sends.delete(sentHex);
           // A double-click can outlast a fast answer, so that is shown first too.
-          if (finalTxHex === sentHex) finalTransactionShown();
+          pageWork(() => { if (finalTxHex === sentHex) finalTransactionShown(); });
         }
       };
 
-      try {
-        const { response, body } = await post();
+      const { error, status, ok, body } = await post();
+      if (error) {
+        const timedOut = error.name === 'TimeoutError';
+        const reason = timedOut ? 'No answer within 2 minutes.' : `The request failed: ${error.message}`;
+        if (!stillShown()) return tellLate(unknownOutcome(reason));
+        return tellUnknown((timedOut ? 'No answer within 2 minutes: the outcome is unknown.' : `Broadcast may have failed: ${error.message}`) +
+          '\n\nLook up the TXID first, or press Broadcast again. Sending the same transaction twice cannot pay twice: ' +
+          `if the first attempt worked, the node returns the TXID or says that it already has the transaction.\n\nTXID:\n${sentTxid}`, reason);
+      }
 
-        const isTxid = /^[0-9a-fA-F]{64}$/.test(body);
-        // The id is fixed by what was sent. Another one means the answer is
-        // not about our transaction, whatever the status says.
-        const otherTxid = isTxid && body.toLowerCase() !== sentTxid
-          ? `The node answered with the TXID of another transaction: ${body}` : '';
+      const isTxid = /^[0-9a-fA-F]{64}$/.test(body);
+      const said = body.length > 300 ? body.slice(0, 300) + '…' : body;
+      // Bitcoin Core's words for a transaction in its mempool or in a block. Not a
+      // conflict or a missing input: then another transaction may have spent the coins.
+      const known = !isTxid &&
+        /txn-already-known|txn-already-in-mempool|already in block ?chain|outputs already in utxo set/i.test(body);
+      // Answers that leave open whether our transaction was sent. A 5xx can come
+      // from a gateway after the node got it. The TXID is fixed by what was sent, so
+      // with another one the answer is not about our transaction.
+      const open = known ? '' : status >= 500 ? `The server answered with an error (HTTP ${status}): ${said}`
+        : ok && isTxid && body.toLowerCase() !== sentTxid ? `The node answered with the TXID of another transaction: ${body}` : '';
 
-        if (!stillShown()) {
-          const said = body.length > 300 ? body.slice(0, 300) + '…' : body;
-          if (!response.ok) return tellLate(`was REJECTED (HTTP ${response.status}):\n\n${said}`);
-          if (!isTxid) return tellLate(unknownOutcome(`The node did not return a TXID. It said: ${said}`));
-          if (otherTxid) return tellLate(unknownOutcome(otherTxid));
-          // A new PSBT leaves this one on the Broadcast card, as if unsent.
+      if (!stillShown()) {
+        if (known) return tellLate(`is already known to the node.\n\nThe node said: ${said}`);
+        if (open) return tellLate(unknownOutcome(open));
+        if (!ok) return tellLate(`was REJECTED (HTTP ${status}):\n\n${said}`);
+        if (!isTxid) return tellLate(unknownOutcome(`The node did not return a TXID. It said: ${said}`));
+        // A new PSBT leaves this one on the Broadcast card, as if unsent.
+        pageWork(() => {
           if (pageSession === session && finalTxHex === sentHex) {
             dropFinalTransaction();
             document.getElementById('broadcastSection').style.display = 'none';
           }
-          return tellLate('was broadcast.');
-        }
-
-        // A rejected broadcast still returns a body -- mempool.space answers
-        // HTTP 400 with the node's error string ("min relay fee not met",
-        // "bad-txns-inputs-missingorspent", ...). Printing that as a TXID
-        // reports failure as success, so check the status AND the shape of
-        // the body: a real result is exactly 64 hex characters.
-        if (!response.ok) {
-          document.getElementById('broadcastResult').innerText =
-            `Broadcast REJECTED (HTTP ${response.status}):\n${body}`;
-          return alert(`Broadcast rejected by the node (HTTP ${response.status}):\n\n${body}`);
-        }
-
-        if (!isTxid) {
-          document.getElementById('broadcastResult').innerText =
-            `Broadcast returned an unexpected response:\n${body}`;
-          return alert(`Broadcast did not return a TXID. The node said:\n\n${body}`);
-        }
-
-        if (otherTxid) {  // the keys and the intent stay
-          const msg = `TXID:\n${sentTxid}\n\nThis transaction ${unknownOutcome(otherTxid)}`;
-          document.getElementById('broadcastResult').innerText = msg;
-          return alert(msg);
-        }
-
-        document.getElementById('broadcastResult').innerText = "Broadcasted TXID:\n" + sentTxid;
-        // Drop keys only after a successful broadcast. Rows added since keep theirs.
-        sentRows.forEach(row => {
-          clearRowWif(row);
-          syncWifUi(row);
         });
-        clearIntent();
-        updateCreateButton();
-      } catch (err) {
-        const reason = err.name === 'TimeoutError' ? 'no answer within 2 minutes' : err.message;
-        if (!stillShown()) return tellLate(unknownOutcome(`The request failed: ${reason}`));
-        alert(`Broadcast failed: ${reason}\n\nThe transaction may still have reached the network. ` +
-          'Look up its TXID, or press Broadcast again: if the node then says it already has the transaction, ' +
-          `the first attempt worked.\n\nTXID:\n${sentTxid}`);
+        return tellLate('was broadcast.');
       }
+
+      // No TXID came back, so this is not a confirmed send: keys and intent stay.
+      if (known) {
+        const msg = `The node already has this transaction.\n\nTXID:\n${sentTxid}`;
+        if (sentBefore()) return alert(msg);
+        const more = `${msg}\n\nLook it up to be sure. Private keys you entered stay on this page until you reset or close it.` +
+          `\n\nThe node said: ${said}`;
+        showResult(more);
+        return alert(more);
+      }
+
+      // The keys and the intent stay.
+      if (open) return tellUnknown(`TXID:\n${sentTxid}\n\nThis transaction ${unknownOutcome(open)}`, open);
+
+      // A rejected broadcast still returns a body -- mempool.space answers
+      // HTTP 400 with the node's error string ("min relay fee not met",
+      // "bad-txns-inputs-missingorspent", ...). Printing that as a TXID
+      // reports failure as success, so check the status AND the shape of
+      // the body: a real result is exactly 64 hex characters.
+      if (!ok) {
+        showResult(`Broadcast REJECTED (HTTP ${status}):\n${body}`);
+        return tell(`Broadcast rejected by the node (HTTP ${status}):\n\n${body}`);
+      }
+
+      if (!isTxid) {
+        showResult(`Broadcast returned an unexpected response:\n${body}`);
+        return tell(`Broadcast did not return a TXID. The node said:\n\n${body}`);
+      }
+
+      document.getElementById('broadcastResult').innerText = "Broadcasted TXID:\n" + sentTxid;
+      // Drop keys only after a successful broadcast. Rows added since keep theirs.
+      // All keys before anything that only updates the page.
+      sentRows.forEach(clearRowWif);
+      clearIntent();
+      sentRows.forEach(row => pageWork(() => syncWifUi(row)));
+      pageWork(updateCreateButton);
     };
 
     document.getElementById('downloadFinalPsbt').onclick = () => {

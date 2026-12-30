@@ -1615,9 +1615,11 @@ def signing_sections(browser, base):
          ("was broadcast", "unknown")),
         ("a 200 without a TXID", (200, "queued"), ("unknown", "queued"), ("was broadcast", "REJECTED")),
         ("network failure", None, ("unknown", "Failed to fetch"), ("was broadcast", "REJECTED")),
+        ("a gateway error", (502, "Bad Gateway"), ("unknown", "HTTP 502"), ("was broadcast", "REJECTED")),
+        ("already known", (400, "txn-already-known"), ("is already known to the node",), ("was broadcast", "REJECTED", "unknown")),
     )
     for name, leave in (("reset", reset), ("network switch", switch)):
-        for what, how, says, never in ANSWERS:
+        for what, how, says, never in ANSWERS if leave is reset else ANSWERS[:-2]:
             ready, txid = start_broadcast()
             test(f"setup {what}, {name}: signed transaction sent, answer pending", ready, f"{dialogs} {result()}")
             leave()
@@ -1667,7 +1669,8 @@ def signing_sections(browser, base):
     ready, _ = start_broadcast()
     answer_post(None)
     test("control: network failure without a reset keeps the keys",
-         ready and result() == "" and wifs() == 1 and text().startswith("Broadcast failed: "), f"{result()} {dialogs}")
+         ready and result().startswith("TXID:") and "unknown" in result() and wifs() == 1
+         and text().startswith("Broadcast may have failed: "), f"{result()} {dialogs}")
 
     # ----------------------------------------------------------
     section("Signing M. Create uses the form as it is when its waits are over")
@@ -2219,33 +2222,69 @@ def large_sections(browser, base):
         test(f"five P2PKH coins without it (WIF: {wif}): refused by number, nothing built",
              made() == NOTHING and [t for t, _ in dialogs] == ["alert"] and text() ==
              "5 legacy coins (addresses starting with m or n) cannot be signed without their previous transactions, and those could not "
-             "be fetched: Input #2, Input #3, Input #4 and 2 more.\n\nNothing was created. Try again in a moment.", f"{made()} {dialogs}")
+             "be fetched: Input #2, Input #3, Input #4 and 2 more.\n\nNothing was created. Try again in a moment. "
+             "If it keeps failing, remove these coins and sweep them later.", f"{made()} {dialogs}")
     # The words fit the number, the kind of coin and the network
     for net in ("mainnet", "testnet"):
         page.select_option("#network", net)
         for kinds, says in ((["p2pkh"], ("1 legacy coin (its address starts with 1) cannot", "1 legacy coin (its address starts with m or n) cannot")),
-                            (["p2sh"] * 2, ("2 legacy coins (addresses starting with 3) cannot", "2 legacy coins (addresses starting with 2) cannot")),
-                            (["p2pkh", "p2sh"], ("2 legacy coins cannot",) * 2)):
+                            (["p2sh"] * 2, ("2 coins (addresses starting with 3) cannot", "2 coins (addresses starting with 2) cannot")),
+                            (["p2pkh", "p2sh"], ("2 coins cannot",) * 2)):
             # The key does not belong to the P2SH coin, so its kind stays unknown
             sweep(json.dumps(kinds) + """.flatMap(t => t === 'p2pkh' ? T.coins(t, 1)
               : T.coins('p2sh-p2wpkh', 1).map(k => ({ ...k, kp: T.key('p2wpkh').kp })))""", True)
             srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
             create()
-            nested = "(its address starts with 3)" if net == "mainnet" else "(its address starts with 2)"
+            nested = ("\n\nA nested SegWit coin (its address starts with %s) does not need its previous transaction if you enter its private "
+                      "key (WIF) in its row, or add it with the wallet's %s instead of its address.") % (("3", "ypub") if net == "mainnet" else ("2", "upub"))
+            later = "remove this coin and sweep it later." if len(kinds) == 1 else "remove these coins and sweep them later."
             test(f"{net}, {kinds}: said correctly", made() == NOTHING and text().startswith(says[net == "testnet"])
                  and ("its previous transaction, and that could" if len(kinds) == 1 else "their previous transactions, and those could") in text()
-                 and (nested in text()) is ("p2sh" in kinds) and "txindex" not in text(), f"{dialogs}")
+                 and (nested in text()) is ("p2sh" in kinds) and "txindex" not in text()
+                 and "If it keeps failing, " + later in text(), f"{dialogs}")
     page.select_option("#network", "testnet")
     page.evaluate("() => window._fn.setBackendOverride('testnet', 'http://127.0.0.1:9/api')")
     sweep("T.coins('p2pkh', 1)", True)
     srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
     create()
-    test("your own node: the message names txindex", made() == NOTHING and text().endswith("If it keeps failing, your node needs txindex=1."), f"{dialogs}")
+    test("your own node: the message names txindex", made() == NOTHING and text().endswith("If it keeps failing, your node needs txindex=1.")
+         and "sweep it later" not in text(), f"{dialogs}")
+    sweep("T.coins('p2pkh', 1)")
+    srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+    create()
+    test("your own node: so does the question", made() == UNSIGNED and [t for t, _ in dialogs] == ["confirm"] and text().endswith(
+         "Press Cancel and try again in a moment (safer), or OK to continue anyway. If it keeps failing, your node needs txindex=1."), f"{dialogs}")
     page.evaluate("() => window._fn.setBackendOverride('testnet', null)")
     sweep("T.coins('p2sh-p2wpkh', 1)", True)
     srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
     create()
     test("control: nested SegWit with its key is signed without it", made() == [1, False, True] and not dialogs, f"{made()} {dialogs}")
+    # The two ways out that the message names
+    sweep("T.coins('p2sh-p2wpkh', 1)")
+    srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+    page.evaluate("""() => { document.querySelector('#utxoContainer .wif-toggle').click();
+      const i = document.querySelector('#utxoContainer .wif-key'); i.value = COINS[0].kp.toWIF(); i.dispatchEvent(new Event('input')); }""")
+    create()
+    test("nested SegWit by address, its WIF typed in the row: signed without it", made() == [1, False, True] and not dialogs, f"{made()} {dialogs}")
+    upub = page.evaluate("""() => { window._fn.resetAll(); const v = window.__vendor, B = window._Buffer, F = window._fn;
+      const node = v.BIP32Factory(v.ecc).fromSeed(B.alloc(32, 9), window._bitcoin.networks.testnet).derivePath("m/49'/1'/0'").neutered();
+      const raw = B.from(v.bs58check.decode(node.toBase58())); B.from('044a5262', 'hex').copy(raw);
+      return [v.bs58check.encode(raw), F.pubkeyToAddress(B.from(node.derive(0).derive(0).publicKey), 'p2sh-p2wpkh', F.getSelectedNetwork())]; }""")
+    srv["utxo"] = {upub[1]: (200, json.dumps([{"txid": "ab" * 32, "vout": 0, "value": 100000, "status": {"confirmed": True}}]))}
+    page.fill("#fetchAddress", upub[0])
+    page.click("#fetchUtxosBtn")
+    page.click("#hdAddrList input >> nth=0")
+    page.click("#hdImportGo")
+    page.wait_for_selector("#utxoContainer [data-utxo]", state="attached")
+    page.wait_for_timeout(300)
+    page.evaluate("() => { document.getElementById('softwareSignerOverride').checked = false; document.querySelector('#utxoContainer .xpub-xfp').value = 'aabbccdd'; "
+                  "document.querySelector('#utxoContainer .xpub-xfp').dispatchEvent(new Event('input')); "
+                  "document.querySelector('#outputContainer .output-address').value = T.key('p2wpkh').address; document.querySelector('.tip-preset[data-pct=\"0\"]').click(); "
+                  "document.getElementById('feeRate').value = '1'; window._fn.updateOutputPercentages(); }")
+    dialogs.clear()
+    create()
+    test("nested SegWit by upub: created without it", made() == UNSIGNED and not dialogs, f"{made()} {dialogs}")
+    srv["utxo"] = {}
     for wif in (True, False):  # with a key that is not this coin's, or with none
         sweep("T.coins('p2sh-p2wpkh', 1)" + (".map(k => ({ ...k, kp: T.key('p2wpkh').kp }))" if wif else ""), wif)
         srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
@@ -2377,7 +2416,8 @@ def large_sections(browser, base):
       const root = v.BIP32Factory(v.ecc).fromSeed(window._Buffer.alloc(32, 3), window._bitcoin.networks.testnet);
       const node = root.derivePath("m/84'/1'/0'");
       return { address: k.address, wif: k.kp.toWIF(), xpub: node.neutered().toBase58(),
-               first: window._fn.pubkeyToAddress(window._Buffer.from(node.derive(0).derive(0).publicKey), 'p2wpkh', window._fn.getSelectedNetwork()) }; }""")
+               first: window._fn.pubkeyToAddress(window._Buffer.from(node.derive(0).derive(0).publicKey), 'p2wpkh', window._fn.getSelectedNetwork()),
+               three: [0, 1, 2].map(i => window._fn.pubkeyToAddress(window._Buffer.from(node.derive(0).derive(i).publicKey), 'p2wpkh', window._fn.getSelectedNetwork())) }; }""")
     many = (400, "Too many unspent transaction outputs (>500). Contact support to raise limits.")
     srv["utxo"] = {keys["address"]: many, keys["first"]: many}
     for what in ("address", "wif", "xpub"):
@@ -2393,9 +2433,26 @@ def large_sections(browser, base):
         status = page.text_content("#hdImportStatus" if what == "xpub" else "#fetchStatus")
         test(f"{what}: says there are more than 500 coins and points at Backend, asked once",
              "more than 500 coins" in status and "own node under Backend" in status and "No UTXO" not in status
-             and page.locator("#utxoContainer [data-utxo]").count() == 0 and len(asked()) == 1, f"{status} {asked()}")
+             and page.locator("#utxoContainer [data-utxo]").count() == 0 and len(asked()) == 1
+             and "Press Import" not in status, f"{status} {asked()}")
         if what == "xpub":
             page.click("#hdImportCancel")
+    # Asking again helps only an address that failed for another reason
+    for crowded, says in (((0,), "Press Import to retry 0/1, 0/2. "), ((), "Press Import to retry them. ")):
+        page.evaluate("() => window._fn.resetAll()")
+        page.fill("#fetchAddress", keys["xpub"])
+        page.click("#fetchUtxosBtn")
+        page.click(".hd-type-card >> nth=0")
+        for i in range(3):
+            page.click(f"#hdAddrList input >> nth={i}")
+        srv["utxo"] = {a: many if i in crowded else (503, "down") for i, a in enumerate(keys["three"])}
+        page.click("#hdImportGo")
+        page.wait_for_function("() => /Could not check/.test(document.getElementById('hdImportStatus').textContent)", timeout=10000)
+        status = page.text_content("#hdImportStatus")
+        test(f"three addresses fail, {len(crowded)} with too many coins: only the others are to be retried",
+             status.count("These may hold funds. " + says) == 1 and status.count("Press Import") == 1 and all(f"0/{i} (" in status for i in range(3)), status)
+        page.click("#hdImportCancel")
+    srv["utxo"] = {}
 
     # ----------------------------------------------------------
     section("Large I. Amounts of several P2WPKH coins signed here are compared")
@@ -2436,7 +2493,7 @@ def large_sections(browser, base):
         page.evaluate("() => { const F = window._fn; F.resetAll(); F.setBackendOverride('testnet', null); F.serverMode = false; }")
     page.select_option("#network", "testnet")
     page.wait_for_timeout(200)
-    MANY = ("were not double-checked, because this sweep has too many coins to check (more than 50): ", "Press Cancel and sweep at most 50 coins "
+    MANY = ("were not double-checked, because this sweep has too many coins to check (they come from more than 50 transactions): ", "Press Cancel and sweep fewer coins "
             "at a time, so that Dustpan can check them (safer), or OK to continue anyway.")
     for count, want, ok in ((50, 50, True), (51, 0, False), (51, 0, True)):
         sweep(f"T.coins('p2wpkh', {count})", True)
@@ -2460,6 +2517,14 @@ def large_sections(browser, base):
     create()
     test("one of them missing: the reason is the server, in the singular", len(dialogs) == 1 and text().startswith(
          "The amount of this coin could not be double-checked, because mempool.space did not send its transaction: Input #8."), f"{dialogs}")
+    gone = sweep("[...T.coins('p2wpkh', 51), ...T.coins('p2sh-p2wpkh', 1)]", True)[51]
+    srv["tx"] = lambda txid, n: (404, {}, "")
+    create()
+    test("51 P2WPKH coins not looked up and a nested one that failed: listed apart, each with its reason and remedy", asked() == [gone]
+         and len(dialogs) == 1 and text() == "The amounts of these coins " + MANY[0] + "Input #1, Input #2, Input #3 and 48 more.\n\n"
+         "The amount of this coin could not be double-checked, because mempool.space did not send its transaction: Input #52.\n\n" + COSTLY
+         + "Press Cancel and sweep fewer coins at a time, so that Dustpan can check them, and try the others again in a moment (safer), "
+         "or OK to continue anyway.", f"{len(asked())} {dialogs}")
     sweep("[...T.coins('p2wpkh', 2), ...T.coins('p2pkh', 1)]")
     page.evaluate("() => [...document.querySelectorAll('#utxoContainer [data-utxo]')].slice(0, 2).forEach((r, i) => window._fn.setRowWif(r, COINS[i].kp.toWIF()))")
     srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
@@ -3039,25 +3104,102 @@ def large_sections(browser, base):
         srv["hold_post"] = True
         one_click()
         if how == "timeout":
-            page.evaluate("""() => { window.REAL_TIMEOUT = AbortSignal.timeout;
-              AbortSignal.timeout = ms => { window.ASKED_MS = ms; return window.REAL_TIMEOUT.call(AbortSignal, 600); }; }""")
+            page.evaluate("""() => { window.REAL_TIMEOUT = AbortSignal.timeout; window.REAL_FETCH = window.fetch;
+              const asked = new WeakMap(); window.POST_MS = [];
+              AbortSignal.timeout = ms => { const s = window.REAL_TIMEOUT.call(AbortSignal, 600); asked.set(s, ms); return s; };
+              window.fetch = (url, how) => { if (how && how.method === 'POST' && String(url).endsWith('/tx')) window.POST_MS.push(asked.get(how.signal));
+                return window.REAL_FETCH(url, how); }; }""")
         click(BROADCAST)
         waiting = button(BROADCAST)
         if how == "timeout":
             page.wait_for_timeout(1000)
-            page.evaluate("() => { AbortSignal.timeout = window.REAL_TIMEOUT; }")
+            limits = page.evaluate("() => { AbortSignal.timeout = window.REAL_TIMEOUT; window.fetch = window.REAL_FETCH; return window.POST_MS; }")
+            test("the POST is given exactly two minutes", limits == [120000], f"{limits}")
             for _, rt in srv["posts"]:
                 rt.abort()  # already given up by the page; ends the mock's handler
         elif srv["posts"]:
             srv["posts"][0][1].abort()
         page.wait_for_timeout(1000)
-        told, back = list(dialogs), button(BROADCAST)
+        told, back, left = list(dialogs), button(BROADCAST), card()["result"]
         srv["hold_post"] = False
         click(BROADCAST)
         test(f"{how}: outcome said to be open, the keys stay, the same transaction can be sent again", waiting == SENDING and back == READY
-             and len(told) == 1 and told[0][1].startswith("Broadcast failed: ") and "may still have reached" in told[0][1] and txid_of(tx()) in told[0][1]
-             and ("2 minutes" in told[0][1]) is (how == "timeout") and [h for h, _ in srv["posts"]] == [tx()] * 2
-             and card()["result"].startswith("Broadcasted TXID:"), f"{waiting} {back} {told} {len(srv['posts'])} {card()}")
+             and len(told) == 1 and told[0][1].startswith("No answer within 2 minutes: the outcome is unknown.\n\n" if how == "timeout"
+                                                          else "Broadcast may have failed: Failed to fetch\n\n")
+             and "Look up the TXID first, or press Broadcast again." in told[0][1] and txid_of(tx()) in told[0][1]
+             and left.startswith(f"TXID:\n{txid_of(tx())}") and "its outcome is unknown" in left
+             and ("2 minutes" in left) is (how == "timeout") and [h for h, _ in srv["posts"]] == [tx()] * 2
+             and card()["result"].startswith("Broadcasted TXID:"), f"{waiting} {back} {told} {left} {len(srv['posts'])} {card()}")
+
+    def attempt(status, body=None):
+        """One click on Broadcast, answered with this; status None: the connection is lost."""
+        srv["posts"].clear()
+        srv["hold_post"] = True
+        dialogs.clear()
+        page.click(BROADCAST)  # waits until the button is enabled
+        for _ in range(50):
+            if srv["posts"]:
+                break
+            page.wait_for_timeout(20)
+        rt = srv["posts"][0][1]
+        if status is None:
+            rt.abort()
+        else:
+            rt.fulfill(status=status, content_type="text/plain", headers={"Access-Control-Allow-Origin": "*"}, body=body or txid_of(tx()))
+        page.wait_for_timeout(300)
+        srv["hold_post"] = False
+        return card()["result"]
+
+    def holds():
+        """Keys and intent still there."""
+        return keys_held(), page.evaluate("() => !!window._fn.intentSnapshot")
+
+    def leaked():
+        return page.evaluate("(said) => COINS.some(k => said.includes(k.kp.toWIF()))", text() + card()["result"])
+
+    one_click()  # every answer below leaves this one transaction to be sent again
+    for status, body in ((500, "<html>Error</html>"), (502, "<html>Bad Gateway</html>"), (None, None)):
+        older = attempt(400, "min relay fee not met")
+        said = attempt(status, body)
+        test(f"rejected, then {f'HTTP {status}' if status else 'no answer'}: an unknown outcome, REJECTED is gone; keys and intent stay",
+             older.startswith("Broadcast REJECTED") and said.startswith(f"TXID:\n{txid_of(tx())}")
+             and "unknown" in said and (f"HTTP {status}" if status else "Failed to fetch") in said and len(dialogs) == 1
+             and "reject" not in (said + text()).lower() and holds() == ([True], True) and not leaked(), f"{older} {said} {dialogs} {holds()}")
+    KNOWN = ("txn-already-known", 'sendrawtransaction RPC error: {"code":-27,"message":"Transaction already in block chain"}',
+             "Transaction outputs already in utxo set", "TXN-ALREADY-IN-MEMPOOL")
+    for words in KNOWN:
+        said = attempt(400, words)
+        test(f"the node has it already ({words[-45:]}): said with the TXID, not rejected, keys and intent stay",
+             said.startswith(f"The node already has this transaction.\n\nTXID:\n{txid_of(tx())}") and len(dialogs) == 1
+             and "reject" not in (said + text()).lower() and "unknown" not in text() and holds() == ([True], True) and not leaked(), f"{said} {dialogs} {holds()}")
+    for words in ("txn-mempool-conflict", "bad-txns-inputs-missingorspent", "missing-inputs"):
+        said = attempt(400, words)
+        test(f"control: {words} stays a rejection", said == f"Broadcast REJECTED (HTTP 400):\n{words}" and "rejected" in text(), f"{said} {dialogs}")
+    sent = attempt(200)
+    done = card()["done"]
+    ready = sent == f"Broadcasted TXID:\n{txid_of(tx())}" and holds() == ([False], False)
+    for what, status, body in (("already known", 400, "txn-already-known"), ("rejected", 400, "bad-txns-inputs-missingorspent"),
+                               ("a gateway error", 502, "down"), ("no TXID", 200, "queued"), ("no answer", None, None)):
+        said = attempt(status, body)
+        told = [m for t, m in dialogs if t == "alert"]
+        test(f"sent, then clicked again ({what}): the TXID stays", ready and said == sent and card()["done"] == done and len(told) == 1
+             and ("TXID stays on the page" in told[0] or txid_of(tx()) in told[0]) and "outcome is unknown" not in told[0]
+             and page.evaluate("() => document.getElementById('broadcastTx').classList.contains('btn-secondary')"), f"{ready} {said} {dialogs}")
+
+    # An error on the page after the send says nothing about the send
+    srv["hold_post"] = True
+    sweep("T.coins('p2wpkh', 2)", True)
+    create()
+    page.wait_for_timeout(900)
+    srv["posts"].clear()
+    click(BROADCAST)
+    page.evaluate("() => { document.querySelector('#utxoContainer [data-utxo]').querySelector = () => { throw new Error('page broke'); }; }")
+    txid = answer_post(200)
+    said = card()["result"]
+    page.wait_for_timeout(500)
+    test("the page breaks after a successful send: no failure told, both keys dropped", said == f"Broadcasted TXID:\n{txid}" and not dialogs
+         and holds() == ([False, False], False) and button(BROADCAST) == READY, f"{said} {dialogs} {holds()}")
+    srv["hold_post"] = False
     # A double-click on Broadcast itself, answered at once
     one_click()
     page.dblclick(BROADCAST, delay=20)
@@ -3118,6 +3260,37 @@ def large_sections(browser, base):
         want = ["Broadcast via mempool.space", False] if how == "network switch" else READY
         test(f"{how}: the button does not stay disabled", held and now == want, f"{held} {now}")
         page.select_option("#network", "testnet")
+    # The time that ran out in a hidden tab does not count
+    sweep("T.coins('p2wpkh', 1)", True)
+    page.evaluate("() => Object.defineProperty(document, 'hidden', { value: true, configurable: true })")
+    create()
+    page.wait_for_timeout(1000)
+    page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+    unseen = button(BROADCAST)
+    srv["posts"].clear()
+    page.evaluate("""() => { delete document.hidden; document.dispatchEvent(new Event('visibilitychange'));
+      document.getElementById('broadcastTx').click(); }""")
+    now = button(BROADCAST)
+    page.wait_for_timeout(1000)
+    test("a hidden tab is shown: 700 ms from then, an earlier click sends nothing", unseen == READY and now[1] and not srv["posts"]
+         and button(BROADCAST) == READY, f"{unseen} {now} {len(srv['posts'])} {button(BROADCAST)}")
+    # The section comes back while the card is on the screen
+    sweep("T.coins('p2wpkh', 1)", True)
+    create()
+    click("#backToCreate")
+    page.click("#addInputButton")
+    page.evaluate("() => window._fn.updateStepLayout()")
+    click("#nextToBroadcast")
+    page.wait_for_timeout(900)
+    before = [card()["broadcast"], button(BROADCAST)[1], bool(tx())]
+    now = page.evaluate("""() => { [...document.querySelectorAll('#utxoContainer [data-utxo]')].pop().querySelector('.remove').click();
+      return document.getElementById('broadcastTx').disabled; }""")
+    shown = card()["broadcast"]
+    page.wait_for_timeout(900)
+    after = button(BROADCAST)
+    stays = page.evaluate("() => [1, 2, 3].map(() => { window._fn.updateStepLayout(); return document.getElementById('broadcastTx').disabled; })")
+    test("the Broadcast section appears again: 700 ms from then; further changes of the rows do not hold the button back",
+         before == [False, False, True] and now and shown and after == READY and stays == [False] * 3, f"{before} {now} {shown} {after} {stays}")
     away = open_page(offline=True)
     sweep("T.coins('p2wpkh', 1)", True, on=away)
     away.evaluate("() => document.querySelector('.locktime-preset[data-mode=none]').click()")
@@ -3424,6 +3597,7 @@ def click_sections(browser, base):
     # ----------------------------------------------------------
     section("Click D. A double-click on Create, Sign & Finalize sends nothing (the page as users get it)")
     # ----------------------------------------------------------
+    hits = []
     for width, height in ((390, 844), (1280, 900)):
         for spot in ("centre", "top edge + 5"):
             for gap in (150, 300):
@@ -3451,6 +3625,7 @@ def click_sections(browser, base):
                 user.mouse.click(*at)
                 user.wait_for_timeout(gap)
                 hit = user.evaluate("([x, y]) => (document.elementFromPoint(x, y) || {}).id", at)
+                hits.append(hit)
                 user.mouse.click(*at)
                 user.wait_for_timeout(500)
                 early = len(posts)
@@ -3462,6 +3637,7 @@ def click_sections(browser, base):
                 test(f"{width} px, {spot}, {gap} ms apart: a later click sends", early == 0 and len(posts) == 1
                      and user.text_content("#broadcastResult").startswith("Broadcasted TXID:"), f"{early} {len(posts)} {dialogs}")
                 user.context.close()
+    test("some of those second clicks were really over the Broadcast button", "broadcastTx" in hits, f"{hits}")
     page.context.close()
 
 

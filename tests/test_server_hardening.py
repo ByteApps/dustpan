@@ -185,10 +185,15 @@ def test_foreign_pages():
             test("a link to the page itself still works", st == 200, f"status={st}")
         finally:
             stop_server(proc)
-    for bad in ("localhost:3000", "*", "http://localhost:3000/"):
-        r = subprocess.run([sys.executable, os.path.join(_ROOT, "server", "server.py"), "0", "--allow-origin", bad],
-                           capture_output=True, text=True, timeout=15)
-        test(f"--allow-origin {bad} is refused at start", r.returncode == 2 and "--allow-origin needs" in r.stderr, r.stderr[-200:])
+    for bad in ("localhost:3000", "http://localhost:3000/", "*", "http://*", "http://localhost:*", "https://*.example.com:3000"):
+        try:
+            r = subprocess.run([sys.executable, os.path.join(_ROOT, "server", "server.py"), "0", "--allow-origin", bad],
+                               capture_output=True, text=True, timeout=5)
+            code, said = r.returncode, r.stderr
+        except subprocess.TimeoutExpired:
+            code, said = None, "the server started"
+        test(f"--allow-origin {bad} is refused at start", code == 2 and "--allow-origin needs" in said
+             and ("not a wildcard" in said) is ("*" in bad), said[-200:])
 
 
 def test_qr_scanner_allowlist():
@@ -489,6 +494,26 @@ def test_many_requests():
             proc.stderr.close()
 
 
+def test_broadcast_answers():
+    section("H7. Broadcast: only the node's no is a 400")
+    mod = load_server_module()
+    mod._mode = "connect"
+
+    def answer(error):
+        def broadcast(_raw_hex):
+            raise RuntimeError(error)
+        mod._broadcast_connect = broadcast
+        said = []
+        handler = next(c for c in vars(mod).values() if isinstance(c, type) and "_handle_broadcast" in vars(c))
+        fake = type("Fake", (), {"_send_text": lambda self, text, status=200: said.append((status, text))})()
+        handler._handle_broadcast(fake, "00")
+        return said
+    no = "error code: -26\nerror message:\nmin relay fee not met"
+    late = "bitcoin-cli sendrawtransaction timed out after 30s"
+    test("control: the node refuses: 400 with its reason", answer(no) == [(400, no)], str(answer(no)))
+    test("no answer in time: 504, the outcome is open", answer(late) == [(504, late)], str(answer(late)))
+
+
 def main():
     section("H1. Default bind is loopback")
     mod = load_server_module()
@@ -650,6 +675,7 @@ def main():
     test_foreign_pages()
     test_credential_env()
     test_many_requests()
+    test_broadcast_answers()
 
     suite_finish(_pass, _fail, _failures)
 

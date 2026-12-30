@@ -889,7 +889,8 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
             txid = broadcaster(raw_hex)
             self._send_text(txid)
         except Exception as e:
-            self._send_text(str(e), 400)
+            # 400 is the node's no. After a timeout it may still have accepted it.
+            self._send_text(str(e), 504 if "timed out after" in str(e) else 400)
 
     def _handle_faucet(self, params):
         if _mode != "regtest":
@@ -1099,6 +1100,9 @@ if __name__ == "__main__":
                              "Open it by IP address: other host names are refused")
     args = parser.parse_args()
     for origin in args.allow_origin:
+        if "*" in origin:
+            parser.error("--allow-origin needs one exact origin like http://localhost:3000, "
+                         f"not a wildcard, got {origin!r}")
         if not re.fullmatch(r"https?://[^/\s@?#]+", origin):
             parser.error(f"--allow-origin needs an origin like http://localhost:3000, got {origin!r}")
     _extra_origins = frozenset(args.allow_origin)
