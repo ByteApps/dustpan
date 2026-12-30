@@ -1529,6 +1529,7 @@ def signing_sections(browser, base):
         page.select_option("#network", "testnet")
         page.evaluate("() => T.form([[T.key('p2wpkh'), true]])")
         click("#createPsbt")
+        until_signed()
         sent = page.evaluate("() => window._fn.finalTxHex")
         txid = page.evaluate("(h) => window._bitcoin.Transaction.fromHex(h).getId()", sent) if sent else ""
         state["posts"].clear()
@@ -1539,6 +1540,13 @@ def signing_sections(browser, base):
         state["hold_post"] = False
         ok = ok and rows() == 1 and wifs() == 1 and not dialogs and result() == ""
         return ok and page.evaluate("() => !!window._fn.intentSnapshot"), txid
+
+    def until_signed():
+        """Create finished; a fixed wait is too short on a busy machine. The checks report a miss."""
+        for _ in range(100):
+            if page.evaluate("() => !!window._fn.finalTxHex"):
+                return
+            page.wait_for_timeout(100)
 
     def result():
         return page.text_content("#broadcastResult")
@@ -1551,7 +1559,11 @@ def signing_sections(browser, base):
         else:
             rt.fulfill(status=how[0], content_type="text/plain", body=how[1] or txid_of(state["posts"][-1]),
                        headers={"Access-Control-Allow-Origin": "*"})
-        page.wait_for_timeout(400)
+        for _ in range(100):  # the answer always ends in a dialog or a result
+            if dialogs or result():
+                break
+            page.wait_for_timeout(100)
+        page.wait_for_timeout(400)  # and anything it should not do as well
 
     def page_state():
         """What the user sees and holds: keys, results, card, button labels."""
@@ -1590,6 +1602,7 @@ def signing_sections(browser, base):
               window._fn.updateOutputPercentages();
             }""")
             click("#createPsbt")
+            until_signed()
             before = page_state()
             test(f"setup {what}, {name}: the new page has its own key, intent and transaction",
                  left == 0 and rows() == 1 and wifs() == 1 and result() == "" and not dialogs
