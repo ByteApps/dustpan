@@ -11,7 +11,7 @@ Single-page web app (formerly Bitcoin Address Sweeper) for sweeping Bitcoin addr
 - **`tools/vendor-deps.py`** — builds `vendor/deps.js`/`vendor/jsqr.js` from `vendor/pins.json` via esbuild, hash-verifying every tarball against the pin before bundling. `--verify` re-checks pins without rebuilding; `--bump pkg@version` re-pins a single package (new tarball hash fetched and cross-checked against the npm registry) and rebuilds.
 - **`tools/audit-vendor.py`** — a heuristic pattern scan (not a diff against source) of the built `vendor/deps.js`/`vendor/jsqr.js` for network/exfil/dynamic-code primitives (`fetch(`, `eval(`, `Function(`, `WebSocket`, `navigator.`, etc.), hard-failing on any unallowlisted hit; a separate small pattern table applies to first-party files (`index.html`, `app.js`, `qr_generator.js`, `donate.js`, `tools/qr-scanner.html`, `tools/qr-scanner.js`).
 - **`server/server.py`** — Local dev server / node bridge with three modes, tracked in a module-level `_mode` ("static" | "regtest" | "connect"): **static** (default) is a plain file server, no node, mainnet/testnet4 hit mempool.space directly from the browser; **`--regtest`** spawns and OWNS a throwaway bitcoind (`RegtestNode` class) with a faucet and auto-mining — the RPC port is 18443 unless something already holds it (e.g. the SSH tunnel to the Pi's node), then a free port, override with `PSBT_REGTEST_RPC_PORT`; **`--connect [host[:rpcport]]`** (`ConnectNode` class) bridges an EXISTING bitcoind the user already runs (any chain) instead — no spawn, no teardown, no datadir creation, for node-runners without electrs. `--chain {mainnet,testnet4,regtest}` defaults to auto-detect (`resolve_connect_node()` probes each candidate chain's own default port/cookie path — mainnet 8332, testnet4 48332, regtest 18443 — via `getblockchaininfo`, since bitcoin-cli's `-chain=` flag is a client-side hint, not something the live daemon validates); auth is `--rpccookie <file>` (default: the chain's standard cookie path under the platform datadir — macOS `~/Library/Application Support/Bitcoin`, Linux `~/.bitcoin`; regtest/testnet4 subdirs) or `--rpcuser`/`--rpcpassword`. Both node classes share the same `_cli`/`_cli_json` seam so the request handlers don't care which mode they're serving. `/api/health` reports `{"status":"ok","mode":...,"chain":...,"regtest":<bool, back-compat>}` — static mode no longer flips the frontend's `serverMode` (only `mode: "regtest"|"connect"` does; a legacy response with just `regtest: true` and no `mode` is still treated as regtest). Connect-mode specifics: `/address/:addr/utxo` runs `scantxoutset` (no address index) with a generous 600s subprocess timeout and a 60s per-address in-memory cache (`_utxo_cache`) so the UI's repeated fetches don't re-scan; `/tx/:txid/hex` needs the node's `txindex=1` for an arbitrary mainnet/testnet4 tx, and returns bitcoin-cli's own error body on failure; `POST /tx` broadcasts with **no** auto-mine (that stays a `--regtest`-spawn-only convenience); `/v1/fees/recommended` maps `estimatesmartfee` at targets 1/3/6/144 onto the mempool.space preset shape (`minimumFee` reuses the 144-block estimate), falling back to the flat `1` sat/vB used everywhere else on regtest (no real fee market there) or on any estimate failure; `/api/faucet`/`/api/mine` are refused (400, "requires --regtest mode") in both connect and static modes. Like the three test-local HTTP servers, `ReusableTCPServer` overrides `handle_error` to swallow `BrokenPipeError`/`ConnectionResetError` — a browser dropping a connection mid-transfer is routine, and the default traceback trips `run_all.py`'s aborted-run Traceback scan (a green run was flagged FAIL) — and threads every request (`process_request`), which matters more than ever now that a connect-mode `scantxoutset` call can run for minutes without blocking other requests. Tests read the real regtest port from `/api/health` (`rpc_port`).
-- **`server/server.py` access rules** — listens on 127.0.0.1; `--lan` listens everywhere with no authentication, but accepts only IP-address or localhost `Host` headers (blocks DNS rebinding) and same-origin requests. bitcoind allows one `scantxoutset` at a time, so scans take a lock and retry "already in progress" for up to 60 s. RPC credential variables are read only with `--connect` and without `--rpccookie`.
+- **`server/server.py` access rules** — listens on 127.0.0.1; `--lan` listens everywhere with no authentication, but accepts only IP-address or localhost `Host` headers (blocks DNS rebinding). `/api/*` answers only the server's own page (same host and port) and programs that are not browsers; pages of other local programs get 403, on GET too (`Sec-Fetch-Site`), unless `--allow-origin http://localhost:3000` admits them (an exact origin; a `*` anywhere is refused at start). bitcoind allows one `scantxoutset` at a time, so scans take a lock and retry "already in progress" for up to 60 s. At most 8 `bitcoin-cli` processes run at once (`_run_cli()`). Request lines are written by a separate thread and dropped when nobody reads stderr: a full pipe used to stop the whole server after some 650 requests. `/tx/:txid/hex` answers 404 only when the node does not know the transaction, else 500, because the page does not retry a 404. `POST /tx` answers 400 only when the node itself refused (bitcoin-cli then prints `error code: …`), 504 after a timeout and 502 for any other failure (connection dropped, node stopped), because the outcome is then open. Its error text names the command, never the transaction (`_TX_COMMANDS`). RPC credential variables are read only with `--connect` and without `--rpccookie`.
 - **`tests/test_psbt_builder.py`** — unit tests using Playwright (Python sync API). Tests core functions, DOM interactions, PSBT creation, xpub derivation, output percentage/wipe behavior, QR code display, `isExtendedKey`, `pubkeyToAddress`, `handleScannedQR`, PSBT accumulator, WIF detection, step indicator wizard, dynamic step layout, tip section, fetch QR scanner, resetAll, clickable steps, network switch warning, the vendored-dependency regression guard (zero CDN/third-party requests, static no-CDN guard on `index.html`/`tools/qr-scanner.html`, `window.__vendor` contract vs. `vendor/pins.json`, and `tools/qr-scanner.html`'s vendored jsQR), the offline build (builds `dist/dustpan-offline.html` fresh via `tools/build-offline.py`, loads it over **`file://`** — the real Tails scenario, not `http://` — and asserts zero network requests at load and after a full create+preview interaction, the hidden fetch UI + OFFLINE badge, an end-to-end manual-entry PSBT creation, and the srcdoc-composed Transaction Preview rendering and reporting its height), the Content Security Policy (static: the meta CSP tag exists and `script-src` has no `'unsafe-inline'`, no inline `<script>` body remains in `index.html`, the offline build's CSP has `connect-src 'none'`; runtime: a cross-origin `fetch()` run in page context rejects while a same-origin `fetch()` to a 404 path does not throw, and `window._fn` still exposes — proving `app.js` and the test hook survived the extraction), and the Custom Backend feature (override precedence incl. regtest+serverMode, per-network independence, persistence across reload, `resetAll()` leaves it alone, origin allowlist accept/reject incl. the why/how rejection message, the `/v1/fees/recommended` → `/fee-estimates` fallback synthesis and total-failure behavior, and a static guard that the CSP `connect-src` carries exactly the four new localhost entries).
 - **`tools/build-offline.py`** — builds `dist/dustpan-offline.html` (gitignored), one self-contained file for Tails/air-gapped use — see "Offline Build (Tails)" below and the README's "Offline build (Tails)" section. Inlines `app.js`, `vendor/deps.js`, `qr_generator.js`, and `assets/favicon.svg` (as a data: URI) into `index.html`; composes the `psbt-decoder` submodule's own files (its `index.html` structure + `css/style.css` + the nine `js/*.js`, all read **verbatim** — the submodule is never modified) into one document, base64-encodes it, and drops it into index.html's `<script type="text/plain" id="offlineDecoderDoc">` slot; injects `window.__OFFLINE_BUILD__ = true`; swaps the online CSP meta tag's `content="..."` for the offline variant (`connect-src 'none'`, `script-src`/`style-src` `'unsafe-inline'` — see "Content Security Policy" below); rewrites `app.js`'s `DONATE_HREF` constant to an absolute URL (the only relative navigation target left once everything is inlined). Any literal `</script` inside an inlined JS file is escaped (`<\/script`) so it can't prematurely close the HTML `<script>` tag it's embedded in. Self-checks that no local `<script src=>`/`<link href=>` remains un-inlined in the output — fails loudly, never silently, if one does. `--release` additionally writes a `.sha256` file (`shasum -a 256` format) and **prints** (never runs) the `gpg --armor --detach-sign` command for a human to run. Stdlib only.
 - **`tests/test_regtest_e2e.py`** — E2E tests covering P2WPKH and P2TR (Taproot), both parallel and serial signing, WIF fetch + inline signing E2E flow, and mixed WIF partial signing E2E flow. Requires bitcoind/bitcoin-cli.
@@ -64,10 +64,14 @@ pattern as Fee Rate/Tip/Lock Time) sits near the network dropdown.
 - **Apply flow** (`applyBackendOverride()`): validate origin → `probeBackendUrl()` (a 10s-timeout
   `GET ${base}/blocks/tip/height`, the same plain-integer endpoint `fetchTipHeight()` uses, stock
   across mempool.space and esplora) → on success, save + report the tip height; on failure, do
-  **not** save, and report why. A CSP-blocked fetch rejects with a `TypeError` before any request
-  leaves the page — that specific case gets the same why/how explanation as origin rejection,
-  since it means something bypassed `validateBackendOrigin()`'s pre-check. An empty input resets
+  **not** save, and report why ("Not saved." on its own line). A `TypeError` for a `localhost`/`127.0.0.1`
+  URL means the node is down or the address is wrong, and says so (on an https page with an http node,
+  `localNodeHint()`). For any other host it gets the same why/how explanation as origin rejection,
+  since it means something bypassed `validateBackendOrigin()`'s pre-check. An answer that comes after a network
+  switch, a Reset or another Apply is dropped (`backendAttempt`). An empty input resets
   to default (`resetBackendOverride()`, also wired to the Reset button).
+- **An https page and a node on `http://localhost`**: Safari refuses this and Chrome asks for permission first, so when nothing answered `localNodeHint()` says what to do in each, in place of the probe's error.
+- **JSON answers that need a reason** are read with `text()` and `JSON.parse()`: in Safari `response.json()` does not throw a `SyntaxError`.
 - **`getMempoolBaseUrl()`** checks the override first; only when unset does regtest+serverMode's
   `/api` apply. Every other endpoint the app calls (`/address/:a/utxo`, `/tx/:id/hex`, `POST /tx`,
   `/blocks/tip/height`) is stock esplora already — no adapter needed for a plain electrs/esplora
@@ -76,6 +80,8 @@ pattern as Fee Rate/Tip/Lock Time) sits near the network dropdown.
   set by a preset, which is applied again when the new rates arrive), and a late answer is dropped.
 - **A slower tier never costs more than a faster one**: `fetchFeeRates()` clamps Med to Fast and Slow to
   Med, whichever endpoint answered. Slow is applied at load, so {300, 300, 900} must give Slow 300.
+- **Too many coins**: mempool.space answers 400 "Too many unspent transaction outputs (>500)" for a busy address.
+  `fetchAddressUtxos()` says so and points at Backend; it is not retried and never reported as empty.
 - **Fee-rate fallback chain** (`fetchFeeRates()`): tries mempool.space's `/v1/fees/recommended`
   first; on failure (404/timeout/bad shape, which includes a used rate that is not a finite number
   above 0) falls back to stock esplora's `/fee-estimates` (a JSON
@@ -175,7 +181,7 @@ Called on init and whenever UTXOs change (add/remove/fetch/WIF entry).
 
 **Clickable steps**: Step circles have `cursor: pointer`. Clicking step 1 (Create) shows a `confirm()` warning about losing unsaved progress, then calls `resetAll()` to clear all page state. Clicking step 2 (Broadcast) navigates directly.
 
-**`resetAll()`**: Clears all page state — removes UTXOs, resets outputs to one default row, clears fetch input/status, nullifies `lastPsbt`/`finalPsbt`/`finalTxHex`, clears PSBT accumulator, hides results, resets to step 1 / Create card.
+**`resetAll()`**: Clears all page state — removes UTXOs, resets outputs to one default row, clears fetch input/status, nullifies `lastPsbt`/`finalPsbt`/`finalTxHex`, clears PSBT accumulator, hides results, empties every hidden field and canvas that held a transaction (`#psbtHex`, `#wifSignedTxHex`, both QR codes), resets to step 1 / Create card.
 
 **Network switch warning**: When switching networks while UTXOs or PSBTs exist, a `confirm()` dialog warns about clearing all data. If accepted, calls `resetAll()`. If cancelled, reverts the dropdown to `previousNetwork`. The `previousNetwork` variable tracks the current network.
 
@@ -271,9 +277,10 @@ assets. Guard-by-guard:
   exactly as it would online against an unreachable mempool.space — offline just guarantees that
   path instead of racing a doomed request. `updateLocktimeSummary()` adds one extra sentence to the
   hint when offline and the height is still unknown.
-- **No nonWitnessUtxo pre-fetch.** The Create handler's `fetchAllNonWitnessUtxos()` call (normally
-  unconditional, swallowing its own errors) is skipped entirely offline — legacy/nested inputs that
-  need `nonWitnessUtxo` must already carry it (e.g. a PSBT built and uploaded from elsewhere).
+- **No previous-transaction lookup.** Create skips `fetchAllNonWitnessUtxos()`. Coins that cannot be
+  signed without one (P2PKH, P2SH of unknown kind) are refused, and the message sends the user to the
+  online page (asked about instead for a software signer, see "Previous Transactions"); nested SegWit with a
+  known key goes through.
 - **Fetch UI hidden.** `#utxoFetchGroup` (the address/xpub/WIF input, its 📷 scanner, and the
   "Fetch Unspent" button) is hidden; `#offlineFetchHint` explains manual entry (`+ Add Input`) or
   building the PSBT elsewhere. Manual add, WIF entry, and PSBT upload/scan/combine/sign are
@@ -424,6 +431,42 @@ An output that belongs to an imported xpub carries its key origin, so the device
 Coldcard rejects the whole PSBT ("Missing redeem script for output #1"). A wrong or incomplete
 origin is left out entirely.
 
+### Previous Transactions
+- **Which are asked for** (`fetchAllNonWitnessUtxos()` at Create, `fetchPrevTxs()` for any list): coins whose
+  script is not native SegWit or Taproot (`isWitnessScript()`), and rows the user can type (`isEditableRow()`),
+  which `checkPrevoutsAgree()` compares. A looked-up native row has all four fields hidden and is not asked for.
+  Its signature covers the amount, so a wrong one makes an invalid transaction.
+- **Several P2WPKH coins signed here** (`crossCheckedTxids()`): a P2WPKH signature covers only its own input's
+  amount, so a backend that lies about a different coin in each of two otherwise identical signings could join
+  them into one valid transaction with a huge fee. So with two or more WIF rows of P2WPKH or P2SH script, from at
+  most 50 distinct transactions, those are looked up too and `checkPrevoutsAgree()` refuses a contradiction.
+  When mempool.space does not return one, or there are more than 50 transactions (then none is asked for on this
+  account), Create asks, and lists the coins of each kind apart, with their own reason and remedy (`uncheckedAmounts()`); a custom backend, `server.py` and the offline build go on without asking. Taproot
+  covers all amounts.
+- **One question** (`prevTxQuestion()`): amounts not compared and legacy coins without their previous transaction (see
+  "Refusal") are the same fact for the user, so they share one `confirm()`.
+- **How**: 6 at a time, up to 3 retries after 1, 2 and 4 s; a 429 holds back all of them, for `Retry-After` when
+  the browser can read it (30 s at most). 404 and undecodable answers are not retried. Six failures in a row end
+  the lookups. A bump of `pageSession` aborts them (`endPageSession()`). The lookup after a fetch of legacy or
+  nested coins does not retry; Create does. Tests set `window._fn.txRetryUnit = 1`.
+- **One Create at a time** (`creating`): the button is disabled and reads "Checking coins: 120 of 670",
+  or "mempool.space: no answer, retrying…" ("Your node: …" for any other backend) after three failed attempts in a row (a 404 or 429 is an answer).
+- **Refusal** (`missingPrevTxProblem()`): a coin that is neither SegWit nor nested SegWit with a known
+  redeemScript never goes into a PSBT without its previous transaction. One exception, asked about
+  (`prevTxQuestion()`): the software-signer box is ticked and the coin has no WIF, because Bitcoin Core
+  fills it in itself. A hardware wallet and Sparrow do not accept such a file. A P2SH coin among them is
+  called "coin", never "legacy": it may be nested SegWit, and `nestedHint()` names the two ways out, its WIF in its
+  row or the wallet's ypub (upub on test networks). A WIF in the fetch field finds P2WPKH and P2TR coins only.
+- **PSBT fields**: native SegWit and Taproot carry `witnessUtxo` only, P2SH both, P2PKH and anything else
+  `nonWitnessUtxo` only (BIP 174; Sparrow refuses a `witnessUtxo` there). So a reader needs
+  `nonWitnessPrevout()` as well as `witnessUtxo`, never the latter alone.
+
+### Size Limits
+- **100,000 vB** (`tooLargeProblem()`): nodes relay nothing larger, so Create refuses, before any lookup, and says
+  how many coins to remove. The fee line then has a second line, "⚠ Too large to send: about … vB, the limit is 100,000 vB. Remove some coins." (or "outputs", when the outputs alone are too many; `overRelaySize()`), and the collapsed summary ends in "⚠ too large to send" (`.too-large`). No override.
+- **2 MB PSBT** (`COLDCARD_MAX_PSBT`, the firmware's `MAX_TXN_LEN_MK4`): Create asks before it shows a larger one.
+  Legacy and nested coins each carry their whole previous transaction.
+
 ### Confirmations and Running Lookups
 - `isUnusualFeeRate()`: Create asks on mainnet above `min(200, max(10, 3 x fastest fetched rate))`, or
   above 100 when none is known (a fetched rate above 1000 counts as none); on every network above 1000.
@@ -445,9 +488,17 @@ origin is left out entirely.
   was rejected, or whose outcome is unknown, stays.
 - Messages count inputs from 1 ("Input #1"). bitcoinjs counts from 0: `countingFromOne()` corrects its errors.
 - Create does its network waits before it reads the form; everything after them is synchronous.
+- Above 50 coins the clicked button says "Signing 60 coins…" ("Creating…" for a PSBT); above 200 `signingLabel()` adds a rough time ("Signing 1,468 coins, about a minute…"). `afterPaint()` waits for that to show, 200 ms at most: in Create as the last wait before the form is read, in Combine (`combining`) before anything is read or asked. Never wait between a question and signing. Above 200 coins being signed, a line under the clicked button (`showBusyNote()`) says the page will not respond; it lies over what follows (`.busy-anchor`), and what it covers is hidden meanwhile (without a transition), so nothing moves.
+- **Broadcast is disabled until the final transaction has been on the screen for 700 ms**, however fast the work was: otherwise the second click of a double-click on Create, or one made during a freeze, sends it. Everything that puts a final transaction on the page calls `finalTransactionShown()`; `showCard('cardBroadcast')` does too, and so do the answer to a POST, a hidden tab that is shown again, and `updateStepLayout()` when it brings back a hidden `#broadcastSection` (only then: it runs on every change of the rows). `clickedTooEarly()` is the second line of defence. Tests click with Playwright, which waits for an enabled button; `element.click()` in the page does nothing on a disabled one.
+- **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms and from `sends`, the transactions whose POST is not answered yet ("Broadcasting…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
 - Broadcast shows the locally computed TXID. Another TXID from the node means "outcome unknown", and
-  the keys stay. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).
-- `pageSession` is bumped by `resetAll()` and by a real network change. Work still running then must add
+  the keys stay. If the page was reset or another transaction was created or combined during the send, the
+  answer is told in an alert only and changes no key or intent. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).
+- **One transaction on the Broadcast card** (`dropFinalTransaction()`): a one-click Create clears an older
+  combined one; a Create that fails after the PSBT was built removes an earlier unsent transaction together with
+  its card; a sent one stays with its TXID until the next Create succeeds.
+- Messages count inputs and outputs from 1.
+- `pageSession` is bumped by `resetAll()` and by a real network change, which also stops both camera scanners. Work still running then must add
   nothing to the page (`beginLookup()`), or a WIF could reappear after a reset.
 
 ### Key-Origin Rule at Create (WIF or xfp + path + pubkey)
@@ -481,6 +532,22 @@ the body is exactly 64 hex characters before reporting a TXID — otherwise a
 rejected transaction ("min relay fee not met") was displayed as a successful
 broadcast.
 
+- **Keys and intent are dropped only for a 200 with our own TXID.** An error in the page work after
+  that is logged by name and never told as a failed broadcast; all keys go before any row is redrawn.
+- **Outcome unknown**: a 5xx or a 408 (a gateway can fail after the node got the transaction), another TXID, a
+  lost connection, no answer within 2 minutes. `#broadcastResult` says so too, in place of an older message.
+- **The node already has it** (`txn-already-known`, `txn-already-in-mempool`, `already in block chain`,
+  `outputs already in utxo set`): said with the TXID, not as a rejection, but not as a confirmed send either, so
+  the keys stay and `broadcastConfirmed()` is false. A conflict or missing inputs stays a rejection.
+- **Missing or spent inputs** (`missingorspent`, `missing-inputs`, `Inputs missing or spent`): after an unknown outcome
+  this can mean that the first attempt was mined, so the rejection adds that and the TXID to look up.
+- **`server.py` gives `sendrawtransaction` its transaction by `-stdin`**: Linux allows 131,072 characters in one
+  argument, and a large sweep has several times that. A body that is not hex is refused first.
+- An answer over 300 characters is shown by its two ends, because the reason can be last.
+- **An error while the answer is handled** ends in an alert with the TXID: outcome unknown, or "was broadcast"
+  when the node had confirmed it. It drops no key.
+- After a confirmed send, no later answer for the same transaction replaces "Broadcasted TXID".
+
 ### Hardened Path Normalization
 bitcoinjs-lib only recognizes `'` (apostrophe) for hardened BIP32 path segments. The `h` and `H` suffixes used by Coldcard and other hardware wallets are silently treated as unhardened, producing wrong indices in the PSBT binary. The derivation path is normalized (`h`/`H` → `'`) when reading from the DOM before writing to `bip32Derivation`.
 
@@ -488,7 +555,7 @@ bitcoinjs-lib only recognizes `'` (apostrophe) for hardened BIP32 path segments.
 Each output row has a value (sats) field, a small read-only percentage label below it, and a Wipe checkbox.
 - **Percentage label**: `updateOutputPercentages()` displays `sats / totalInput * 100` as a small `<small>` label below the sats input. Purely informational — not editable.
 - **Wipe output**: Only one output can have Wipe checked. The wipe row's value is auto-calculated as `available - sumOfOtherOutputs`. Its value field is disabled.
-- **Transaction size**: `estimateVsize()` is the only size estimate: Wipe, the fee line and Create's questions all use it. Inputs by script type (`SCRIPT_SIZES`; 68 while the script is empty), outputs by script length (31 while the address is empty or invalid), with the longest signatures, so Wipe never pays less than the chosen rate. A P2PKH row whose WIF is for an uncompressed key counts 32 vB more.
+- **Transaction size**: `estimateVsize()` is the only size estimate: Wipe, the fee line, the relay limit and Create's questions all use it (`coinVsizes()` gives the size per coin). Inputs by script type (`SCRIPT_SIZES`; 68 while the script is empty), outputs by script length (31 while the address is empty or invalid; `outputVsize()` remembers each valid address, decoding is slow, and never other text, which could be a key), with the longest signatures, so Wipe never pays less than the chosen rate. A P2PKH row whose WIF is for an uncompressed key counts 32 vB more.
 - **Available sats**: `getAvailableSats()` returns `totalInput - estimatedFee`.
 - **Fee line** (`updateFeeCalc()`): "Unassigned" appears only for money beyond the estimated fee that no output claims.
 - **Fee rate required**: The fee rate field is collapsible with a chevron toggle and summary showing the current rate + estimated fee when collapsed.

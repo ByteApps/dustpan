@@ -139,6 +139,8 @@ Open the **Backend** collapsible near the network dropdown, paste your server's 
 - **Tunnel it over SSH** (the easy path, and the one that keeps the CSP as strict as it already is): `ssh -L 3006:umbrel.local:3006 user@yournode`, then point the Backend field at `http://127.0.0.1:3006`.
 - **Self-host these static files** on the same origin as your backend -- same-origin is always allowed, and this is how a fully self-hosted deployment (frontend + electrs behind one reverse proxy) works.
 
+From an `https://` page such as dustpan.byteapps.com, Safari does not connect to a node on `http://localhost` or `http://127.0.0.1` at all, and Chrome first asks for permission to reach the local network; [running Dustpan from your own computer](#local-development-regtest) (`python3 server/server.py 8000`) avoids both.
+
 Every other endpoint (`/address/:addr/utxo`, `/tx/:txid/hex`, `POST /tx`, `/blocks/tip/height`) is stock esplora already, so a plain electrs or esplora instance needs no adapter. Fee-rate estimation additionally falls back automatically: the app tries mempool.space's richer `/v1/fees/recommended` first, and if that 404s (a stock esplora backend doesn't serve it) falls back to esplora's plain `/fee-estimates` map (confirmation-target -> sat/vB), synthesizing the same Fast/Med/Slow preset shape from it. If neither endpoint answers, fee entry falls back to manual, same as it always has.
 
 **Tails / offline build:** this feature only makes sense for the **online** build on a normal desktop browser. Tor Browser on Tails can't reach `localhost` at all, and the offline build's CSP is `connect-src 'none'` -- no network request can succeed from it, custom backend or otherwise -- so the whole Backend section is hidden there.
@@ -164,11 +166,19 @@ python3 server/server.py 8000 --connect --chain testnet4 \
 
 Instead of the flags, credentials can come from `DUSTPAN_RPCUSER` / `DUSTPAN_RPCPASSWORD` (or `BITCOIN_RPC_USER` / `BITCOIN_RPC_PASSWORD`), which keeps the password out of the process list. Both a user and a password are required, and a flag beats the variable. These variables are read only with `--connect`, and are ignored when `--rpccookie` is given.
 
+By default `/api` answers only the page this server serves (same host and port), and programs that are not browsers. A page from anywhere else in your browser, for example Dustpan served by another web server on port 3000 with its [Backend](#use-your-own-node) set to `http://127.0.0.1:8000/api`, gets `403`. To admit it, start with `--allow-origin ORIGIN`:
+
+```bash
+python3 server/server.py 8000 --connect --allow-origin http://localhost:3000
+```
+
+That page can then use all of `/api`, including address lookups and broadcasting through your node, so name only a page you trust. `ORIGIN` must match what the browser sends exactly: scheme, host and port, with no path, trailing slash or wildcard (`localhost` and `127.0.0.1` count as different origins here). Repeat the flag to admit more than one.
+
 The server listens on `127.0.0.1` only. Adding `--lan` (with or without `--connect` / `--regtest`) listens on all interfaces, with no authentication, so use it only on a network you trust. Open the page by the machine's IP address (e.g. `http://192.168.1.20:8000/`) or `localhost`: other host names, including `.local` ones, are refused to block DNS rebinding.
 
 Then open `http://localhost:8000/index.html` -- the frontend detects the bridge via `/api/health` (`mode: "connect"`) and auto-selects the bridged chain's network, same as `--regtest` auto-selects regtest.
 
-**How it differs from `--regtest`:** nothing is spawned, owned, faucet-funded, or auto-mined -- this mode only ever runs read-only-ish RPCs (`getblockchaininfo`, `getblockcount`, `getrawtransaction`, `estimatesmartfee`, `scantxoutset`) plus `sendrawtransaction` for the one broadcast you ask for. `/api/faucet` and `/api/mine` are refused with a clear error, exactly as they are on a plain static server.
+**How it differs from `--regtest`:** nothing is spawned, owned, faucet-funded, or auto-mined -- this mode only ever runs read-only-ish RPCs (`getblockchaininfo`, `getblockcount`, `getrawtransaction`, `estimatesmartfee`, `scantxoutset`) plus `sendrawtransaction` for the one broadcast you ask for. `/api/faucet` and `/api/mine` are refused with a clear error, exactly as they are on a plain static server. A broadcast that your node refuses is answered with HTTP 400 and its reason; when the node gives no answer (504) or cannot be reached (502), the page says that the outcome is unknown, because the node may still have accepted the transaction.
 
 **UTXO lookups are slow -- read this before pointing it at mainnet.** Without an address index, `/address/:addr/utxo` runs `scantxoutset`, which walks the **entire UTXO set** on every call. On regtest/testnet4 this is fast; on mainnet the *first* lookup for an address can take several **minutes**. The frontend raises its fetch timeout to 10 minutes in this mode and shows a "scanning the node's UTXO set" status line while it waits, and the bridge caches each address's result for 60 seconds so retries and page reloads don't repeat the scan. The node runs one scan at a time, so lookups for several addresses queue behind each other; if another client of your node is scanning, the bridge retries for a minute and then returns an error. There's no history either -- `scantxoutset` only sees the current UTXO set, so already-spent outputs never show up (irrelevant for sweeping, since you only care about what's spendable now).
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -95,6 +96,15 @@ SIGNING_HELPERS_JS = r"""() => {
              redeem: type === 'p2sh-p2wpkh' ? B.from(wpkh.output) : null, prev, txid: prev.getId(), vout: 0 };
   };
   T.addRow = (k, wif) => F.addFetchedInput(k.txid, 0, 100000, k.spk, k.address, null, wif ? k.kp.toWIF() : null);
+  // The same coin typed in by hand: only such a native SegWit or Taproot row has
+  // its previous transaction looked up at Create.
+  T.addManual = (k, wif) => {
+    F.addInput(null, k.txid, 0, 100000, k.spk);
+    if (!wif) return;
+    const field = [...document.querySelectorAll('#utxoContainer .wif-key')].pop();
+    field.value = k.kp.toWIF();
+    field.dispatchEvent(new Event('input'));
+  };
   // Sign input i of a Psbt with sighash t (0 = Taproot DEFAULT). The
   // sighashType field needed to produce it is dropped again unless keepField.
   T.sign = (psbt, i, k, t, keepField) => {
@@ -131,12 +141,12 @@ SIGNING_HELPERS_JS = r"""() => {
   T.upload = (psbt) => F.addPsbtToList('signed.psbt', 'file', new Uint8Array(psbt.toBuffer()));
   T.created = () => btc.Psbt.fromHex(document.getElementById('psbtHex').textContent.trim(), { network: F.getSelectedNetwork() });
   // Fill the Create form: rows as [key, withWif], one fixed output, no tip.
-  T.form = (rows, value) => {
+  T.form = (rows, value, add = T.addRow) => {
     F.resetAll();
     document.getElementById('utxoContainer').innerHTML = '';
     document.getElementById('outputContainer').innerHTML = '';
     document.querySelector('.tip-preset[data-pct="0"]').click();
-    rows.forEach(([k, wif]) => T.addRow(k, wif));
+    rows.forEach(([k, wif]) => add(k, wif));
     T.dest = T.key('p2wpkh').address;
     F.addOutput(null, T.dest, value || 90000);
     document.getElementById('feeRate').value = '700';
@@ -206,6 +216,7 @@ def signing_sections(browser, base):
     page.select_option("#network", "testnet")
     page.wait_for_function("() => window._fn.tipHeight === 900000", timeout=10000)
     page.evaluate(SIGNING_HELPERS_JS)
+    page.evaluate("() => { window._fn.txRetryUnit = 1; }")  # failed lookups are repeated without a pause
 
     def text():
         return "\n".join(m for _, m in dialogs)
@@ -1061,6 +1072,7 @@ def signing_sections(browser, base):
               const F = window._fn, k = T.key(kind), o = T.key(kind);
               T.form([]);
               F.addInput(null, k.txid, 0, 100000, k.spk);
+              if (kind === 'p2pkh') F.rawTxCache.set(k.txid, k.prev.toHex());  // Create refuses it otherwise
               const row = document.querySelector('#utxoContainer [data-utxo]');
               const hex = b => window._Buffer.from(b).toString('hex');
               window.PUB = key === 'other' ? hex(o.pubkey) : key === 'xonly' ? hex(F.toXOnly(k.pubkey)) : hex(k.pubkey);
@@ -1340,7 +1352,7 @@ def signing_sections(browser, base):
     def start_create(kind, wif):
         """Click Create on a complete form and stop it at the `kind` request."""
         page.select_option("#network", "testnet")
-        page.evaluate("(wif) => T.form([[T.key('p2wpkh'), wif]])", wif)
+        page.evaluate("(wif) => T.form([[T.key('p2wpkh'), wif]], 0, T.addManual)", wif)
         page.wait_for_timeout(200)
         ok = page.evaluate("() => window._fn.tipHeight") == state["tip"]
         if kind == "tip":
@@ -1417,7 +1429,7 @@ def signing_sections(browser, base):
     # Create does not take the status line from a running lookup
     ready = start_lookup("address")
     state["hold"] = False
-    page.evaluate("() => T.addRow(T.key('p2wpkh'), false)")
+    page.evaluate("() => T.addManual(T.key('p2wpkh'), false)")
     page.evaluate("() => { document.getElementById('feeRate').value = '700'; }")
     state["hold_tx"] = True
     page.click("#createPsbt")
@@ -1487,8 +1499,15 @@ def signing_sections(browser, base):
     test("cancel during the first batch: the other addresses are never asked for",
          ready and state["held"] == [] and rows() == 0, f"{ready} {len(state['held'])} {rows()}")
 
-    # Cancel while the previous transactions are fetched
-    ready = start_lookup("xpub")
+    # Cancel while the previous transactions are fetched (nested SegWit only)
+    start_lookup("xpub")
+    page.click("#hdImportCancel")
+    release()
+    page.fill("#fetchAddress", hd_wallet("m/49'/1'/0'", "p2sh-p2wpkh")["key"])
+    page.click("#fetchUtxosBtn")
+    page.click("#hdAddrList input >> nth=0")
+    page.click("#hdImportGo")
+    ready = held(1) and rows() == 0
     state["hold_tx"] = True
     release()
     ready = ready and waiting("tx", 1) and dialog_open()
@@ -1596,9 +1615,13 @@ def signing_sections(browser, base):
          ("was broadcast", "unknown")),
         ("a 200 without a TXID", (200, "queued"), ("unknown", "queued"), ("was broadcast", "REJECTED")),
         ("network failure", None, ("unknown", "Failed to fetch"), ("was broadcast", "REJECTED")),
+        ("a gateway error", (502, "Bad Gateway"), ("unknown", "HTTP 502"), ("was broadcast", "REJECTED")),
+        ("already known", (400, "txn-already-known"), ("is already known to the node",), ("was broadcast", "REJECTED", "unknown")),
+        ("spent coins", (400, "bad-txns-inputs-missingorspent"), ("REJECTED", "already spent", "Look up its TXID"), ("was broadcast", "outcome")),
+        ("HTTP 408", (408, "Request Timeout"), ("outcome is unknown", "HTTP 408"), ("was broadcast", "REJECTED")),
     )
     for name, leave in (("reset", reset), ("network switch", switch)):
-        for what, how, says, never in ANSWERS:
+        for what, how, says, never in ANSWERS if leave is reset else ANSWERS[:-4]:
             ready, txid = start_broadcast()
             test(f"setup {what}, {name}: signed transaction sent, answer pending", ready, f"{dialogs} {result()}")
             leave()
@@ -1648,7 +1671,8 @@ def signing_sections(browser, base):
     ready, _ = start_broadcast()
     answer_post(None)
     test("control: network failure without a reset keeps the keys",
-         ready and result() == "" and wifs() == 1 and text().startswith("Broadcast failed: "), f"{result()} {dialogs}")
+         ready and result().startswith("TXID:") and "unknown" in result() and wifs() == 1
+         and text().startswith("Broadcast may have failed: "), f"{result()} {dialogs}")
 
     # ----------------------------------------------------------
     section("Signing M. Create uses the form as it is when its waits are over")
@@ -1656,7 +1680,7 @@ def signing_sections(browser, base):
     for kind in ("tx", "tip"):
         for wif in (True, False):
             page.select_option("#network", "testnet")
-            page.evaluate("(wif) => { T.stopCounting(); T.signCalls = 0; window.K = T.key('p2wpkh'); T.form([[K, wif], [T.key('p2wpkh'), wif]], 190000); }", wif)
+            page.evaluate("(wif) => { T.stopCounting(); T.signCalls = 0; window.K = T.key('p2wpkh'); T.form([[K, wif], [T.key('p2wpkh'), wif]], 190000, T.addManual); }", wif)
             page.wait_for_timeout(200)
             if kind == "tip":
                 page.evaluate("() => { window._fn.tipHeight = null; }")
@@ -1699,7 +1723,7 @@ def signing_sections(browser, base):
         page.select_option("#network", "testnet")
         txid, raw = page.evaluate("""([kind, wif, edit]) => {
           const k = window.K = T.key(kind);
-          T.form([[k, wif]]);
+          T.form([[k, wif]], 0, T.addManual);
           const f = document.querySelectorAll('#utxoContainer [data-utxo] input');
           const typed = edit[1] === 'other script' ? T.key(kind).spk : edit[1] === 'uppercase' ? k.txid.toUpperCase() : edit[1];
           if (edit[0] !== null) f[edit[0]].value = typed.replace('TXID', k.txid).replace('CUT', k.txid.slice(1));
@@ -1950,6 +1974,1949 @@ def signing_sections(browser, base):
             test("detection switches the network: the early lookup is cancelled",
                  ready and n == 0 and "cancelled" in said, f"{ready} {n} {said}")
         ctx.close()
+
+
+def large_sections(browser, base):
+    """Many coins: previous-transaction lookups, what Create refuses, size limits."""
+    # tx(txid, n) answers the n-th request for one previous transaction with
+    # (status, headers, body), or None to leave it waiting in `held`.
+    srv = {"tx": lambda txid, n: (404, {}, "Transaction not found"), "txs": {}, "asked": [], "held": [], "utxo": {},
+           "hold_post": False, "posts": [], "hold_tip": False, "held_tip": []}
+    dialogs: list[tuple[str, str]] = []
+    accept = [True]
+
+    def route(rt, req):
+        """Hermetic: only the local static server is real."""
+        url = req.url
+        cors = {"Access-Control-Allow-Origin": "*", "Access-Control-Expose-Headers": "Retry-After"}
+        if req.method == "POST" and url.endswith("/tx"):
+            srv["posts"].append((req.post_data, rt))
+            if srv["hold_post"]:
+                return None
+            return rt.fulfill(status=200, content_type="text/plain", headers=cors, body=txid_of(req.post_data))
+        if srv["hold_tip"] and url.startswith("http://127.0.0.1:9/") and url.endswith("/blocks/tip/height"):
+            srv["held_tip"].append(rt)  # the user's own node, answered later
+            return None
+        if url.endswith("/blocks/tip/height"):
+            return rt.fulfill(status=200, content_type="text/plain", body="900000", headers=cors)
+        if "/tx/" in url and url.endswith("/hex"):
+            txid = url.split("/tx/")[1].split("/")[0]
+            srv["asked"].append((txid, time.monotonic()))
+            answer = srv["tx"](txid, sum(t == txid for t, _ in srv["asked"]))
+            if answer is None:
+                srv["held"].append((txid, rt))
+                return None
+            return rt.fulfill(status=answer[0], content_type="text/plain", headers={**cors, **answer[1]}, body=answer[2])
+        if "/address/" in url and url.endswith("/utxo"):
+            address = url.split("/address/")[1].split("/")[0]
+            srv["asked"].append((address, time.monotonic()))
+            status, body = srv["utxo"].get(address, (200, "[]"))
+            return rt.fulfill(status=status, content_type="application/json", headers=cors, body=body)
+        if url.startswith(base.rsplit("/", 1)[0]) or url.startswith(("data:", "blob:")):
+            return rt.continue_()
+        return rt.abort()
+
+    def open_page(offline=False):
+        page = browser.new_context().new_page()
+        page.add_init_script("window.__TEST_MODE__ = true;" + ("window.__OFFLINE_BUILD__ = true;" if offline else ""))
+
+        def on_dialog(d):
+            dialogs.append((d.type, d.message))
+            d.accept() if accept[0] else d.dismiss()
+        page.on("dialog", on_dialog)
+        page.route("**/*", route)
+        page.goto(base)
+        page.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=20000)
+        page.select_option("#network", "testnet")
+        page.evaluate(SIGNING_HELPERS_JS)
+        page.evaluate("""() => {
+          window._fn.txRetryUnit = 1;  // no effect on code without it
+          const F = window._fn, B = window._Buffer, btc = window._bitcoin;
+          // `count` coins of one key, each from its own transaction; index `vout` pays the key.
+          T.coins = (kind, count, vout = 0) => {
+            const k = T.key(kind), out = [];
+            for (let i = 0; i < count; i++) {
+              const prev = new btc.Transaction();
+              prev.version = 2;
+              const id = B.alloc(32, 7);
+              id.writeUInt32LE(i + 1, 0);
+              prev.addInput(id, T.salt = (T.salt || 0) + 1);
+              for (let v = 0; v < vout; v++) prev.addOutput(k.pay.output, 55555n);
+              prev.addOutput(k.pay.output, 100000n);
+              out.push({ ...k, prev, txid: prev.getId(), vout });
+            }
+            return out;
+          };
+          T.addCoin = (k, wif) => F.addFetchedInput(k.txid, k.vout, 100000, k.spk, k.address, null, wif ? k.kp.toWIF() : null);
+          // The Create form for these coins: everything to one address with Wipe, 1 sat/vB, no tip.
+          T.sweep = (coins, wif, add = T.addCoin) => {
+            F.resetAll();
+            document.querySelector('.tip-preset[data-pct="0"]').click();
+            coins.forEach(k => add(k, wif));
+            document.querySelector('#outputContainer .output-address').value = T.key('p2wpkh').address;
+            document.getElementById('feeRate').value = '1';
+            F.updateOutputPercentages();
+            F.updateStepLayout();
+            return coins.map(k => [k.txid, k.prev.toHex()]);
+          };
+        }""")
+        return page
+
+    page = open_page()
+
+    def text():
+        return "\n".join(m for _, m in dialogs)
+
+    def sweep(coins_js, wif=False, add="T.addCoin", on=None):
+        """Fill the form; the mocked server knows every coin's transaction. Returns the txids."""
+        made = (on or page).evaluate(f"() => T.sweep(window.COINS = {coins_js}, {json.dumps(wif)}, {add})")
+        srv["txs"] = dict(made)
+        srv["tx"] = lambda txid, n: (200, {}, srv["txs"][txid])
+        srv["asked"].clear()
+        srv["held"].clear()
+        dialogs.clear()
+        accept[0] = True
+        return [txid for txid, _ in made]
+
+    def asked():
+        return [t for t, _ in srv["asked"]]
+
+    def create(on=None, limit=20000):
+        """The real Create button; waits until the click has been dealt with."""
+        p = on or page
+        p.evaluate("() => T.countSigning()")
+        p.click("#createPsbt")
+        p.wait_for_timeout(150)
+        p.wait_for_function("() => !document.getElementById('createPsbt').disabled", timeout=limit)
+        p.wait_for_timeout(150)
+
+    def made(on=None):
+        """What Create left: signatures asked for, unsigned PSBT, final transaction."""
+        return (on or page).evaluate("() => [T.signCalls, !!window._fn.lastPsbt && !window._fn.finalTxHex, !!window._fn.finalTxHex]")
+
+    NOTHING, UNSIGNED = [0, False, False], [0, True, False]
+
+    # ----------------------------------------------------------
+    section("Large A. Create asks only for the previous transactions it needs")
+    # ----------------------------------------------------------
+    MIX = "['p2wpkh', 'p2tr', 'p2pkh', 'p2sh-p2wpkh'].flatMap(t => T.coins(t, 1))"
+    ids = sweep(MIX)
+    create()
+    test("looked-up coins: asked for P2PKH and nested SegWit only", sorted(asked()) == sorted(ids[2:]), f"{asked()} {ids}")
+    ids = sweep(MIX, True)
+    create()
+    test("with their keys here: for P2WPKH as well, not for Taproot", sorted(asked()) == sorted(ids[:1] + ids[2:]), f"{asked()} {ids}")
+    test("P2WPKH, P2TR, P2PKH and nested SegWit keys sign together", made() == [4, False, True] and not dialogs,
+         f"{made()} {dialogs}")
+    page.evaluate("() => { const k = T.coins('p2wpkh', 1)[0], t = T.coins('p2tr', 1)[0]; window.TYPED = [k, t]; }")
+    ids = sweep("TYPED", True, "T.addManual")
+    create()
+    test("the same native coins typed by hand: asked for, to compare them", sorted(asked()) == sorted(ids)
+         and made() == [2, False, True], f"{asked()} {made()} {dialogs}")
+    fields = page.evaluate("""() => {
+      const of = () => { const row = document.querySelector('#utxoContainer [data-utxo]');
+        return [...row.querySelectorAll('input')].slice(0, 4).map(i => i.type !== 'hidden' && !i.readOnly); };
+      T.sweep(T.coins('p2wpkh', 1), false); const looked = of();
+      T.sweep(T.coins('p2wpkh', 1), false, T.addManual); return [looked, of()]; }""")
+    test("txid, index, amount and script of a looked-up row cannot be typed; those of a manual row can",
+         fields == [[False] * 4, [True] * 4], f"{fields}")
+
+    address = page.evaluate("() => { window._fn.resetAll(); return T.key('p2wpkh').address; }")
+    srv["utxo"] = {address: (200, json.dumps([{"txid": f"{i + 1:064x}", "vout": 0, "value": 1000} for i in range(700)]))}
+    srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+    srv["asked"].clear()
+    page.fill("#fetchAddress", address)
+    page.click("#fetchUtxosBtn")
+    page.wait_for_function("() => document.getElementById('fetchStatus').textContent.startsWith('Added')", timeout=15000)
+    page.wait_for_timeout(300)
+    test("address with 700 native SegWit coins: one request in all",
+         asked() == [address] and page.text_content("#fetchStatus") == "Added 700 UTXO(s).", f"{len(asked())}")
+
+    # ----------------------------------------------------------
+    section("Large B. 700 lookups: six at a time, with progress, once")
+    # ----------------------------------------------------------
+    ids = sweep("T.coins('p2sh-p2wpkh', 700)")
+    served = set(ids[:100])
+    srv["tx"] = lambda txid, n: (200, {}, srv["txs"][txid]) if txid in served else None
+    page.evaluate("() => T.countSigning()")
+    page.click("#createPsbt")
+    for _ in range(100):
+        if len(asked()) >= 106:
+            break
+        page.wait_for_timeout(50)
+    page.wait_for_timeout(300)
+    label = page.text_content("#createPsbt")
+    test("six wait at the same time, never more", len(srv["held"]) == 6 and len(asked()) == 106, f"{len(srv['held'])} {len(asked())}")
+    test("the button counts the coins", label == "Checking coins: 100 of 700", label)
+    page.evaluate("() => document.getElementById('createPsbt').onclick()")
+    page.wait_for_timeout(200)
+    test("a second Create cannot start meanwhile", page.is_disabled("#createPsbt") and len(asked()) == 106, f"{len(asked())}")
+    srv["tx"] = lambda txid, n: (200, {}, srv["txs"][txid])
+    for txid, rt in srv["held"]:
+        rt.fulfill(status=200, headers={"Access-Control-Allow-Origin": "*"}, body=srv["txs"][txid])
+    page.wait_for_function("() => window._fn.lastPsbt", timeout=20000)
+    page.wait_for_timeout(200)
+    test("each is asked for once, then the PSBT is there and the button is back",
+         sorted(asked()) == sorted(ids) and made() == UNSIGNED and not dialogs
+         and page.text_content("#createPsbt") == "Create PSBT" and page.is_enabled("#createPsbt"), f"{len(asked())} {made()} {dialogs}")
+
+    ids = sweep("T.coins('p2sh-p2wpkh', 40)")
+    srv["tx"] = lambda txid, n: None
+    page.click("#createPsbt")
+    page.wait_for_timeout(400)
+    ready = len(asked()) == 6
+    page.evaluate("() => window._fn.resetAll()")
+    free = page.is_enabled("#createPsbt") and page.text_content("#createPsbt") == "Create PSBT"
+    page.wait_for_timeout(400)
+    test("reset during the lookups: stops at once, says nothing, the button is free",
+         ready and free and len(asked()) == 6 and not dialogs and made() == NOTHING, f"{ready} {free} {len(asked())} {dialogs}")
+    for _, rt in srv["held"]:  # Playwright complains about routes left open
+        try:
+            rt.abort()
+        except Exception:
+            pass  # the page already dropped the request
+
+    ids = sweep("T.coins('p2sh-p2wpkh', 1050)")
+    served = set(ids[:1000])
+    srv["tx"] = lambda txid, n: (200, {}, srv["txs"][txid]) if txid in served else None
+    page.click("#createPsbt")
+    try:
+        page.wait_for_function("() => /^Checking coins: 1,000 /.test(document.getElementById('createPsbt').textContent)", timeout=30000)
+    except Exception:
+        pass  # the check below shows the label
+    label = page.text_content("#createPsbt")
+    test("the coin counts have thousands separators", label == "Checking coins: 1,000 of 1,050", label)
+    page.evaluate("() => window._fn.resetAll()")
+    for _, rt in srv["held"]:  # Playwright complains about routes left open
+        try:
+            rt.fulfill(status=404, headers={"Access-Control-Allow-Origin": "*"}, body="Transaction not found")
+        except Exception:
+            pass  # the reset aborted it
+    srv["held"].clear()
+
+    # ----------------------------------------------------------
+    section("Large C. Failed lookups: repeated, slowed down, given up")
+    # ----------------------------------------------------------
+    ids = sweep("T.coins('p2pkh', 1)", True)
+    srv["tx"] = lambda txid, n: (500, {}, "busy") if n < 4 else (200, {}, srv["txs"][txid])
+    create()
+    test("three failures, then an answer: signed", len(asked()) == 4 and made() == [1, False, True] and not dialogs, f"{asked()} {dialogs}")
+    for name, answer, times in (("always failing", (503, {}, "busy"), 4), ("not found", (404, {}, "Transaction not found"), 1),
+                                ("not a transaction", (200, {}, "<html>"), 1)):
+        sweep("T.coins('p2pkh', 1)", True)
+        srv["tx"] = lambda txid, n, answer=answer: answer
+        create()
+        test(f"{name}: asked {times} time(s), then refused", len(asked()) == times and made() == NOTHING
+             and [t for t, _ in dialogs] == ["alert"] and "Input #1" in text() and "Try again" in text(), f"{asked()} {made()} {dialogs}")
+    ids = sweep("T.coins('p2pkh', 12)", True)
+    srv["tx"] = lambda txid, n: ((429, {"Retry-After": "2"}, "slow down") if txid == ids[0] and n == 1
+                                 else (200, {}, srv["txs"][txid]))
+    create()
+    first = srv["asked"][0][1]
+    late = [t for t in srv["asked"][6:] if t[1] - first > 1.8]
+    test("HTTP 429 with Retry-After 2: nothing more is asked for two seconds, then all of it",
+         len(asked()) == 13 and len(late) >= 6 and made() == [12, False, True], f"{len(asked())} {len(late)} {made()} {dialogs}")
+    pauses = page.evaluate("""() => { const p = window._fn.txRetryPause; window._fn.txRetryUnit = 1000;
+      const r = [p(1, null), p(2, null), p(3, ''), p(1, '7'), p(1, '3600'), p(2, 'nonsense'),
+                 p(1, new Date(Date.now() + 9000).toUTCString()), p(1, new Date(Date.now() + 9e6).toUTCString())];
+      window._fn.txRetryUnit = 1; return r; }""")
+    test("pauses: 1, 2 and 4 s, or Retry-After up to 30 s", pauses[:6] == [1000, 2000, 4000, 7000, 30000, 2000]
+         and 7000 < pauses[6] <= 9000 and pauses[7] == 30000, f"{pauses}")
+    sweep("T.coins('p2pkh', 100)", True)
+    srv["tx"] = lambda txid, n: (500, {}, "down")
+    create()
+    test("server down: given up after the first few of 100 coins", len(asked()) <= 48 and made() == NOTHING
+         and "100 legacy coins" in text(), f"{len(asked())} {dialogs}")
+
+    # ----------------------------------------------------------
+    section("Large D. No legacy coin without its previous transaction")
+    # ----------------------------------------------------------
+    # A hardware wallet's coin: complete key origin, and no claim that software signs.
+    ORIGIN = """(k) => { window._fn.addFetchedInput(k.txid, k.vout, 100000, k.spk, k.address,
+      { xpub: '', path: "m/44'/1'/0'/0/0", pubkey: window._Buffer.from(k.pubkey).toString('hex'), xfp: 'aabbccdd' });
+      document.getElementById('softwareSignerOverride').checked = false; }"""
+    for wif in (True, False):
+        ids = sweep("[...T.coins('p2wpkh', 1), ...T.coins('p2pkh', 5)]", wif, "T.addCoin" if wif else ORIGIN)
+        srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+        create()
+        test(f"five P2PKH coins without it (WIF: {wif}): refused by number, nothing built",
+             made() == NOTHING and [t for t, _ in dialogs] == ["alert"] and text() ==
+             "5 legacy coins (addresses starting with m or n) cannot be signed without their previous transactions, and those could not "
+             "be fetched: Input #2, Input #3, Input #4 and 2 more.\n\nNothing was created. Try again in a moment. "
+             "If it keeps failing, remove these coins and sweep them later.", f"{made()} {dialogs}")
+    # The words fit the number, the kind of coin and the network
+    for net in ("mainnet", "testnet"):
+        page.select_option("#network", net)
+        for kinds, says in ((["p2pkh"], ("1 legacy coin (its address starts with 1) cannot", "1 legacy coin (its address starts with m or n) cannot")),
+                            (["p2sh"] * 2, ("2 coins (addresses starting with 3) cannot", "2 coins (addresses starting with 2) cannot")),
+                            (["p2pkh", "p2sh"], ("2 coins cannot",) * 2)):
+            # The key does not belong to the P2SH coin, so its kind stays unknown
+            sweep(json.dumps(kinds) + """.flatMap(t => t === 'p2pkh' ? T.coins(t, 1)
+              : T.coins('p2sh-p2wpkh', 1).map(k => ({ ...k, kp: T.key('p2wpkh').kp })))""", True)
+            srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+            create()
+            nested = ("\n\nA nested SegWit coin (its address starts with %s) does not need its previous transaction if you enter its private "
+                      "key (WIF) in its row, or add it with the wallet's %s instead of its address.") % (("3", "ypub") if net == "mainnet" else ("2", "upub"))
+            later = "remove this coin and sweep it later." if len(kinds) == 1 else "remove these coins and sweep them later."
+            test(f"{net}, {kinds}: said correctly", made() == NOTHING and text().startswith(says[net == "testnet"])
+                 and ("its previous transaction, and that could" if len(kinds) == 1 else "their previous transactions, and those could") in text()
+                 and (nested in text()) is ("p2sh" in kinds) and "txindex" not in text()
+                 and "If it keeps failing, " + later in text(), f"{dialogs}")
+    page.select_option("#network", "testnet")
+    page.evaluate("() => window._fn.setBackendOverride('testnet', 'http://127.0.0.1:9/api')")
+    sweep("T.coins('p2pkh', 1)", True)
+    srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+    create()
+    test("your own node: the message names txindex", made() == NOTHING and text().endswith("If it keeps failing, your node needs txindex=1.")
+         and "sweep it later" not in text(), f"{dialogs}")
+    sweep("T.coins('p2pkh', 1)")
+    srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+    create()
+    test("your own node: so does the question", made() == UNSIGNED and [t for t, _ in dialogs] == ["confirm"] and text().endswith(
+         "Press Cancel and try again in a moment (safer), or OK to continue anyway. If it keeps failing, your node needs txindex=1."), f"{dialogs}")
+    page.evaluate("() => window._fn.setBackendOverride('testnet', null)")
+    sweep("T.coins('p2sh-p2wpkh', 1)", True)
+    srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+    create()
+    test("control: nested SegWit with its key is signed without it", made() == [1, False, True] and not dialogs, f"{made()} {dialogs}")
+    # The two ways out that the message names
+    sweep("T.coins('p2sh-p2wpkh', 1)")
+    srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+    page.evaluate("""() => { document.querySelector('#utxoContainer .wif-toggle').click();
+      const i = document.querySelector('#utxoContainer .wif-key'); i.value = COINS[0].kp.toWIF(); i.dispatchEvent(new Event('input')); }""")
+    create()
+    test("nested SegWit by address, its WIF typed in the row: signed without it", made() == [1, False, True] and not dialogs, f"{made()} {dialogs}")
+    upub = page.evaluate("""() => { window._fn.resetAll(); const v = window.__vendor, B = window._Buffer, F = window._fn;
+      const node = v.BIP32Factory(v.ecc).fromSeed(B.alloc(32, 9), window._bitcoin.networks.testnet).derivePath("m/49'/1'/0'").neutered();
+      const raw = B.from(v.bs58check.decode(node.toBase58())); B.from('044a5262', 'hex').copy(raw);
+      return [v.bs58check.encode(raw), F.pubkeyToAddress(B.from(node.derive(0).derive(0).publicKey), 'p2sh-p2wpkh', F.getSelectedNetwork())]; }""")
+    srv["utxo"] = {upub[1]: (200, json.dumps([{"txid": "ab" * 32, "vout": 0, "value": 100000, "status": {"confirmed": True}}]))}
+    page.fill("#fetchAddress", upub[0])
+    page.click("#fetchUtxosBtn")
+    page.click("#hdAddrList input >> nth=0")
+    page.click("#hdImportGo")
+    page.wait_for_selector("#utxoContainer [data-utxo]", state="attached")
+    page.wait_for_timeout(300)
+    page.evaluate("() => { document.getElementById('softwareSignerOverride').checked = false; document.querySelector('#utxoContainer .xpub-xfp').value = 'aabbccdd'; "
+                  "document.querySelector('#utxoContainer .xpub-xfp').dispatchEvent(new Event('input')); "
+                  "document.querySelector('#outputContainer .output-address').value = T.key('p2wpkh').address; document.querySelector('.tip-preset[data-pct=\"0\"]').click(); "
+                  "document.getElementById('feeRate').value = '1'; window._fn.updateOutputPercentages(); }")
+    dialogs.clear()
+    create()
+    test("nested SegWit by upub: created without it", made() == UNSIGNED and not dialogs, f"{made()} {dialogs}")
+    srv["utxo"] = {}
+    for wif in (True, False):  # with a key that is not this coin's, or with none
+        sweep("T.coins('p2sh-p2wpkh', 1)" + (".map(k => ({ ...k, kp: T.key('p2wpkh').kp }))" if wif else ""), wif)
+        srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+        accept[0] = False
+        create()
+        test(f"P2SH of unknown kind without it (WIF: {wif}): {'refused' if wif else 'asked'}, with the way out",
+             made() == NOTHING and [t for t, _ in dialogs] == ["alert" if wif else "confirm"] and "nested SegWit" in text(), f"{made()} {dialogs}")
+    away = open_page(offline=True)
+    for wif in (True, False):
+        sweep("T.coins('p2pkh', 2)", wif, "T.addCoin" if wif else ORIGIN, on=away)
+        away.evaluate("() => document.querySelector('.locktime-preset[data-mode=none]').click()")
+        create(away)
+        test(f"offline build, P2PKH (WIF: {wif}): refused, sends the user online", made(away) == NOTHING and not asked()
+             and text() ==
+             "2 legacy coins (addresses starting with m or n) cannot be signed without their previous transactions, which this offline "
+             "build cannot look up: Input #1, Input #2.\n\nNothing was created. Create the PSBT with the online page, then sign it here.", f"{made(away)} {dialogs}")
+    sweep("T.coins('p2wpkh', 2)", True, on=away)
+    away.evaluate("() => document.querySelector('.locktime-preset[data-mode=none]').click()")
+    create(away)
+    test("control: offline build signs native SegWit", made(away) == [2, False, True] and not dialogs, f"{made(away)} {dialogs}")
+    away.context.close()
+
+    # ----------------------------------------------------------
+    section("Large E. P2PKH inputs carry only their previous transaction")
+    # ----------------------------------------------------------
+    sweep("['p2pkh', 'p2wpkh', 'p2sh-p2wpkh', 'p2tr'].flatMap(t => T.coins(t, 1, 2))")
+    create()
+    utxo = page.evaluate("""() => T.created().data.inputs.map(i => [!!i.witnessUtxo, !!i.nonWitnessUtxo])""")
+    test("which UTXO fields each type has", utxo == [[False, True], [True, False], [True, True], [True, False]], f"{utxo} {dialogs}")
+    # Another wallet signs three; the P2PKH key is on this page and signs at Combine.
+    sweep("['p2pkh', 'p2wpkh', 'p2sh-p2wpkh', 'p2tr'].flatMap(t => T.coins(t, 1, 2))")
+    page.evaluate("""() => { window._fn.setRowWif(document.querySelector('#utxoContainer [data-utxo]'), COINS[0].kp.toWIF());
+      window._fn.updateStepLayout(); }""")
+    create()
+    page.evaluate("() => { const p = T.created(); [1, 2, 3].forEach(i => T.sign(p, i, COINS[i], i === 3 ? 0 : 1)); T.signCalls = 0; T.upload(p); }")
+    page.click("#nextToSign")
+    page.click("#combinePsbt")
+    page.wait_for_timeout(500)
+    test("mixed sweep: the P2PKH key signs at Combine and the transaction is final", made() == [1, False, True] and not dialogs,
+         f"{made()} {dialogs}")
+    # Read by a page that has no row for the coin: its amount is only in output 2 of that transaction.
+    sweep("T.coins('p2pkh', 1, 2)")
+    create()
+    psbt = page.evaluate("() => document.getElementById('psbtHex').textContent.trim()")
+    fee = page.evaluate("() => 100000 - Number(T.created().txOutputs[0].value)")
+    page.evaluate("() => { const p = T.created(), k = COINS[0]; T.sign(p, 0, k, 1); window._fn.resetAll(); T.upload(p); }")
+    page.click(".step-indicator .step >> nth=1")
+    page.click("#combinePsbt")
+    page.wait_for_timeout(500)
+    test("uploaded elsewhere: total in and fee come from the right output", "Total in: 100000 sats" in text()
+         and f"Fee: {fee} sats" in text() and made()[2] is True, f"{fee} {dialogs}")
+    decoder = page.context.new_page()
+    decoder.goto(f"{base.rsplit('/', 1)[0]}/psbt-decoder/?network=testnet&embed=1#{psbt}")
+    decoder.wait_for_timeout(700)
+    shown = decoder.inner_text("body")
+    test("the preview shows amount and fee, without a complaint about the UTXO data",
+         "100,000" in shown and f"{fee} sat" in shown and "witness_utxo provided" not in shown, shown[:600])
+    decoder.close()
+
+    # ----------------------------------------------------------
+    section("Large F. Nothing larger than nodes relay")
+    # ----------------------------------------------------------
+    sweep("T.coins('p2wpkh', 1500)", True)
+    vsize = page.evaluate("() => window._fn.estimateVsize()")
+    line = page.text_content("#feeCalc")
+    create()
+    said = re.search(r"Remove about ([\d,]+) of the 1,500 coins", text())
+    n = int(said.group(1).replace(",", "")) if said else 0
+    test("1,500 P2WPKH coins: refused before anything is asked or signed", vsize == 102044 and made() == NOTHING and not asked()
+         and [t for t, _ in dialogs] == ["alert"] and "102,044 vB" in text() and "100,000 vB" in text() and n > 0, f"{vsize} {dialogs}")
+    TOO_LARGE = "\u26a0 Too large to send: about 102,044 vB, the limit is 100,000 vB. Remove some coins."
+    block = page.evaluate("""() => { const w = document.querySelector('#feeCalc .too-large'); return w && [w.textContent, getComputedStyle(w).display]; }""")
+    test("the fee line says so beforehand, on a line of its own", line.startswith("Estimated fee: ") and "(102,044 vB, " in line
+         and line.endswith(TOO_LARGE) and block == [TOO_LARGE, "block"], f"{line} {block}")
+    test("the alert starts with what to do", text().startswith("Remove about "), text())
+    shown = page.evaluate("""() => ['feeCalc', 'feeRateSummary'].map(id => { const el = document.getElementById(id),
+      warning = el.querySelector('.too-large'), probe = document.body.appendChild(document.createElement('i'));
+      probe.style.color = '#ff8a80';
+      const red = !!warning && getComputedStyle(warning).color === getComputedStyle(probe).color; probe.remove();
+      return [el.textContent, warning && warning.textContent, red]; })""")
+    test("collapsed summary: the warning alone is marked, after a space and without a dash",
+         shown[1][0].endswith("% \u26a0 too large to send") and "\u2014" not in shown[1][0]
+         and shown[1][1] == "\u26a0 too large to send", f"{shown}")
+    test("line and summary: the warning is in the light red", all(red for _, _, red in shown), f"{shown}")
+    test("thousands separators in the collapsed summary", re.match(r"~\d{1,3}(,\d{3})+ sats \u2022 ", shown[1][0]), shown[1][0])
+    left = page.evaluate("""(n) => { const F = window._fn, at = () => F.estimateVsize() <= 100000, res = [];
+      const drop = k => { [...document.querySelectorAll('#utxoContainer [data-utxo]')].slice(0, k).forEach(r => r.remove()); };
+      drop(n - 1); res.push(at()); drop(1); res.push(at()); F.updateOutputPercentages();
+      return [...res, F.tooLargeProblem(), /too large/i.test(document.getElementById('feeCalc').textContent)]; }""", max(n, 1))
+    test("removing that many is exactly enough", left == [False, True, None, False], f"{n} {left}")
+    sweep("[...T.coins('p2wpkh', 300), ...T.coins('p2pkh', 640)]")
+    create()
+    said = re.search(r"Remove about ([\d,]+) of the 940 coins", text())
+    n = int(said.group(1)) if said else 0
+    over = page.evaluate("() => window._fn.estimateVsize()") - 100000
+    test("mixed types: the count is enough whichever coins are removed", n == -(-over // 68) and made() == NOTHING, f"{over} {n} {dialogs}")
+    sweep("T.coins('p2wpkh', 2)", True)
+    page.evaluate("""() => { const row = document.querySelector('#outputContainer [data-output]');
+      for (let i = 0; i < 3300; i++) row.parentNode.appendChild(row.cloneNode(true)); }""")
+    page.evaluate("() => { const a = document.querySelector('#outputContainer .output-address').value;"
+                  " document.querySelectorAll('#outputContainer .output-address').forEach(i => { i.value = a; }); }")
+    create()
+    test("too many outputs: says that, not to remove coins", text().startswith("Pay some of the outputs") and "outputs alone are too many" in text() and "Remove about" not in text()
+         and made() == NOTHING, f"{dialogs}")
+    page.evaluate("() => window._fn.updateOutputPercentages()")
+    line = page.text_content("#feeCalc")
+    test("too many outputs: the fee line says to remove outputs", line.endswith(" vB, the limit is 100,000 vB. Remove some outputs."), line[-120:])
+
+    # ----------------------------------------------------------
+    section("Large G. A PSBT too big for a Coldcard is asked about")
+    # ----------------------------------------------------------
+    FAT = """(() => { const k = T.key('p2pkh'), prev = new window._bitcoin.Transaction(); prev.version = 2;
+      prev.addInput(window._Buffer.alloc(32, 5), 0);
+      for (let i = 0; i < 2000; i++) prev.addOutput(k.pay.output, 100000n);
+      return Array.from({ length: COUNT }, (_, vout) => ({ ...k, prev, txid: prev.getId(), vout })); })()"""
+    for ok in (False, True):
+        sweep(FAT.replace("COUNT", "35"))
+        accept[0] = ok
+        create()
+        said = [m for t, m in dialogs if t == "confirm"]
+        test(f"35 coins of one 68 KB transaction, answer {ok}: one question, {'shown' if ok else 'nothing kept'}",
+             len(said) == len(dialogs) == 1 and said[0].startswith("A Coldcard will refuse this file.") and "2.3 MB" in said[0]
+             and "at most 2 MB" in said[0] and "Software wallets" in said[0] and said[0].endswith("or OK to continue anyway.")
+             and made() == (UNSIGNED if ok else NOTHING) and page.is_visible("#psbtResult") is ok, f"{made()} {dialogs}")
+    sweep(FAT.replace("COUNT", "30"))
+    create()
+    test("control: 30 of them fit, no question", made() == UNSIGNED and not dialogs, f"{made()} {dialogs}")
+    sweep(FAT.replace("COUNT", "35"), True)
+    create()
+    test("control: signed on this page, no question", made() == [35, False, True] and not dialogs, f"{made()} {dialogs}")
+
+    # ----------------------------------------------------------
+    section("Large H. An address with more coins than the server lists")
+    # ----------------------------------------------------------
+    keys = page.evaluate("""() => { window._fn.resetAll(); const k = T.key('p2wpkh'), v = window.__vendor;
+      const root = v.BIP32Factory(v.ecc).fromSeed(window._Buffer.alloc(32, 3), window._bitcoin.networks.testnet);
+      const node = root.derivePath("m/84'/1'/0'");
+      return { address: k.address, wif: k.kp.toWIF(), xpub: node.neutered().toBase58(),
+               first: window._fn.pubkeyToAddress(window._Buffer.from(node.derive(0).derive(0).publicKey), 'p2wpkh', window._fn.getSelectedNetwork()),
+               three: [0, 1, 2].map(i => window._fn.pubkeyToAddress(window._Buffer.from(node.derive(0).derive(i).publicKey), 'p2wpkh', window._fn.getSelectedNetwork())) }; }""")
+    many = (400, "Too many unspent transaction outputs (>500). Contact support to raise limits.")
+    srv["utxo"] = {keys["address"]: many, keys["first"]: many}
+    for what in ("address", "wif", "xpub"):
+        page.evaluate("() => window._fn.resetAll()")
+        srv["asked"].clear()
+        page.fill("#fetchAddress", keys[what])
+        page.click("#fetchUtxosBtn")
+        if what == "xpub":
+            page.click(".hd-type-card >> nth=0")
+            page.click("#hdAddrList input >> nth=0")
+            page.click("#hdImportGo")
+        page.wait_for_timeout(1500)
+        status = page.text_content("#hdImportStatus" if what == "xpub" else "#fetchStatus")
+        test(f"{what}: says there are more than 500 coins and points at Backend, asked once",
+             "more than 500 coins" in status and "own node under Backend" in status and "No UTXO" not in status
+             and page.locator("#utxoContainer [data-utxo]").count() == 0 and len(asked()) == 1
+             and "Press Import" not in status, f"{status} {asked()}")
+        WHY = "this address has more than 500 coins, too many for this server to list; to sweep it, use your own node under Backend"
+        if what == "address":
+            test("address: the message ends with a full stop", status == f"Error: {WHY}.", status)
+        if what == "wif":
+            test("key: says which of its addresses, in words", status ==
+                 f"Could not look up this key's Native SegWit address: {WHY}. Nothing was added.", status)
+        if what == "xpub":
+            page.click("#hdImportCancel")
+    # Asking again helps only an address that failed for another reason
+    for crowded, says in (((0,), "Press Import to retry 0/1, 0/2. "), ((), "Press Import to retry them. ")):
+        page.evaluate("() => window._fn.resetAll()")
+        page.fill("#fetchAddress", keys["xpub"])
+        page.click("#fetchUtxosBtn")
+        page.click(".hd-type-card >> nth=0")
+        for i in range(3):
+            page.click(f"#hdAddrList input >> nth={i}")
+        srv["utxo"] = {a: many if i in crowded else (503, "down") for i, a in enumerate(keys["three"])}
+        page.click("#hdImportGo")
+        page.wait_for_function("() => /Could not check/.test(document.getElementById('hdImportStatus').textContent)", timeout=10000)
+        status = page.text_content("#hdImportStatus")
+        test(f"three addresses fail, {len(crowded)} with too many coins: only the others are to be retried",
+             status.count("These may hold funds. " + says) == 1 and status.count("Press Import") == 1 and all(f"0/{i} (" in status for i in range(3)), status)
+        page.click("#hdImportCancel")
+    srv["utxo"] = {}
+
+    # ----------------------------------------------------------
+    section("Large I. Amounts of several P2WPKH coins signed here are compared")
+    # ----------------------------------------------------------
+    COSTLY = "If an amount is wrong, the miner fee could be much higher than shown.\n\n"
+    LIE = """(() => { const c = T.coins('p2wpkh', 2); const p = c[1].prev; p.outs[0].value = 900000n;
+      c[1].txid = p.getId(); return c; })()"""
+    ids = sweep("T.coins('p2wpkh', 2)", True)
+    create()
+    test("two looked-up P2WPKH coins with keys: both transactions asked for, then signed",
+         sorted(asked()) == sorted(ids) and made() == [2, False, True] and not dialogs, f"{asked()} {made()} {dialogs}")
+    sweep(LIE, True)
+    create()
+    test("the server lied about one amount: refused, nothing signed", made() == NOTHING and "Input #2" in text()
+         and "900000 sats" in text() and "Nothing was signed" in text(), f"{made()} {dialogs}")
+    for ok in (False, True):
+        sweep("[...T.coins('p2wpkh', 1), ...T.coins('p2sh-p2wpkh', 1)]", True)
+        srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+        accept[0] = ok
+        create()
+        test(f"mempool.space does not return them, answer {ok}: asked once, {'signed' if ok else 'nothing signed'}",
+             dialogs == [("confirm", "The amounts of these coins could not be double-checked, because mempool.space did not send "
+                         "their transactions: Input #1, Input #2.\n\n" + COSTLY + "Press Cancel and try again in a moment (safer), or OK to continue anyway.")]
+             and made() == ([2, False, True] if ok else NOTHING), f"{made()} {dialogs}")
+    for where in ("custom backend", "server.py"):
+        page.evaluate("""(own) => { const F = window._fn; F.resetAll();
+          if (own) F.setBackendOverride('testnet', 'http://127.0.0.1:9/api'); else F.serverMode = true; }""", where == "custom backend")
+        if where == "server.py":
+            page.select_option("#network", "regtest")
+        sweep("T.coins('p2wpkh', 2)", True)
+        srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+        create()
+        first = [len(asked()), made(), list(dialogs)]
+        sweep(LIE, True)
+        create()
+        test(f"{where}: no question when they are missing, still refused when they contradict",
+             first == [2, [2, False, True], []] and made() == NOTHING and "900000 sats" in text(), f"{first} {made()} {dialogs}")
+        page.evaluate("() => { const F = window._fn; F.resetAll(); F.setBackendOverride('testnet', null); F.serverMode = false; }")
+    page.select_option("#network", "testnet")
+    page.wait_for_timeout(200)
+    MANY = ("were not double-checked, because this sweep has too many coins to check (they come from more than 50 transactions): ", "Press Cancel and sweep fewer coins "
+            "at a time, so that Dustpan can check them (safer), or OK to continue anyway.")
+    for count, want, ok in ((50, 50, True), (51, 0, False), (51, 0, True)):
+        sweep(f"T.coins('p2wpkh', {count})", True)
+        accept[0] = ok
+        create()
+        test(f"{count} such coins: {want} lookups, {'asked once why' if count > 50 else 'not asked'}, answer {ok}",
+             len(asked()) == want and made() == ([count, False, True] if ok else NOTHING)
+             and dialogs == ([("confirm", "The amounts of these coins " + MANY[0] + "Input #1, Input #2, Input #3 and 48 more.\n\n"
+                               + COSTLY + MANY[1])] if count > 50 else []), f"{len(asked())} {made()} {dialogs}")
+    for own in (False, True):
+        page.evaluate("(own) => window._fn.setBackendOverride('testnet', own ? 'http://127.0.0.1:9/api' : null)", own)
+        sweep(f"T.coins('{'p2wpkh' if own else 'p2tr'}', 51)", True)
+        create()
+        test(f"51 {'on your own node' if own else 'Taproot coins'}: not asked", made() == [51, False, True] and not dialogs, f"{made()} {dialogs}")
+    page.evaluate("() => window._fn.setBackendOverride('testnet', null)")
+    sweep("T.coins('p2sh-p2wpkh', 51)", True)
+    create()
+    test("51 nested SegWit coins: all looked up, so not asked", len(asked()) == 51 and made() == [51, False, True] and not dialogs, f"{len(asked())} {dialogs}")
+    gone = sweep("T.coins('p2sh-p2wpkh', 51)", True)[7]
+    srv["tx"] = lambda txid, n: (404, {}, "") if txid == gone else (200, {}, srv["txs"][txid])
+    create()
+    test("one of them missing: the reason is the server, in the singular", len(dialogs) == 1 and text().startswith(
+         "The amount of this coin could not be double-checked, because mempool.space did not send its transaction: Input #8."), f"{dialogs}")
+    gone = sweep("[...T.coins('p2wpkh', 51), ...T.coins('p2sh-p2wpkh', 1)]", True)[51]
+    srv["tx"] = lambda txid, n: (404, {}, "")
+    create()
+    test("51 P2WPKH coins not looked up and a nested one that failed: listed apart, each with its reason and remedy", asked() == [gone]
+         and len(dialogs) == 1 and text() == "The amounts of these coins " + MANY[0] + "Input #1, Input #2, Input #3 and 48 more.\n\n"
+         "The amount of this coin could not be double-checked, because mempool.space did not send its transaction: Input #52.\n\n" + COSTLY
+         + "Press Cancel and sweep fewer coins at a time, so that Dustpan can check them, and try the others again in a moment (safer), "
+         "or OK to continue anyway.", f"{len(asked())} {dialogs}")
+    sweep("[...T.coins('p2wpkh', 2), ...T.coins('p2pkh', 1)]")
+    page.evaluate("() => [...document.querySelectorAll('#utxoContainer [data-utxo]')].slice(0, 2).forEach((r, i) => window._fn.setRowWif(r, COINS[i].kp.toWIF()))")
+    srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+    create()
+    test("such coins and a legacy coin for Bitcoin Core: one question for all of them", made() == UNSIGNED and len(dialogs) == 1
+         and all(x in text() for x in ("1 legacy coin (", "Input #3.", "Input #1, Input #2.")) and text().count(COSTLY) == 1, f"{made()} {dialogs}")
+    sweep("T.coins('p2wpkh', 2)")
+    page.evaluate("""() => { window._fn.setRowWif(document.querySelector('#utxoContainer [data-utxo]'), COINS[0].kp.toWIF()); }""")
+    create()
+    test("only one of them signed here: no lookup", not asked() and made() == UNSIGNED and not dialogs, f"{asked()} {dialogs}")
+
+    sweep("T.coins('p2pkh', 1)", True)
+    srv["tx"] = lambda txid, n: (500, {}, "down") if n < 4 else None
+    page.click("#createPsbt")
+    page.wait_for_timeout(500)
+    label = page.text_content("#createPsbt")
+    ready = len(srv["held"]) == 1
+    for txid, rt in srv["held"]:
+        rt.fulfill(status=200, headers={"Access-Control-Allow-Origin": "*"}, body=srv["txs"][txid])
+    page.wait_for_timeout(500)
+    test("three lookups failed: the button says so, then goes on", ready and label == "mempool.space: no answer, retrying\u2026"
+         and page.text_content("#createPsbt") == "Create, Sign & Finalize" and made()[2] is True, f"{label} {dialogs}")
+    page.evaluate("() => window._fn.setBackendOverride('testnet', 'http://127.0.0.1:9/api')")
+    sweep("T.coins('p2pkh', 1)", True)
+    srv["tx"] = lambda txid, n: (500, {}, "down") if n < 4 else None
+    page.click("#createPsbt")
+    page.wait_for_timeout(500)
+    label = page.text_content("#createPsbt")
+    ready = len(srv["held"]) == 1
+    for txid, rt in srv["held"]:
+        rt.fulfill(status=200, headers={"Access-Control-Allow-Origin": "*"}, body=srv["txs"][txid])
+    page.wait_for_timeout(500)
+    test("the same with your own node", ready and label == "Your node: no answer, retrying\u2026" and made()[2] is True,
+         f"{label} {dialogs}")
+    page.evaluate("() => window._fn.setBackendOverride('testnet', null)")
+
+    # ----------------------------------------------------------
+    section("Large J. A legacy coin without its transaction, for Bitcoin Core only")
+    # ----------------------------------------------------------
+    for offline in (False, True):
+        p = open_page(offline=True) if offline else page
+        for ok in (False, True):
+            sweep("[...T.coins('p2wpkh', 1), ...T.coins('p2pkh', 1)]", on=p)
+            srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+            if offline:
+                p.evaluate("() => document.querySelector('.locktime-preset[data-mode=none]').click()")
+            accept[0] = ok
+            create(p)
+            left = p.evaluate("""() => window._fn.lastPsbt && T.created().data.inputs.map(i => [!!i.witnessUtxo, !!i.nonWitnessUtxo])""")
+            test(f"software signer, no key (offline: {offline}), answer {ok}: asked, {'built' if ok else 'nothing built'}",
+                 [t for t, _ in dialogs] == ["confirm"] and text() ==
+                 "1 legacy coin (its address starts with m or n) would go into the PSBT without its previous transaction, which "
+                 + ("this offline build cannot look up" if offline else "could not be fetched") + ": Input #2.\n\nBitcoin Core can still sign this file, "
+                 "because it looks the transactions up itself. A hardware wallet or Sparrow will refuse it.\n\nThe amount of this coin could not be "
+                 "checked.\n\n" + COSTLY + "Press Cancel and " + ("create the PSBT with the online page" if offline else "try again in a moment")
+                 + " (safer), or OK to continue anyway."
+                 and left == ([[True, False], [False, False]] if ok else None), f"{left} {dialogs}")
+        if offline:
+            p.context.close()
+    claim = page.evaluate("""() => { const F = window._fn, B = window._Buffer, k = T.key('p2pkh'), other = T.key('p2wpkh');
+      const psbt = T.sign(T.psbt(k), 0, k, 1); psbt.finalizeAllInputs();
+      const right = F.checkPsbtFinalizedInputs(psbt);
+      psbt.data.inputs[0].nonWitnessUtxo = other.prev.toBuffer();  // not the transaction this input spends
+      const wrong = F.checkPsbtFinalizedInputs(psbt);
+      const w = T.psbt(other); w.data.inputs[0].finalScriptSig = B.from('00', 'hex');
+      const bug = F.checkPsbtFinalizedInputs(w);
+      delete w.data.inputs[0].witnessUtxo; w.data.inputs[0].nonWitnessUtxo = other.prev.toBuffer();
+      return [right, wrong, bug, F.checkPsbtFinalizedInputs(w)]; }""")
+    test("the scriptSig check reads a previous transaction only when it is the right one",
+         claim[:2] == [None, None] and all(c and "Input #1" in c for c in claim[2:]), f"{claim}")
+
+    # ----------------------------------------------------------
+    section("Large K. The Broadcast card shows one transaction, the right one")
+    # ----------------------------------------------------------
+    def card():
+        """The Broadcast card as the user sees it."""
+        return page.evaluate("""() => { const see = id => document.getElementById(id).offsetParent !== null;
+          const say = id => see(id) ? document.getElementById(id).innerText.trim() : '';
+          return { combine: see('combineSection'), broadcast: see('broadcastSection'), done: say('combinedDone'),
+                   preview: see('finalTxPreview'), result: say('broadcastResult') }; }""")
+
+    def keys_held():
+        return page.evaluate("() => [...document.querySelectorAll('#utxoContainer [data-utxo]')].map(r => !!window._fn.getRowWif(r))")
+
+    def tx():
+        return page.evaluate("() => window._fn.finalTxHex")
+
+    def click(sel):
+        dialogs.clear()
+        page.click(sel)
+        page.wait_for_timeout(400)
+
+    def combine_signed(coins_js, keep=()):
+        """Create a PSBT, sign it elsewhere, combine it; coins in `keep` have their key here."""
+        sweep(coins_js)
+        page.evaluate("""(keep) => { keep.forEach(i => window._fn.setRowWif(document.querySelectorAll('#utxoContainer [data-utxo]')[i], COINS[i].kp.toWIF()));
+          window._fn.updateStepLayout(); }""", list(keep))
+        create()
+        page.evaluate("(keep) => { const p = T.created(); COINS.forEach((k, i) => keep.includes(i) || T.sign(p, i, k, 1)); T.upload(p); }", list(keep))
+        page.click("#nextToSign")
+        click("#combinePsbt")
+        return tx()
+
+    def type_key(js):
+        page.evaluate("""(wif) => { const f = document.querySelector('#utxoContainer .wif-key'); f.value = wif;
+          f.dispatchEvent(new Event('input', { bubbles: true })); }""", page.evaluate(js))
+
+    sweep("T.coins('p2wpkh', 2)", True)
+    create()
+    click("#broadcastTx")
+    sent = card()
+    click("#backToCreate")
+    label = page.text_content("#createPsbt")
+    create()
+    click("#nextToSign")
+    now = card()
+    test("one-click send: its TXID is shown, then the button says Create PSBT", sent["result"].startswith("Broadcasted TXID:")
+         and label == "Create PSBT", f"{sent} {label}")
+    test("a PSBT after it: the Broadcast card takes signed files and shows nothing old",
+         now == {"combine": True, "broadcast": False, "done": "", "preview": False, "result": ""} and page.is_visible("#combinePsbt"), f"{now}")
+
+    ready = combine_signed("T.coins('p2wpkh', 1)")
+    said = card()["done"]
+    click("#backToCreate")
+    type_key("() => COINS[0].kp.toWIF()")
+    page.fill("#feeRate", "3")
+    create()
+    old = page.text_content("#combinedResult")
+    test("one-click after a combined transaction: the combined one is gone", bool(ready) and said.startswith("Combined and finalized")
+         and tx() not in (None, ready) and old == "", f"{said} {old[:40]}")
+
+    ready = combine_signed("T.coins('p2wpkh', 1)")
+    click("#backToCreate")
+    type_key("() => T.key('p2wpkh').kp.toWIF()")
+    create()
+    failed = "Could not sign" in text()
+    page.evaluate("() => document.querySelector('#utxoContainer .wif-clear').click()")
+    click(".step-indicator .step >> nth=1")
+    test("a Create that fails after it: transaction and card both go", bool(ready) and failed and tx() is None
+         and page.text_content("#combinedDone") == "" and page.text_content("#combinedResult") == ""
+         and not page.is_visible("#finalTxPreview"), f"{failed} {card()}")
+    sweep("T.coins('p2wpkh', 1)", True)
+    create()
+    click("#broadcastTx")
+    mine = tx()
+    click("#backToCreate")
+    type_key("() => T.key('p2wpkh').kp.toWIF()")
+    create()
+    failed = "Could not sign" in text()
+    click(".step-indicator .step >> nth=1")
+    test("the same after it was sent: its TXID stays", failed and tx() == mine and card()["result"].startswith("Broadcasted TXID:"), f"{card()}")
+
+    def answer_post(status=200, body=None):
+        dialogs.clear()
+        hex_sent, rt = srv["posts"].pop(0)
+        rt.fulfill(status=status, content_type="text/plain", headers={"Access-Control-Allow-Origin": "*"}, body=body or txid_of(hex_sent))
+        page.wait_for_timeout(500)
+        return txid_of(hex_sent)
+
+    for status, body, says in ((200, None, "was broadcast."), (400, "min relay fee not met", "REJECTED"), (200, "queued", "unknown")):
+        # One click, and another one while the first is still being sent
+        srv["posts"].clear()
+        srv["hold_post"] = True
+        sweep("T.coins('p2wpkh', 1)", True)
+        create()
+        click("#broadcastTx")
+        click("#backToCreate")
+        page.fill("#feeRate", "5")
+        create()
+        newer = tx()
+        txid = answer_post(status, body)
+        test(f"new one-click transaction during the send ({says}): it keeps keys, intent and card; the outcome is told",
+             newer and tx() == newer and keys_held() == [True] and page.evaluate("() => !!window._fn.intentSnapshot")
+             and card()["result"] == "" and [t for t, _ in dialogs] == ["alert"] and txid in text() and says in text()
+             and txid != txid_of(newer), f"{keys_held()} {card()} {dialogs}")
+        # A PSBT with one key here: the sent transaction is still on the card
+        srv["posts"].clear()
+        first = combine_signed("T.coins('p2wpkh', 2)", keep=[1])
+        click("#broadcastTx")
+        click("#backToCreate")
+        page.fill("#feeRate", "5")
+        create()
+        built = page.evaluate("() => window._fn.lastPsbt.toHex()")
+        txid = answer_post(status, body)
+        same = page.evaluate("""(h) => { const F = window._fn; return F.lastPsbt.toHex() === h && !!F.intentSnapshot
+          && F.assertMatchesIntent(h).ok && F.formChangedSinceCreate() === false; }""", built)
+        test(f"new PSBT during the send ({says}): keys and intent stay, the sent one is not shown as unsent",
+             bool(first) and same and keys_held() == [False, True] and txid in text() and says in text()
+             and tx() == (None if says == "was broadcast." else first), f"{same} {keys_held()} {dialogs}")
+    # The answer comes while the next Create still looks coins up: nothing new is on the page yet
+    srv["posts"].clear()
+    sweep("T.coins('p2wpkh', 1)", True)
+    create()
+    click("#broadcastTx")
+    click("#backToCreate")
+    extra = page.evaluate("() => { const k = T.coins('p2pkh', 1)[0]; T.addCoin(k, true); return [k.txid, k.prev.toHex()]; }")
+    srv["txs"][extra[0]] = extra[1]
+    srv["tx"] = lambda txid, n: None
+    srv["held"].clear()
+    page.click("#createPsbt")
+    page.wait_for_timeout(300)
+    ready = bool(srv["held"]) and page.text_content("#createPsbt").startswith("Checking coins")
+    txid = answer_post()
+    test("answer while a Create is still running: told in an alert, no key and no intent is dropped",
+         ready and keys_held() == [True, True] and page.evaluate("() => !!window._fn.intentSnapshot") and card()["result"] == ""
+         and dialogs == [("alert", f"TXID:\n{txid}\n\nThe transaction you sent earlier was broadcast.")], f"{ready} {keys_held()} {card()} {dialogs}")
+    dialogs.clear()
+    srv["tx"] = lambda txid, n: (200, {}, srv["txs"][txid])
+    for t, rt in srv["held"]:
+        rt.fulfill(status=200, headers={"Access-Control-Allow-Origin": "*"}, body=srv["txs"][t])
+    page.wait_for_timeout(500)
+    test("and that Create goes on to sign both coins", tx() is not None and txid_of(tx()) != txid and not dialogs, f"{dialogs}")
+    shown = card()
+    srv["posts"].clear()
+    srv["hold_post"] = False
+    if shown["broadcast"]:
+        click("#broadcastTx")
+    test("its Broadcast button is there and sends it", shown["broadcast"] and not shown["combine"]
+         and [h for h, _ in srv["posts"]] == [tx()] and card()["result"].startswith("Broadcasted TXID:"), f"{shown} {len(srv['posts'])} {dialogs}")
+    srv["hold_post"] = True
+
+    srv["posts"].clear()
+    sweep("T.coins('p2wpkh', 1)", True)
+    create()
+    click("#broadcastTx")
+    page.evaluate("() => T.addCoin(T.coins('p2wpkh', 1)[0], true)")
+    txid = answer_post()
+    test("a coin added during the send keeps its key, the sent one loses it", keys_held() == [False, True]
+         and txid in card()["result"] and not dialogs, f"{keys_held()} {card()} {dialogs}")
+    srv["hold_post"] = False
+
+    # ----------------------------------------------------------
+    section("Large L. A reset leaves no transaction and no camera behind")
+    # ----------------------------------------------------------
+    HOLDERS = """() => { const at = [];
+      document.querySelectorAll('body *:not(script)').forEach(e => {
+        const own = [...e.childNodes].filter(n => n.nodeType === 3).map(n => n.data).join('') + (e.value || '') + (e.src || '') + (e.href || '');
+        if (/[0-9a-f]{120}/i.test(own)) at.push(e.id || e.className || e.tagName);
+        if (e.tagName === 'CANVAS' && e.width && e.height && !/^(300x150)$/.test(e.width + 'x' + e.height)) at.push(e.id);
+      });
+      if (window._qrInterval || window._finalQrInterval) at.push('interval');
+      return at; }"""
+    combine_signed("T.coins('p2wpkh', 12)")
+    page.evaluate("() => { document.getElementById('showFinalTxQr').click(); document.getElementById('psbtResult').style.display = ''; document.getElementById('showQrPsbt').click(); }")
+    before = page.evaluate(HOLDERS)
+    click(".step-indicator .step >> nth=0")
+    test("after a combined sweep with both QR codes open", {"psbtHex", "combinedResult", "psbtQrCanvas", "finalTxQrCanvas"} <= set(before)
+         and page.evaluate(HOLDERS) == [] and page.evaluate("() => document.getElementById('finalTxQrDisplay').style.display") == "none",
+         f"{before} {page.evaluate(HOLDERS)}")
+    sweep("T.coins('p2wpkh', 1)", True)
+    create()
+    before = page.evaluate(HOLDERS)
+    click(".step-indicator .step >> nth=0")
+    test("after a one-click sweep", "wifSignedTxHex" in before and page.evaluate(HOLDERS) == [], f"{before} {page.evaluate(HOLDERS)}")
+
+    page.evaluate("""() => { window.CAMS = []; window.PERMIT = null;
+      navigator.mediaDevices.getUserMedia = async () => {
+        if (window.PERMIT !== null) await new Promise(ok => { window.PERMIT = ok; });
+        const c = document.createElement('canvas'); c.width = c.height = 64;
+        const draw = () => { c.getContext('2d').fillRect(0, 0, 64, 64); requestAnimationFrame(draw); }; draw();
+        const s = c.captureStream(); CAMS.push(s.getTracks()[0]); return s; }; }""")
+    live = "() => CAMS.map(t => t.readyState)"
+    net = 0
+    for button, area in (("#fetchScanQrBtn", "#fetchScannerArea"), ("#scanQrBtn", "#qrScannerArea")):
+        for leave in ("reset", "network"):
+            for pending in (False, True):
+                page.evaluate("(p) => { CAMS.length = 0; window.PERMIT = p ? 1 : null; }", pending)
+                if button == "#scanQrBtn":
+                    click(".step-indicator .step >> nth=1")
+                click(button)
+                ready = page.evaluate(live) == ([] if pending else ["live"]) and page.is_visible(area) is not pending
+                if leave == "reset":
+                    click(".step-indicator .step >> nth=0")
+                else:
+                    net += 1
+                    page.select_option("#network", "mainnet" if net % 2 else "testnet")
+                if pending:
+                    page.evaluate("() => window.PERMIT()")
+                page.wait_for_timeout(300)
+                said = [m for t, m in dialogs if t == "alert"]
+                area_shown = page.evaluate("(a) => document.querySelector(a).style.display !== 'none'", area)
+                test(f"{button}, {leave}, permission {'pending' if pending else 'given'}: the camera is released",
+                     ready and page.evaluate(live) == ["ended"] and not area_shown and not said, f"{ready} {page.evaluate(live)} {area_shown} {said}")
+                page.evaluate("() => { window._fn.stopQrScanner(); window._fn.stopFetchQrScanner(); window._fn.resetAll(); }")
+    page.select_option("#network", "testnet")
+
+    # ----------------------------------------------------------
+    section("Large M. A late answer from a backend the user has left")
+    # ----------------------------------------------------------
+    def saved():
+        return page.evaluate("() => ['mainnet', 'testnet'].map(n => window._fn.getBackendOverride(n))")
+    srv["hold_tip"] = True
+    for how in ("network switch", "network and back", "Reset button"):
+        srv["held_tip"].clear()
+        page.fill("#backendUrl", "http://127.0.0.1:9/api")
+        page.click("#backendApply")
+        page.wait_for_timeout(200)
+        ready = len(srv["held_tip"]) == 1 and page.text_content("#backendStatus") == "Checking backend..."
+        if how == "Reset button":
+            page.click("#backendResetBtn")
+        else:
+            page.select_option("#network", "mainnet")
+            if how == "network and back":
+                page.select_option("#network", "testnet")
+        for rt in srv["held_tip"]:
+            rt.fulfill(status=200, headers={"Access-Control-Allow-Origin": "*"}, body="900000")
+        page.wait_for_timeout(300)
+        test(f"{how}: nothing saved, nothing said", ready and saved() == [None, None] and "Connected" not in page.text_content("#backendStatus")
+             and page.input_value("#backendUrl") == "", f"{ready} {saved()} {page.text_content('#backendStatus')}")
+        page.evaluate("() => ['mainnet', 'testnet'].forEach(n => window._fn.setBackendOverride(n, null))")
+        page.select_option("#network", "testnet")
+    srv["held_tip"].clear()
+    page.fill("#backendUrl", "http://127.0.0.1:9/api")
+    page.click("#backendApply")
+    page.wait_for_timeout(200)
+    srv["held_tip"][0].fulfill(status=200, headers={"Access-Control-Allow-Origin": "*"}, body="900000")
+    page.wait_for_timeout(300)
+    test("control: an answer in time is saved", saved() == [None, "http://127.0.0.1:9/api"]
+         and "Connected" in page.text_content("#backendStatus"), f"{saved()}")
+    page.evaluate("() => window._fn.setBackendOverride('testnet', null)")
+    srv["hold_tip"] = False
+
+    # ----------------------------------------------------------
+    section("Large N. 500 rows are added quickly, with the same numbers")
+    # ----------------------------------------------------------
+    for button, size in (("#addOutputButton", 31), ("#addInputButton", 68)):
+        sweep("T.coins('p2wpkh', 1)")
+        took, vsize, wipe = page.evaluate("""(sel) => { const b = document.querySelector(sel), t = performance.now();
+          for (let i = 0; i < 500; i++) b.click();
+          return [performance.now() - t, window._fn.estimateVsize(), +document.querySelector('.output-value').value]; }""", button)
+        want = -(-(10.5 + 2 + 68 + 31 + 500 * size) // 1)
+        test(f"500 clicks on {button}: under 3 s", took < 3000, f"{took:.0f} ms")
+        # Empty input rows change the Wipe amount only at Create or the next edit.
+        test(f"{button}: size (and, for outputs, the Wipe amount) counts every row", vsize == want
+             and (button == "#addInputButton" or wipe == 100000 - want), f"{vsize} {want} {wipe}")
+    sizes = page.evaluate("""() => { const F = window._fn, box = () => document.querySelector('.output-address'), out = [];
+      F.resetAll(); const taproot = T.key('p2tr').address;
+      for (const a of ['', taproot, 'nonsense', taproot]) { box().value = a; out.push(F.estimateVsize()); }
+      document.getElementById('network').value = 'mainnet'; out.push(F.estimateVsize());
+      document.getElementById('network').value = 'testnet'; out.push(F.estimateVsize()); return out; }""")
+    test("an address counts by its type, on its own network only", sizes == [42, 54, 42, 54, 42, 54], f"{sizes}")
+
+    # ----------------------------------------------------------
+    section("Large O. The button says it is signing before the page freezes")
+    # ----------------------------------------------------------
+    page.evaluate("""() => {
+      T.stopCounting();
+      const raf = window.requestAnimationFrame, later = window.setTimeout, sign = window._bitcoin.Psbt.prototype.signInput;
+      const held = [];
+      // Paint waits stay open until releasePaint(). 200 is the limit in afterPaint().
+      T.holdPaint = () => { window.requestAnimationFrame = f => (held.push(f), 0);
+        window.setTimeout = (f, ms, ...a) => ms === 200 ? (held.push(f), 0) : later.call(window, f, ms, ...a); };
+      T.releasePaint = () => { window.requestAnimationFrame = raf; window.setTimeout = later; held.splice(0).forEach(f => f()); };
+      T.noFrames = () => { window.requestAnimationFrame = () => 0; };
+      // What the button had shown, and whether a frame came, when the first key was used.
+      T.watchFirst = (sel) => { const b = document.querySelector(sel); let frame = false; T.first = null; T.signCalls = 0;
+        const seen = new MutationObserver(() => raf.call(window, () => { frame = true; }));
+        seen.observe(b, { childList: true, characterData: true, subtree: true });
+        T.firstNote = null;
+        window._bitcoin.Psbt.prototype.signInput = function (...a) {
+          if (!T.signCalls++) { T.first = [b.textContent, b.disabled, frame]; seen.disconnect();
+            const note = b.nextElementSibling.firstElementChild;
+            T.firstNote = [note.textContent, note.offsetHeight > 0, frame];
+            T.firstCovered = getComputedStyle(document.getElementById('backToCreate')).visibility; }
+          return sign.apply(this, a); }; };
+    }""")
+    CREATE, COMBINE, ONE_CLICK = "#createPsbt", "#combinePsbt", "Create, Sign & Finalize"
+
+    def button(sel):
+        return [page.text_content(sel), page.is_disabled(sel)]
+
+    def start(sel, hold=True):
+        """Click; with hold the paint wait stays open until release()."""
+        dialogs.clear()
+        page.evaluate("(hold) => { T.countSigning(); if (hold) T.holdPaint(); }", hold)
+        page.click(sel)
+        page.wait_for_timeout(250)
+
+    def release(sel):
+        page.evaluate("() => T.releasePaint()")
+        settle(sel)
+
+    def settle(sel):
+        for _ in range(100):
+            page.wait_for_timeout(100)
+            if page.is_enabled(sel):
+                break
+        page.wait_for_timeout(150)
+
+    def signed():
+        return page.evaluate("() => T.signCalls")
+
+    sweep("T.coins('p2tr', 51)", True)
+    page.evaluate("(sel) => T.watchFirst(sel)", CREATE)
+    page.click(CREATE)
+    settle(CREATE)
+    first = page.evaluate("() => T.first")
+    test("Create, 51 keys: said, and painted, before the first signature",
+         first == ["Signing 51 coins…", True, True] and made() == [51, False, True] and not dialogs, f"{first} {made()} {dialogs}")
+    test("Create: the button is back after it", button(CREATE) == [ONE_CLICK, False], f"{button(CREATE)}")
+
+    sweep("T.coins('p2tr', 51)", True)
+    start(CREATE)
+    waiting = [button(CREATE), made(), list(dialogs)]
+    page.evaluate("() => { document.getElementById('createPsbt').onclick(); document.getElementById('feeRate').value = '3'; }")
+    page.wait_for_timeout(100)
+    release(CREATE)
+    paid = page.evaluate("""() => [5100000 - Number(window._fn.lastPsbt.txOutputs[0].value), Math.ceil(window._fn.estimateVsize() * 3),
+      window._fn.formChangedSinceCreate()]""")
+    test("Create, clicked twice in the wait: each coin is signed once", waiting == [["Signing 51 coins…", True], NOTHING, []]
+         and made() == [51, False, True] and not dialogs, f"{waiting} {made()} {dialogs}")
+    test("Create reads the form after the wait: the fee typed meanwhile is the one paid", abs(paid[0] - paid[1]) <= 1 and paid[2] is False, f"{paid}")
+
+    sweep("T.coins('p2tr', 51)", True)
+    start(CREATE)
+    waiting = button(CREATE)
+    page.evaluate("() => window._fn.resetAll()")
+    now = button(CREATE)
+    release(CREATE)
+    test("Create, reset in the wait: button free at once, nothing made or said", waiting[1] and now == ["Create PSBT", False]
+         and made() == NOTHING and not dialogs and button(CREATE) == now, f"{waiting} {now} {made()} {dialogs}")
+
+    sweep("T.coins('p2tr', 51)", True)
+    page.fill("#feeRate", "1200")
+    accept[0] = False
+    start(CREATE)
+    waiting = [button(CREATE)[1], list(dialogs)]
+    release(CREATE)
+    test("Create, question refused: asked only after the wait, nothing signed, button back", waiting == [True, []]
+         and [t for t, _ in dialogs] == ["confirm"] and made() == NOTHING and button(CREATE) == [ONE_CLICK, False], f"{waiting} {made()} {dialogs}")
+    sweep("T.coins('p2tr', 51)", True)
+    type_key("() => T.key('p2wpkh').kp.toWIF()")
+    start(CREATE)
+    waiting = button(CREATE)[1]
+    release(CREATE)
+    test("Create, a key that does not fit: the error is told, button back", waiting and "Could not sign" in text()
+         and made()[1:] == [False, False] and button(CREATE) == [ONE_CLICK, False], f"{made()} {dialogs} {button(CREATE)}")
+
+    sweep("T.coins('p2wpkh', 51)")
+    start(CREATE)
+    waiting = button(CREATE)
+    release(CREATE)
+    test("Create for a PSBT only: Creating…", waiting == ["Creating…", True] and made() == UNSIGNED
+         and button(CREATE) == ["Create PSBT", False], f"{waiting} {made()} {dialogs}")
+    sweep("T.coins('p2wpkh', 50)", True)
+    start(CREATE)
+    settle(CREATE)
+    test("control: 50 coins do not wait", made() == [50, False, True] and not dialogs, f"{made()} {dialogs}")
+    page.evaluate("() => T.releasePaint()")
+    for how in ("no frames", "hidden tab"):
+        sweep("T.coins('p2wpkh', 51)")
+        if how == "no frames":
+            page.evaluate("() => T.noFrames()")
+        else:
+            page.evaluate("() => Object.defineProperty(document, 'hidden', { value: true, configurable: true })")
+        start(CREATE, hold=how == "hidden tab")
+        page.wait_for_timeout(1500)
+        test(f"control: {how}: Create goes on all the same", made() == UNSIGNED and button(CREATE) == ["Create PSBT", False], f"{made()} {dialogs}")
+        page.evaluate("() => { delete document.hidden; T.releasePaint(); }")
+
+    def to_combine(count=51, keys=True):
+        """A PSBT with the first coin signed elsewhere, uploaded; the other keys are here."""
+        sweep(f"T.coins('p2wpkh', {count})")
+        if keys:
+            page.evaluate("""() => { document.querySelectorAll('#utxoContainer [data-utxo]').forEach((r, i) => i && window._fn.setRowWif(r, COINS[i].kp.toWIF()));
+              window._fn.updateStepLayout(); }""")
+        create()
+        page.evaluate("""(keys) => { const p = T.created(); COINS.forEach((k, i) => keys && i || T.sign(p, i, k, 1));
+          T.upload(p); T.again = () => T.upload(p); }""", keys)
+        page.click("#nextToSign")
+
+    IDLE = ["Combine & Finalize", False]
+    to_combine()
+    page.evaluate("(sel) => T.watchFirst(sel)", COMBINE)
+    page.click(COMBINE)
+    settle(COMBINE)
+    first = page.evaluate("() => T.first")
+    test("Combine, 50 keys here: said, and painted, before the first signature",
+         first == ["Signing 50 coins…", True, True] and made() == [50, False, True] and not dialogs, f"{first} {made()} {dialogs}")
+    test("Combine: the button is back after it", button(COMBINE) == IDLE, f"{button(COMBINE)}")
+    # The same file once more while the finished transaction is being sent
+    srv["posts"].clear()
+    srv["hold_post"] = True
+    sent = tx()
+    click("#broadcastTx")
+    page.evaluate("() => T.again()")
+    start(COMBINE)
+    waiting = button(COMBINE)
+    txid = answer_post()
+    kept = [sum(keys_held()), page.evaluate("() => !!window._fn.intentSnapshot"), [t for t, _ in dialogs], txid in text()]
+    dialogs.clear()
+    release(COMBINE)
+    test("Combine, an earlier broadcast answered in the wait: keys and intent stay, Combine finishes", waiting[1]
+         and kept == [50, True, ["alert"], True] and signed() == 50 and tx() == sent and not dialogs, f"{waiting} {kept} {signed()} {dialogs}")
+    srv["hold_post"] = False
+
+    to_combine()
+    start(COMBINE)
+    waiting = [button(COMBINE), signed(), list(dialogs)]
+    page.evaluate("() => { document.getElementById('combinePsbt').onclick(); document.getElementById('feeRate').value = '3'; window._fn.updateOutputPercentages(); }")
+    page.wait_for_timeout(100)
+    accept[0] = False
+    release(COMBINE)
+    test("Combine, clicked twice and the form edited in the wait: asked once, after it; refused, no key is used",
+         waiting == [["Signing 50 coins…", True], 0, []] and [t for t, _ in dialogs] == ["confirm"]
+         and signed() == 0 and tx() is None and button(COMBINE) == IDLE, f"{waiting} {signed()} {dialogs} {button(COMBINE)}")
+    accept[0] = True
+    start(COMBINE)
+    waiting = button(COMBINE)[1]
+    page.click("#psbtList button")
+    release(COMBINE)
+    test("Combine, the file removed in the wait: an error, no key is used, button back", waiting and "Please upload" in text()
+         and signed() == 0 and tx() is None and button(COMBINE) == IDLE, f"{waiting} {signed()} {dialogs}")
+    page.evaluate("() => T.again()")
+    start(COMBINE)
+    waiting = button(COMBINE)[1]
+    click(".step-indicator .step >> nth=0")
+    now = button(COMBINE)
+    dialogs.clear()
+    release(COMBINE)
+    test("Combine, reset in the wait: button free at once, nothing signed or said", waiting and now == IDLE and button(COMBINE) == IDLE
+         and signed() == 0 and tx() is None and not dialogs, f"{waiting} {now} {signed()} {dialogs}")
+    for count, keys in ((3, True), (51, False)):
+        to_combine(count, keys)
+        start(COMBINE)
+        test(f"control: Combine of {count} coins, keys here: {keys}: does not wait", tx() is not None and button(COMBINE) == IDLE and not dialogs,
+             f"{dialogs}")
+        page.evaluate("() => T.releasePaint()")
+    sweep("T.coins('p2wpkh', 1001)", True)
+    start(CREATE)
+    waiting = button(CREATE)
+    page.evaluate("() => window._fn.resetAll()")
+    release(CREATE)
+    test("Create, 1,001 keys: how long it takes", waiting == ["Signing 1,001 coins, about a minute…", True]
+         and made() == NOTHING, f"{waiting} {dialogs}")
+    for coins, want in ((1, "Signing 1 coin…"), (200, "Signing 200 coins…"), (201, "Signing 201 coins, about 10 seconds…"),
+                        (434, "Signing 434 coins, about 10 seconds…"), (435, "Signing 435 coins, about 30 seconds…"),
+                        (978, "Signing 978 coins, about 30 seconds…"), (979, "Signing 979 coins, about a minute…"),
+                        (1630, "Signing 1,630 coins, about a minute…"), (1631, "Signing 1,631 coins, over a minute…")):
+        got = page.evaluate("(n) => window._fn.signingLabel(n)", coins)
+        test(f"signing label, {coins:,} coins", got == want, got)
+    # ----------------------------------------------------------
+    section("Large O2. Over 200 coins: a line under the button says the page will not respond")
+    # ----------------------------------------------------------
+    NOTE = "The page does not respond while it signs. Leave this tab open."
+    # Everything that can be clicked, with its place on the page
+    PLACES = """() => [...document.querySelectorAll('button, input, select, summary, label, a, .step')]
+      .filter(e => e.offsetParent).map(e => { const r = e.getBoundingClientRect(); return [e.id, r.top + scrollY, r.left]; })"""
+
+    def notes():
+        return page.evaluate("() => [document.getElementById('createBusy').textContent, document.getElementById('combineBusy').textContent]")
+
+    def moved(note):
+        """Places with the line and without it."""
+        with_line = page.evaluate(PLACES)
+        page.evaluate("(id) => { document.getElementById(id).textContent = ''; }", note)
+        page.wait_for_timeout(300)  # a button comes back through its transition
+        return [with_line, page.evaluate(PLACES)]
+
+    sweep("T.coins('p2wpkh', 201)", True)
+    page.evaluate("(sel) => T.watchFirst(sel)", CREATE)
+    page.click(CREATE)
+    settle(CREATE)
+    first = page.evaluate("() => T.firstNote")
+    test("Create, 201 keys: the line is shown and painted before the first signature", first == [NOTE, True, True], f"{first}")
+    test("Create: the line is gone after success", made() == [201, False, True] and notes() == ["", ""], f"{made()} {notes()}")
+    sweep("T.coins('p2wpkh', 201)", True)
+    start(CREATE)
+    held = [notes(), signed()]
+    covered = page.is_visible("#softwareSignerOverrideLabel")
+    places = moved("createBusy")
+    covered = [covered, page.is_visible("#softwareSignerOverrideLabel")]
+    page.evaluate("() => window._fn.resetAll()")
+    after = notes()
+    release(CREATE)
+    test("Create: what the line covers is hidden only while it is there", covered == [False, True], f"{covered}")
+    test("Create: showing and removing the line moves nothing", places[0] == places[1] and len(places[0]) > 5,
+         f"{[p for p in zip(*places) if p[0] != p[1]][:3]}")
+    test("Create, reset in the wait: the line is gone at once", held == [[NOTE, ""], 0] and after == ["", ""]
+         and notes() == ["", ""] and made() == NOTHING, f"{held} {after} {notes()}")
+    sweep("T.coins('p2wpkh', 201)", True)
+    start(CREATE)
+    held = notes()
+    page.fill("#feeRate", "")
+    release(CREATE)
+    test("Create, an error after the wait: the line is gone", held == [NOTE, ""] and "Enter a fee rate" in text()
+         and notes() == ["", ""] and made() == NOTHING, f"{held} {notes()} {dialogs}")
+    sweep("T.coins('p2wpkh', 200)", True)
+    start(CREATE)
+    held = notes()
+    page.evaluate("() => window._fn.resetAll()")
+    release(CREATE)
+    test("control: 200 coins get no line", held == ["", ""], f"{held}")
+    sweep("T.coins('p2wpkh', 201)")
+    start(CREATE)
+    held = notes()
+    release(CREATE)
+    test("control: a PSBT only is not signed, so no line", held == ["", ""] and made() == UNSIGNED, f"{held} {made()}")
+    to_combine(202)
+    page.evaluate("(sel) => T.watchFirst(sel)", COMBINE)
+    page.click(COMBINE)
+    settle(COMBINE)
+    first = page.evaluate("() => T.firstNote")
+    test("Combine, 201 keys here: the line is shown and painted before the first signature", first == [NOTE, True, True], f"{first}")
+    test("Combine: Back to Create, under the line, is hidden by the first signature", page.evaluate("() => T.firstCovered") == "hidden",
+         page.evaluate("() => T.firstCovered"))
+    test("Combine: the line is gone after success", tx() is not None and notes() == ["", ""], f"{notes()} {dialogs}")
+    to_combine(202)
+    start(COMBINE)
+    held = [notes(), signed()]
+    covered = page.is_visible("#backToCreate")
+    places = moved("combineBusy")
+    covered = [covered, page.is_visible("#backToCreate")]
+    page.click("#psbtList button")
+    release(COMBINE)
+    test("Combine: what the line covers is hidden only while it is there", covered == [False, True], f"{covered}")
+    test("Combine: showing and removing the line moves nothing", places[0] == places[1] and len(places[0]) > 5,
+         f"{[p for p in zip(*places) if p[0] != p[1]][:3]}")
+    test("Combine, an error after the wait: the line is gone", held == [["", NOTE], 0] and "Please upload" in text()
+         and notes() == ["", ""] and signed() == 0, f"{held} {notes()} {dialogs}")
+    AGAIN = ["#combinedDone", "#combinedRawToggle"]
+    to_combine(202)
+    page.click(COMBINE)
+    settle(COMBINE)
+    page.evaluate("() => T.again()")
+    shown = [page.is_visible(s) for s in AGAIN]
+    start(COMBINE)
+    covered = [page.is_visible(s) for s in AGAIN]
+    release(COMBINE)
+    test("Combine again: the earlier result, under the line, is hidden only while it is there",
+         shown == [True, True] and covered == [False, False] and [page.is_visible(s) for s in AGAIN] == [True, True], f"{shown} {covered} {dialogs}")
+    to_combine(202)
+    start(COMBINE)
+    held = notes()
+    click(".step-indicator .step >> nth=0")
+    after = notes()
+    dialogs.clear()
+    release(COMBINE)
+    test("Combine, reset in the wait: the line is gone at once", held == ["", NOTE] and after == ["", ""]
+         and notes() == ["", ""] and signed() == 0, f"{held} {after} {notes()}")
+
+    # ----------------------------------------------------------
+    section("Large N. One POST at a time, and a Broadcast button that always comes back")
+    # ----------------------------------------------------------
+    BROADCAST = "#broadcastTx"
+    READY, SENDING = ["Broadcast via mempool.space (testnet4)", False], ["Broadcasting…", True]
+
+    def one_click(p=None):
+        """A finished one-click Create whose Broadcast button can be used."""
+        sweep("T.coins('p2wpkh', 1)", True, on=p)
+        create(p)
+        (p or page).wait_for_timeout(900)
+        srv["posts"].clear()
+
+    def again():
+        """Click Broadcast twice more, with the mouse and past the disabled button."""
+        r = page.evaluate("() => { const r = document.getElementById('broadcastTx').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }")
+        page.mouse.click(*r)
+        page.evaluate("() => { document.getElementById('broadcastTx').onclick(new MouseEvent('click')); }")
+        page.wait_for_timeout(200)
+
+    for what, status, body in (("sent", 200, None), ("rejected", 400, "min relay fee not met")):
+        srv["hold_post"] = True
+        one_click()
+        click(BROADCAST)
+        waiting = button(BROADCAST)
+        again()
+        count = len(srv["posts"])
+        # Leaving the card and coming back starts the 700 ms again; that must not enable it
+        click("#backToCreate")
+        click("#nextToBroadcast")
+        page.wait_for_timeout(900)
+        still = button(BROADCAST)
+        txid = answer_post(status, body)
+        said = card()["result"]
+        page.wait_for_timeout(700)
+        test(f"clicked again while the first is on its way ({what}): one POST, the button says so, then it is back",
+             count == 1 and waiting == still == SENDING and button(BROADCAST) == READY
+             and said.startswith(f"Broadcasted TXID:\n{txid}" if status == 200 else "Broadcast REJECTED"), f"{count} {waiting} {still} {said} {button(BROADCAST)}")
+    for how in ("network failure", "timeout"):
+        srv["hold_post"] = True
+        one_click()
+        if how == "timeout":
+            page.evaluate("""() => { window.REAL_TIMEOUT = AbortSignal.timeout; window.REAL_FETCH = window.fetch;
+              const asked = new WeakMap(); window.POST_MS = [];
+              AbortSignal.timeout = ms => { const s = window.REAL_TIMEOUT.call(AbortSignal, 600); asked.set(s, ms); return s; };
+              window.fetch = (url, how) => { if (how && how.method === 'POST' && String(url).endsWith('/tx')) window.POST_MS.push(asked.get(how.signal));
+                return window.REAL_FETCH(url, how); }; }""")
+        click(BROADCAST)
+        waiting = button(BROADCAST)
+        if how == "timeout":
+            page.wait_for_timeout(1000)
+            limits = page.evaluate("() => { AbortSignal.timeout = window.REAL_TIMEOUT; window.fetch = window.REAL_FETCH; return window.POST_MS; }")
+            test("the POST is given exactly two minutes", limits == [120000], f"{limits}")
+            for _, rt in srv["posts"]:
+                rt.abort()  # already given up by the page; ends the mock's handler
+        elif srv["posts"]:
+            srv["posts"][0][1].abort()
+        page.wait_for_timeout(1000)
+        told, back, left = list(dialogs), button(BROADCAST), card()["result"]
+        srv["hold_post"] = False
+        click(BROADCAST)
+        test(f"{how}: outcome said to be open, the keys stay, the same transaction can be sent again", waiting == SENDING and back == READY
+             and len(told) == 1 and told[0][1].startswith("No answer within 2 minutes: the outcome is unknown.\n\n" if how == "timeout"
+                                                          else "Broadcast may have failed: Failed to fetch\n\n")
+             and "Look up the TXID first, or press Broadcast again." in told[0][1] and txid_of(tx()) in told[0][1]
+             and left.startswith(f"TXID:\n{txid_of(tx())}") and "its outcome is unknown" in left
+             and ("2 minutes" in left) is (how == "timeout") and [h for h, _ in srv["posts"]] == [tx()] * 2
+             and card()["result"].startswith("Broadcasted TXID:"), f"{waiting} {back} {told} {left} {len(srv['posts'])} {card()}")
+
+    def attempt(status, body=None):
+        """One click on Broadcast, answered with this; status None: the connection is lost."""
+        srv["posts"].clear()
+        srv["hold_post"] = True
+        dialogs.clear()
+        page.click(BROADCAST)  # waits until the button is enabled
+        for _ in range(50):
+            if srv["posts"]:
+                break
+            page.wait_for_timeout(20)
+        rt = srv["posts"][0][1]
+        if status is None:
+            rt.abort()
+        else:
+            rt.fulfill(status=status, content_type="text/plain", headers={"Access-Control-Allow-Origin": "*"}, body=body or txid_of(tx()))
+        page.wait_for_timeout(300)
+        srv["hold_post"] = False
+        return card()["result"]
+
+    def holds():
+        """Keys and intent still there."""
+        return keys_held(), page.evaluate("() => !!window._fn.intentSnapshot")
+
+    def leaked():
+        return page.evaluate("(said) => COINS.some(k => said.includes(k.kp.toWIF()))", text() + card()["result"])
+
+    one_click()  # every answer below leaves this one transaction to be sent again
+    for status, body in ((500, "<html>Error</html>"), (502, "<html>Bad Gateway</html>"), (408, "Request Timeout"), (None, None)):
+        older = attempt(400, "min relay fee not met")
+        said = attempt(status, body)
+        test(f"rejected, then {f'HTTP {status}' if status else 'no answer'}: an unknown outcome, REJECTED is gone; keys and intent stay",
+             older.startswith("Broadcast REJECTED") and said.startswith(f"TXID:\n{txid_of(tx())}")
+             and "unknown" in said and (f"HTTP {status}" if status else "Failed to fetch") in said and len(dialogs) == 1
+             and "reject" not in (said + text()).lower() and holds() == ([True], True) and not leaked(), f"{older} {said} {dialogs} {holds()}")
+    KNOWN = ("txn-already-known", 'sendrawtransaction RPC error: {"code":-27,"message":"Transaction already in block chain"}',
+             "Transaction outputs already in utxo set", "TXN-ALREADY-IN-MEMPOOL")
+    for words in KNOWN:
+        said = attempt(400, words)
+        test(f"the node has it already ({words[-45:]}): said with the TXID, not rejected, keys and intent stay",
+             said.startswith(f"The node already has this transaction.\n\nTXID:\n{txid_of(tx())}") and len(dialogs) == 1
+             and "reject" not in (said + text()).lower() and "unknown" not in text() and holds() == ([True], True) and not leaked(), f"{said} {dialogs} {holds()}")
+    for status, words in ((400, "txn-mempool-conflict"), (400, "min relay fee not met"), (429, "Too Many Requests")):
+        said = attempt(status, words)
+        test(f"control: HTTP {status} {words} stays a rejection, nothing about spent coins", said == f"Broadcast REJECTED (HTTP {status}):\n{words}"
+             and dialogs == [("alert", f"Broadcast rejected by the node (HTTP {status}):\n\n{words}")], f"{said} {dialogs}")
+    # Missing or spent inputs: the first attempt may have worked and been mined since
+    MISSING = ("bad-txns-inputs-missingorspent", "missing-inputs", "Inputs missing or spent",
+               'sendrawtransaction RPC error: {"code":-25,"message":"Missing inputs"}')
+    for before, status, body in (("first answer", 400, "min relay fee not met"), ("after HTTP 504", 504, "timed out after 60s"), ("after no answer", None, None)):
+        for words in MISSING if status == 400 else MISSING[:1]:
+            older = attempt(status, body)
+            said = attempt(400, words)
+            more = (f"{words}\n\nCoins in this transaction are already spent (or unknown to the node), possibly by this very transaction."
+                    f" Look up its TXID before you try anything else.\n\nTXID:\n{txid_of(tx())}")
+            test(f"{words[-45:]}, {before}: rejected, perhaps because this transaction was sent, with the TXID; keys and intent stay",
+                 ("its outcome is unknown" in older) is (status != 400) and said == f"Broadcast REJECTED (HTTP 400):\n{more}"
+                 and dialogs == [("alert", f"Broadcast rejected by the node (HTTP 400):\n\n{more}")] and holds() == ([True], True)
+                 and page.evaluate("() => document.getElementById('broadcastTx').classList.contains('btn-success')"), f"{older} {said} {dialogs} {holds()}")
+    for where, words in (("end", "bitcoin-cli sendrawtransaction " + "ab" * 5000 + " failed (rc=26): error code: -26\nerror message:\nmin relay fee not met"),
+                         ("start", "min relay fee not met " + "ab" * 5000)):
+        said = attempt(400, words)
+        test(f"a long rejection with the reason at its {where}: shortened, the reason stays", said.startswith("Broadcast REJECTED (HTTP 400):\n")
+             and all("min relay fee not met" in m and " … " in m and len(m) < 400 for m in (said, text())), f"{len(said)} {said[:400]}")
+
+    # The page breaks while the answer is shown
+    def broken(times, status, body=None, what="innerText"):
+        """attempt(), with the first `times` uses of the result line throwing."""
+        page.evaluate("""([times, what]) => { let n = 0; const line = document.getElementById('broadcastResult');
+          const own = Object.getOwnPropertyDescriptor((what === 'innerText' ? HTMLElement : Node).prototype, what);
+          const use = (f, self, v) => { if (n++ < times) throw new Error('page broke'); return f.call(self, v); };
+          Object.defineProperty(line, what, { configurable: true,
+            get() { return what === 'innerText' ? own.get.call(this) : use(own.get, this); }, set(v) { use(own.set, this, v); } }); }""", [times, what])
+        try:
+            return attempt(status, body)
+        finally:
+            page.evaluate("(what) => { delete document.getElementById('broadcastResult')[what]; }", what)
+
+    for what, status, body in (("a rejection", 400, "min relay fee not met"), ("spent coins", 400, MISSING[0]), ("a gateway error", 502, "down"), ("no answer", None, None)):
+        for times in (1, 99):
+            older = attempt(400, "txn-mempool-conflict")
+            said = broken(times, status, body)
+            told = f"TXID:\n{txid_of(tx())}\n\nThis transaction may or may not have been broadcast: its outcome is unknown."
+            test(f"the page breaks while it shows {what} ({'once' if times == 1 else 'every time'}): told as unknown with the TXID, keys and intent stay",
+                 len(dialogs) == 1 and text().startswith(told) and (said.startswith(told) if times == 1 else said == older)
+                 and holds() == ([True], True) and not leaked(), f"{said} {dialogs} {holds()}")
+    for times in (1, 99):
+        one_click()
+        row = """() => [document.querySelector('#utxoContainer .wif-clear').style.display !== 'none', /accepted/.test(document.querySelector('#utxoContainer .wif-key').placeholder),
+          document.getElementById('createPsbt').textContent]"""
+        shown = [page.evaluate(row)]
+        said = broken(times, 200)
+        shown.append(page.evaluate(row))
+        test(f"the page breaks while it shows the TXID ({'once' if times == 1 else 'every time'}): told as sent, never as unknown; the keys are dropped",
+             len(dialogs) == 1 and text().startswith(f"TXID:\n{txid_of(tx())}\n\nThis transaction was broadcast") and "unknown" not in text() + said
+             and said == (f"Broadcasted TXID:\n{txid_of(tx())}" if times == 1 else "") and holds() == ([False], False)
+             and shown == [[True, True, "Create, Sign & Finalize"], [False, False, "Create PSBT"]], f"{said} {dialogs} {holds()} {shown}")
+    one_click()
+    sent = attempt(200)
+    said = broken(1, 400, "min relay fee not met", "textContent")
+    test("sent, clicked again, and the page breaks: not told as unknown, the TXID stays", sent.startswith("Broadcasted TXID:") and said == sent
+         and [m for t, m in dialogs if t == "alert"] == [f"TXID:\n{txid_of(tx())}\n\nThis transaction was broadcast, but the page failed to show it."],
+         f"{said} {dialogs}")
+    one_click()
+    sent = attempt(200)
+    done = card()["done"]
+    ready = sent == f"Broadcasted TXID:\n{txid_of(tx())}" and holds() == ([False], False)
+    for what, status, body in (("already known", 400, "txn-already-known"), ("rejected", 400, "bad-txns-inputs-missingorspent"),
+                               ("a gateway error", 502, "down"), ("no TXID", 200, "queued"), ("no answer", None, None)):
+        said = attempt(status, body)
+        told = [m for t, m in dialogs if t == "alert"]
+        test(f"sent, then clicked again ({what}): the TXID stays", ready and said == sent and card()["done"] == done and len(told) == 1
+             and ("TXID stays on the page" in told[0] or txid_of(tx()) in told[0]) and "outcome is unknown" not in told[0]
+             and page.evaluate("() => document.getElementById('broadcastTx').classList.contains('btn-secondary')"), f"{ready} {said} {dialogs}")
+
+    # An error on the page after the send says nothing about the send
+    srv["hold_post"] = True
+    sweep("T.coins('p2wpkh', 2)", True)
+    create()
+    page.wait_for_timeout(900)
+    srv["posts"].clear()
+    click(BROADCAST)
+    page.evaluate("() => { document.querySelector('#utxoContainer [data-utxo]').querySelector = () => { throw new Error('page broke'); }; }")
+    txid = answer_post(200)
+    said = card()["result"]
+    page.wait_for_timeout(500)
+    test("the page breaks after a successful send: no failure told, both keys dropped", said == f"Broadcasted TXID:\n{txid}" and not dialogs
+         and holds() == ([False, False], False) and button(BROADCAST) == READY, f"{said} {dialogs} {holds()}")
+    srv["hold_post"] = False
+    # A double-click on Broadcast itself, answered at once
+    one_click()
+    page.dblclick(BROADCAST, delay=20)
+    page.wait_for_timeout(500)
+    test("a double-click on Broadcast with a fast answer: one POST, the TXID stays", len(srv["posts"]) == 1
+         and card()["result"].startswith("Broadcasted TXID:"), f"{len(srv['posts'])} {card()}")
+    # A newer transaction is not held back by the send of an older one, nor is a new page
+    for leave in ("newer", "reset"):
+        srv["hold_post"] = True
+        one_click()
+        click(BROADCAST)
+        old = list(srv["posts"])
+        if leave == "newer":
+            click("#backToCreate")
+            page.fill("#feeRate", "5")
+            create()
+            page.wait_for_timeout(900)
+        else:
+            one_click()
+        now = button(BROADCAST)
+        srv["posts"].clear()
+        click(BROADCAST)
+        mine = [h for h, _ in srv["posts"]] == [tx()] and len(old) == 1 and old[0][0] != tx()
+        dialogs.clear()
+        old[0][1].fulfill(status=200, headers={"Access-Control-Allow-Origin": "*"}, body=txid_of(old[0][0]))
+        page.wait_for_timeout(1000)
+        own = button(BROADCAST)
+        answer_post()
+        test(f"{leave} transaction during a send: it can be sent, and the older answer does not free its button", now == READY and mine
+             and own == SENDING and card()["result"].startswith("Broadcasted TXID:"), f"{now} {mine} {own} {card()}")
+    srv["hold_post"] = False
+
+    # The 700 ms always end
+    sweep("T.coins('p2wpkh', 1)", True)
+    create()
+    held = [button(BROADCAST)[1]]
+    page.wait_for_timeout(200)
+    click("#backToCreate")
+    click("#nextToBroadcast")  # shown again, about 1 s after the first time
+    held.append(button(BROADCAST)[1])
+    page.wait_for_timeout(700)
+    test("shown again: held back again, then ready", held == [True, True] and button(BROADCAST) == READY, f"{held} {button(BROADCAST)}")
+    for how in ("hidden tab", "no frames", "reset", "network switch"):
+        sweep("T.coins('p2wpkh', 1)", True)
+        if how == "hidden tab":
+            page.evaluate("() => Object.defineProperty(document, 'hidden', { value: true, configurable: true })")
+        elif how == "no frames":
+            page.evaluate("() => { window.RAF = window.requestAnimationFrame; T.noFrames(); }")
+        create()
+        held = button(BROADCAST)[1]
+        if how == "reset":
+            page.evaluate("() => window._fn.resetAll()")
+        elif how == "network switch":
+            page.select_option("#network", "mainnet")
+        page.wait_for_timeout(1000)
+        now = button(BROADCAST)
+        page.evaluate("() => { delete document.hidden; if (window.RAF) window.requestAnimationFrame = window.RAF; }")
+        want = ["Broadcast via mempool.space", False] if how == "network switch" else READY
+        test(f"{how}: the button does not stay disabled", held and now == want, f"{held} {now}")
+        page.select_option("#network", "testnet")
+    # The time that ran out in a hidden tab does not count
+    sweep("T.coins('p2wpkh', 1)", True)
+    page.evaluate("() => Object.defineProperty(document, 'hidden', { value: true, configurable: true })")
+    create()
+    page.wait_for_timeout(1000)
+    page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+    unseen = button(BROADCAST)
+    srv["posts"].clear()
+    page.evaluate("""() => { delete document.hidden; document.dispatchEvent(new Event('visibilitychange'));
+      document.getElementById('broadcastTx').click(); }""")
+    now = button(BROADCAST)
+    page.wait_for_timeout(1000)
+    test("a hidden tab is shown: 700 ms from then, an earlier click sends nothing", unseen == READY and now[1] and not srv["posts"]
+         and button(BROADCAST) == READY, f"{unseen} {now} {len(srv['posts'])} {button(BROADCAST)}")
+    # The section comes back while the card is on the screen
+    sweep("T.coins('p2wpkh', 1)", True)
+    create()
+    click("#backToCreate")
+    page.click("#addInputButton")
+    page.evaluate("() => window._fn.updateStepLayout()")
+    click("#nextToBroadcast")
+    page.wait_for_timeout(900)
+    before = [card()["broadcast"], button(BROADCAST)[1], bool(tx())]
+    now = page.evaluate("""() => { [...document.querySelectorAll('#utxoContainer [data-utxo]')].pop().querySelector('.remove').click();
+      return document.getElementById('broadcastTx').disabled; }""")
+    shown = card()["broadcast"]
+    page.wait_for_timeout(900)
+    after = button(BROADCAST)
+    stays = page.evaluate("() => [1, 2, 3].map(() => { window._fn.updateStepLayout(); return document.getElementById('broadcastTx').disabled; })")
+    test("the Broadcast section appears again: 700 ms from then; further changes of the rows do not hold the button back",
+         before == [False, False, True] and now and shown and after == READY and stays == [False] * 3, f"{before} {now} {shown} {after} {stays}")
+    away = open_page(offline=True)
+    sweep("T.coins('p2wpkh', 1)", True, on=away)
+    away.evaluate("() => document.querySelector('.locktime-preset[data-mode=none]').click()")
+    create(away)
+    held = away.is_disabled(BROADCAST)
+    away.wait_for_timeout(900)
+    label = away.text_content(BROADCAST)
+    away.click(BROADCAST)
+    test("offline build: the same, and the click explains what to do", held and label.startswith("Copy / download")
+         and away.text_content("#broadcastResult").startswith("Offline build") and away.is_enabled(BROADCAST), f"{held} {label}")
+    away.context.close()
+
+    # ----------------------------------------------------------
+    section("Large O. A key pasted into an address field is not kept")
+    # ----------------------------------------------------------
+    kept = page.evaluate("""() => { const F = window._fn; T.sweep(T.coins('p2wpkh', 1), true);
+      const set = Map.prototype.set, keys = [];
+      Map.prototype.set = function (k, v) { keys.push(String(k)); return set.call(this, k, v); };
+      const wif = T.key('p2wpkh').kp.toWIF(), address = T.key('p2wpkh').address, field = document.querySelector('#outputContainer .output-address');
+      const sizes = [wif, address].map(v => { field.value = v; F.updateOutputPercentages(); return F.estimateVsize(); });
+      Map.prototype.set = set;
+      return [keys.some(k => k.includes(wif)), keys.some(k => k.includes(address)), sizes]; }""")
+    test("the size of a valid address is remembered, a private key in that field is not", kept[:2] == [False, True] and kept[2][0] == kept[2][1], f"{kept}")
+    page.context.close()
+
+
+def click_sections(browser, base):
+    """Clicks made while the page was busy, Safari's JSON errors, an https page and a local node."""
+    cors = {"Access-Control-Allow-Origin": "*"}
+    posts, dialogs, asked = [], [], []
+    utxo = {"answer": (200, "[]")}
+    probe = {"answer": None}  # None: no answer
+    root, secure = base.rsplit("/", 1)[0], "https://dustpan.test"
+
+    def route(rt, req):
+        url = req.url
+        if url.startswith(secure):  # the same files on an https:// page
+            return rt.fulfill(response=rt.fetch(url=root + url[len(secure):]))
+        if req.method == "POST" and url.endswith("/tx"):
+            posts.append(req.post_data)
+            return rt.fulfill(status=200, content_type="text/plain", headers=cors, body=txid_of(req.post_data))
+        if url.startswith(("http://127.0.0.1:9/", "http://localhost:9/", "https://localhost:9/")):
+            if probe["answer"] is None:
+                return rt.abort()
+            return rt.fulfill(status=probe["answer"][0], content_type="text/plain", headers=cors, body=probe["answer"][1])
+        if url.endswith("/blocks/tip/height"):
+            return rt.fulfill(status=200, content_type="text/plain", body="900000", headers=cors)
+        if "/address/" in url:
+            asked.append(url)
+            return rt.fulfill(status=utxo["answer"][0], content_type="application/json", headers=cors, body=utxo["answer"][1])
+        if url.startswith((root, "data:", "blob:")):
+            return rt.continue_()
+        return rt.abort()
+
+    def open_page(url=base):
+        page = browser.new_context().new_page()
+        page.add_init_script("window.__TEST_MODE__ = true;")
+        page.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
+        page.route("**/*", route)
+        page.goto(url)
+        page.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=20000)
+        page.select_option("#network", "testnet")
+        page.evaluate(SIGNING_HELPERS_JS)
+        return page
+
+    page = open_page()
+    page.evaluate("""() => {
+      const proto = window._bitcoin.Psbt.prototype, raf = window.requestAnimationFrame, later = window.setTimeout;
+      const own = Object.getOwnPropertyDescriptor(Event.prototype, 'timeStamp');
+      // The first signature takes ms: the page is frozen that long.
+      T.slow = (ms) => { let first = true; T.frozen = 0;
+        proto.signInput = function (...a) {
+          if (first) { first = false; T.frozen = performance.now(); while (performance.now() - T.frozen < ms); T.thawed = performance.now(); }
+          return T.realSign.apply(this, a); }; };
+      T.presses = [];  // pointerdown also reaches a disabled button
+      document.addEventListener('pointerdown', e => T.presses.push({ id: e.target.id, off: e.target.disabled === true, real: e.isTrusted,
+        made: own.get.call(e), came: performance.now() }), true);
+      // When the first frame with the Broadcast button on it was painted.
+      T.watchPaint = () => { T.painted = 0; const b = document.getElementById('broadcastTx');
+        const look = () => b.offsetParent ? later.call(window, () => { T.painted = performance.now(); }, 0) : raf.call(window, look);
+        raf.call(window, look); };
+      T.clock = (f) => Object.defineProperty(Event.prototype, 'timeStamp', f ? { configurable: true, get: f } : own);
+      const held = [];
+      T.holdPaint = () => { window.requestAnimationFrame = f => (held.push(f), 0);
+        window.setTimeout = (f, ms, ...a) => ms === 200 ? (held.push(f), 0) : later.call(window, f, ms, ...a); };
+      T.releasePaint = () => { window.requestAnimationFrame = raf; window.setTimeout = later; held.splice(0).forEach(f => f()); };
+    }""")
+
+    def fill(kind):
+        """A one-click Create of 51 coins, or a signed upload for Combine; returns the button that starts it."""
+        page.evaluate("() => { T.stopCounting(); T.form(Array.from({ length: 51 }, () => [T.key('p2tr'), true]), 5064800);"
+                      " document.getElementById('feeRate').value = '10'; window._fn.updateOutputPercentages(); window._fn.updateStepLayout(); }")
+        if kind == "Combine":
+            page.evaluate("""() => { const k = T.key('p2wpkh'); T.form([[T.key('p2wpkh'), true], [k, false]], 150000);
+              window._fn.updateStepLayout(); T.other = k; }""")
+            page.click("#createPsbt")
+            page.wait_for_function("() => window._fn.lastPsbt")
+            page.evaluate("() => { const p = T.created(); T.upload(T.sign(p, 1, T.other, 1)); }")
+            page.click("#nextToSign")
+        page.wait_for_timeout(300)
+        page.evaluate("() => { T.presses.length = 0; T.watchPaint(); }")
+        posts.clear()
+        dialogs.clear()
+        return "#combinePsbt" if kind == "Combine" else "#createPsbt"
+
+    def where():
+        """The middle of the Broadcast button, without scrolling to it."""
+        return page.evaluate("""() => { const r = document.getElementById('broadcastTx').getBoundingClientRect();
+          return [r.x + r.width / 2, r.y + r.height / 2, scrollY]; }""")
+
+    def seen(at=0):
+        """Wait until `at` ms after the final transaction was painted."""
+        page.wait_for_function("(ms) => T.painted && performance.now() >= T.painted + ms", arg=at, polling=10)
+
+    def under(x, y):
+        """What a click there would hit. A disabled button gets no click event."""
+        return page.evaluate("([x, y]) => { const e = document.elementFromPoint(x, y); return [e && e.id, !!e && e.disabled === true]; }", [x, y])
+
+    def press():
+        """Click where the Broadcast button is now: what was hit, whether it was disabled, ms after the paint."""
+        page.evaluate("() => { T.presses.length = 0; }")
+        page.mouse.click(*where()[:2])
+        # A press inside the preview's frame is not seen here; it was made before now.
+        return page.evaluate("() => { const p = T.presses[0] || { id: '', off: false, made: performance.now() }; return [p.id, p.off, p.made - T.painted]; }")
+
+    def early_and_late(kind, slow, at):
+        """Click at `at` ms after the paint, and again after a second. After a Combine the
+        preview reports its height some 100 ms after the paint, and the button moves down
+        by 460 px, so the click can hit the preview instead. An attempt counts only if its
+        early click was on the button and in time, as measured in the page; otherwise it is
+        repeated with a click 150 ms later. POSTs never decide that, and one that follows a
+        click made too early fails the test, wherever that click went."""
+        wrong, tries = 0, []
+        for wait in range(at, at + 600, 150):
+            start = fill(kind)
+            page.evaluate("(ms) => T.slow(ms)", slow)
+            page.click(start)
+            seen(wait)
+            hit, off, ms = press()
+            page.wait_for_timeout(300)
+            early = [hit, off, len(posts)]
+            tries.append([*early, round(ms)])
+            wrong += early[2] if ms < 700 else 0
+            if hit == "broadcastTx" and 0 <= ms < 700:
+                break
+        else:
+            return False, f"no early click hit the button in time: {tries}"
+        seen(1000)
+        for _ in range(4):
+            if press()[0] == "broadcastTx":
+                break
+        page.wait_for_timeout(300)
+        return early == ["broadcastTx", True, 0] and not wrong and len(posts) == 1 and not dialogs, f"{tries} {wrong} {len(posts)} {dialogs}"
+
+    # ----------------------------------------------------------
+    section("Click A. A click made while the page was frozen does not broadcast")
+    # ----------------------------------------------------------
+    page.set_viewport_size({"width": 1280, "height": 2400})  # both cards fit, so nothing scrolls
+    # A dry run tells where the Broadcast button will be.
+    page.evaluate("() => T.slow(0)")
+    page.click(fill("Create"))
+    seen(300)
+    x, y, _ = where()
+    for clock, js in (("", "null"), (", event times are 0", "() => 0"), (", event times count from 1970", "() => Date.now()")):
+        # An attempt counts only if its click was made in the freeze, as measured in the page: on a
+        # loaded machine it can come seconds later, when the button works. Only such a late click
+        # is repeated, and a POST that follows any click made too early fails the test.
+        wrong, late = 0, []
+        for _ in range(4):
+            start = fill("Create")
+            page.evaluate(f"() => {{ T.slow(2000); T.clock({js}); }}")
+            page.click(start)  # returns at the wait before the freeze
+            time.sleep(0.7)
+            page.mouse.click(x, y)  # real input for a page that cannot answer: returns after the freeze
+            got = under(x, y)
+            froze, thawed, painted = page.evaluate("() => [T.frozen, T.thawed, T.painted]")
+            pressed = page.evaluate("() => T.presses.map(p => [p.id, p.real, Math.round(p.made), Math.round(p.came)])")
+            print(f"    frozen {[round(froze), round(thawed)]}, pressed {pressed}")
+            page.wait_for_timeout(200)
+            made = pressed[-1][2]
+            wrong += len(posts) if not painted or made < painted + 700 else 0
+            in_freeze = len(pressed) == 2 and froze - 1 <= made <= thawed + 1
+            if in_freeze or made < thawed:
+                break
+            late.append(made - round(thawed))
+        test(f"a click in the freeze lands on the disabled Broadcast button and sends nothing{clock}",
+             in_freeze and got == ["broadcastTx", True] and pressed[-1][:2] == ["broadcastTx", True] and not posts and not wrong and not dialogs,
+             f"{got} {pressed} {len(posts)} {wrong}, ms after the freeze before: {late} {dialogs}")
+        seen(1000)
+        page.mouse.click(x, y)
+        page.wait_for_timeout(300)
+        test(f"the button works afterwards{clock}", len(posts) == 1 and not dialogs, f"{len(posts)} {dialogs}")
+    page.evaluate("() => T.clock(null)")
+
+    for kind in ("Create", "Combine"):
+        ok, told = early_and_late(kind, 1200, 150)
+        test(f"{kind}, slow: a click just after it shows is ignored, a later one sends", ok, told)
+    ok, told = early_and_late("Combine", 0, 50)
+    test("Combine, fast: a click just after it shows is ignored as well, a later one sends", ok, told)
+
+    ONE = "T.form([[T.key('p2wpkh'), true]]); window._fn.updateStepLayout();"
+    page.evaluate("() => { T.stopCounting(); " + ONE + " }")
+    posts.clear()
+    dialogs.clear()
+    page.evaluate("() => T.holdPaint()")
+    page.click("#createPsbt")
+    page.wait_for_timeout(1000)
+    at = where()[:2]
+    early = under(*at)
+    page.mouse.click(*at)
+    page.wait_for_timeout(200)
+    early.append(len(posts))
+    page.evaluate("() => T.releasePaint()")
+    for wait in (100, 400):
+        page.wait_for_timeout(wait)
+        page.mouse.click(*at)
+    page.wait_for_timeout(100)
+    early.append(len(posts))
+    page.wait_for_timeout(400)
+    page.mouse.click(*at)
+    page.wait_for_timeout(300)
+    test("one coin, fast: ignored before the paint and for 700 ms after it, then sent", early == ["broadcastTx", True, 0, 0]
+         and len(posts) == 1 and not dialogs, f"{early} {len(posts)} {dialogs}")
+    # The second line of defence: the button is not disabled, the click is still too early
+    page.evaluate("() => { " + ONE + " }")
+    posts.clear()
+    page.click("#createPsbt")
+    page.wait_for_timeout(200)
+    page.evaluate("() => { document.getElementById('broadcastTx').disabled = false; }")
+    early = under(*at)
+    page.mouse.click(*at)
+    page.wait_for_timeout(200)
+    test("fast: an early click is ignored even if the button were enabled", early == ["broadcastTx", False] and not posts, f"{early} {len(posts)}")
+    # An event made before the paint that arrives after it, with nothing slow in between
+    page.evaluate("() => { T.form([[T.key('p2wpkh'), true]]); window._fn.updateStepLayout(); window.OLD = new MouseEvent('click', { bubbles: true }); }")
+    posts.clear()
+    page.wait_for_timeout(50)
+    page.click("#createPsbt")
+    page.wait_for_timeout(1100)
+    page.evaluate("() => document.getElementById('broadcastTx').dispatchEvent(window.OLD)")
+    page.wait_for_timeout(200)
+    test("fast: a click made before the paint and delivered after the button is enabled is ignored",
+         not posts and page.is_enabled("#broadcastTx"), f"{len(posts)}")
+    posts.clear()
+    page.evaluate("""() => { const real = performance.now.bind(performance); performance.now = () => real() + 120000;
+      document.getElementById('broadcastTx').dispatchEvent(window.OLD); performance.now = real; }""")
+    page.wait_for_timeout(300)
+    test("control: event times that stay behind for minutes do not block the button for good", len(posts) == 1, f"{len(posts)}")
+
+    raw = page.evaluate("() => { const k = T.key('p2wpkh'); return T.finalHex(T.sign(T.psbt(k), 0, k, 1)); }")
+    posts.clear()
+    page.evaluate("""(hex) => { window._fn.resetAll(); window._fn.showCard('cardBroadcast');
+      window._fn.handleScannedQR(hex); document.getElementById('broadcastTx').click(); }""", raw)
+    page.wait_for_timeout(200)
+    early = len(posts)
+    page.wait_for_timeout(900)
+    page.click("#broadcastTx")
+    page.wait_for_timeout(300)
+    test("a scanned transaction: the same", early == 0 and posts == [raw], f"{early} {len(posts)} {dialogs}")
+
+    # ----------------------------------------------------------
+    section("Click B. Bad JSON is reported once, also where json() throws no SyntaxError")
+    # ----------------------------------------------------------
+    page.evaluate("""() => { window._fn.resetAll(); window.REAL_JSON = Response.prototype.json;
+      Response.prototype.json = async function () { try { return JSON.parse(await this.text()); }
+        catch { throw new DOMException('The string did not match the expected pattern.', 'SyntaxError'); } }; }""")
+
+    tpub = page.evaluate("""() => { const v = window.__vendor;
+      return v.BIP32Factory(v.ecc).fromSeed(window._Buffer.alloc(32, 5), window._bitcoin.networks.testnet).derivePath("m/84'/1'/0'").neutered().toBase58(); }""")
+
+    def import_first():
+        """Import the first address of a wallet: the lookup that is repeated when it fails."""
+        page.evaluate("() => window._fn.resetAll()")
+        page.fill("#fetchAddress", tpub)
+        page.click("#fetchUtxosBtn")
+        page.click(".hd-type-card >> nth=0")
+        page.click("#hdAddrList input >> nth=0")
+        asked.clear()
+        page.click("#hdImportGo")
+        page.wait_for_timeout(1800)
+        said = page.inner_text("#hdImportOverlay") + page.text_content("#fetchStatus")
+        page.evaluate("() => { document.getElementById('hdImportOverlay').style.display = 'none'; }")
+        return len(asked), " ".join(said.split())[-300:]
+
+    utxo["answer"] = (200, "<html>busy</html>")
+    count, said = import_first()
+    test("bad JSON as in Safari: asked once, 'not valid JSON'", count == 1 and "not valid JSON" in said, f"{count} {said}")
+    utxo["answer"] = (200, "[]")
+    page.evaluate("""() => { T.reads = 0; Response.prototype.json = window.REAL_JSON;
+      for (const how of ['json', 'text']) { const real = Response.prototype[how];
+        Response.prototype[how] = function () { return this.url.includes('/address/') && !T.reads++
+          ? Promise.reject(new TypeError('network error')) : real.call(this); }; } }""")
+    count, said = import_first()
+    test("control: the connection lost while reading: asked again", count == 2 and "network error" not in said, f"{count} {said}")
+    page.context.close()
+
+    # ----------------------------------------------------------
+    section("Click C. A local node from an https page: the message says what the browser does")
+    # ----------------------------------------------------------
+    def apply(on, url):
+        on.evaluate("() => { document.getElementById('backendBody').style.display = ''; }")
+        on.fill("#backendUrl", url)
+        on.click("#backendApply")
+        on.wait_for_function("() => !/^Checking/.test(document.getElementById('backendStatus').textContent)", timeout=15000)
+        return on.text_content("#backendStatus")
+
+    HINT = ("Not saved.\nCould not reach your node. Check that it is running.\nChrome: allow access to the local network when it asks, then try again.\n"
+            "Safari: not possible from an https:// page; run Dustpan from your own computer.")
+    page = open_page(secure + "/index.html")
+    for url in ("http://127.0.0.1:9/api", "http://localhost:9/api"):
+        said = apply(page, url)
+        test(f"https page, {url}, no answer: what to do in Chrome and Safari, nothing else", said == HINT, said)
+    page.evaluate("""() => { window.REAL_FETCH = window.fetch;
+      window.fetch = () => Promise.reject(new DOMException('signal timed out', 'TimeoutError')); }""")
+    said = apply(page, "http://127.0.0.1:9/api")
+    test("the same when the request is held until it times out", said == HINT, said)
+    page.evaluate("() => { window.fetch = async () => new Response('no', { status: 502 }); }")
+    said = apply(page, "http://127.0.0.1:9/api")
+    test("control: a node that answers with an error", "HTTP 502" in said and "Safari" not in said, said)
+    page.evaluate("() => { window.fetch = window.REAL_FETCH; }")
+    DOWN = "Not saved.\nCould not reach your node. Check that it is running and that the address and port are right."
+    said = apply(page, "https://localhost:9/api")
+    test("a node on https that is down: says so, without the security policy", said == DOWN, said)
+    page.context.close()
+    page = open_page()
+    said = apply(page, "http://127.0.0.1:9/api")
+    test("http page, a local node that is down: says so, without the security policy", said == DOWN, said)
+    first = page.evaluate("""() => { const e = document.querySelector('#backendStatus .not-saved');
+      return e && [e.textContent, getComputedStyle(e).color]; }""")
+    test("\"Not saved.\" is on its own line, in light red", first == ["Not saved.", "rgb(255, 138, 128)"], f"{first}")
+    said = apply(page, "https://evil.example/api")
+    test("control: a blocked origin still gets the security-policy explanation",
+         "is blocked." in said and "security policy" in said, said)
+    # ----------------------------------------------------------
+    section("Click D. A double-click on Create, Sign & Finalize sends nothing (the page as users get it)")
+    # ----------------------------------------------------------
+    # In the page: every press, and when the first frame with the Broadcast button was painted.
+    WATCH = """(() => { const seen = window.SEEN = { presses: [], shown: 0, painted: 0 };
+      addEventListener('pointerdown', e => seen.presses.push([e.target.id, e.timeStamp]), true);
+      document.addEventListener('DOMContentLoaded', () => { const b = document.getElementById('broadcastTx');
+        new MutationObserver(() => { if (seen.shown || !b.offsetParent) return;
+          seen.shown = performance.now(); requestAnimationFrame(() => setTimeout(() => { seen.painted = performance.now(); }, 0));
+        }).observe(document.body, { attributes: true, subtree: true, attributeFilter: ['style', 'class'] }); }); })()"""
+
+    def double_click(width, height, spot, gap, move=0, once=False):
+        """A page with one finished form, and two clicks where its Create button is. Returns the
+        page, what the second press hit, its ms after the paint, the ms between the presses, and
+        the height of the clicks. `move` shifts the Broadcast card by so many pixels;
+        `once` leaves out the second click."""
+        key = page.evaluate("() => { const k = T.key('p2wpkh'); return [k.kp.toWIF(), k.address, T.key('p2wpkh').address]; }")
+        user = browser.new_context(viewport={"width": width, "height": height}).new_page()  # no __TEST_MODE__
+        user.add_init_script(WATCH)
+        user.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
+        user.route("**/*", route)
+        user.route("**/v1/fees/recommended", lambda rt: rt.fulfill(status=200, content_type="application/json", headers=cors,
+                   body='{"fastestFee":2,"halfHourFee":2,"hourFee":1,"economyFee":1,"minimumFee":1}'))
+        user.route("**/address/*/utxo", lambda rt, req: rt.fulfill(status=200, content_type="application/json", headers=cors,
+                   body=json.dumps([{"txid": "ab" * 32, "vout": 0, "value": 100000, "status": {"confirmed": True}}] if key[1] in req.url else [])))
+        user.goto(base)
+        user.wait_for_function("() => document.getElementById('network').value === 'testnet'", timeout=20000)
+        user.wait_for_timeout(300)
+        user.fill("#fetchAddress", key[0])
+        user.click("#fetchUtxosBtn")
+        user.wait_for_function("() => document.getElementById('createPsbt').textContent === 'Create, Sign & Finalize'")
+        user.fill("#outputContainer .output-address", key[2])
+        user.locator("#createPsbt").scroll_into_view_if_needed()
+        user.wait_for_timeout(300)
+        box = user.locator("#createPsbt").bounding_box()
+        at = [box["x"] + box["width"] / 2, box["y"] + (box["height"] / 2 if spot == "centre" else 5)]
+        user.evaluate("""(px) => { SEEN.presses.length = 0;
+          if (px) Object.assign(document.getElementById('cardBroadcast').style, { position: 'relative', top: px + 'px' }); }""", move)
+        posts.clear()
+        dialogs.clear()
+        user.mouse.click(*at)
+        user.wait_for_timeout(gap)
+        if not once:
+            user.mouse.click(*at)
+        # A press inside a frame is not seen here; it was made before now.
+        presses, painted, now = user.evaluate("() => [SEEN.presses.slice(), SEEN.painted, performance.now()]")
+        hit, made = presses[1] if len(presses) > 1 else ("", now)
+        return user, hit, made - painted if painted else 0, made - presses[0][1], at[1]
+
+    # Where the Broadcast button ends up depends on the fonts, so on Linux every second click
+    # missed it. SAME puts it exactly under the Create button, in a window that does not scroll.
+    SAME = "both buttons in one place"
+
+    def distance(width, height):
+        """How far below the Broadcast button the Create button was, once the preview has its height."""
+        user, _, _, _, y = double_click(width, height, "centre", 1300, once=True)  # a second click could fold something
+        box = user.locator("#broadcastTx").bounding_box()
+        user.context.close()
+        return y - box["y"] - box["height"] / 2
+
+    hits = []
+    for width, height, spots, gaps in ((390, 844, ("centre", "top edge + 5"), (150, 300)), (1280, 900, ("centre", "top edge + 5"), (150, 300)),
+                                       (390, 2400, (SAME,), (300, 450)), (1280, 2400, (SAME,), (300, 450))):
+        move = distance(width, height) if SAME in spots else 0
+        for spot in spots:
+            for gap in gaps:
+                late, sent = [], 0
+                for _ in range(4):
+                    user, hit, after, between, _ = double_click(width, height, spot, gap, move)
+                    user.wait_for_timeout(500)
+                    early = len(posts)
+                    times = f"second press {after:.0f} ms after the paint, {between:.0f} ms after the first"
+                    if after < 700:
+                        sent += early  # fails the test, also when the attempt is repeated
+                        if spot != SAME or hit == "broadcastTx":
+                            break
+                    # A loaded machine: that was no double-click, and the button may work by now.
+                    # Or, with SAME, the preview had not reported its height yet: a miss.
+                    late.append(f"{times}, over {hit or 'nothing'}")
+                    print(f"    {width} px, {spot}, {gap} ms apart: repeated, {late[-1]}")
+                    if len(late) < 4:
+                        user.context.close()
+                in_time = after < 700 and (spot != SAME or hit == "broadcastTx")
+                hits.append(hit if in_time else "")
+                test(f"{width} px, {spot}, {gap} ms apart: no POST (second click over: {hit or 'nothing'})",
+                     in_time and early == sent == 0 and not dialogs and user.is_visible("#broadcastTx"), f"{early} POSTs, {sent} in all, {times}; before: {late} {dialogs}")
+                if not in_time:
+                    user.context.close()
+                    continue
+                user.wait_for_timeout(600)
+                user.click("#broadcastTx")
+                user.wait_for_timeout(300)
+                test(f"{width} px, {spot}, {gap} ms apart: a later click sends", early == 0 and len(posts) == 1
+                     and user.text_content("#broadcastResult").startswith("Broadcasted TXID:"), f"{early} {len(posts)} {dialogs}")
+                user.context.close()
+    test("some of those second clicks were really over the Broadcast button", "broadcastTx" in hits, f"{hits}")
+    page.context.close()
 
 
 def main():
@@ -2435,6 +4402,8 @@ def main():
             )
 
             signing_sections(browser, base)
+            large_sections(browser, base)
+            click_sections(browser, base)
 
             # ----------------------------------------------------------
             section("Donation / tip address: ByteApps mainnet destination")

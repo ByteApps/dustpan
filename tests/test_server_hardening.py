@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -147,6 +148,55 @@ def raw_req(port, path, host, origin=None, method="GET"):
         conn.close()
 
 
+def test_foreign_pages():
+    """A page of another program on this computer can reach the port. It must
+    not make the node look up or send anything, unless --allow-origin says so."""
+    section("H6. Other pages on this computer")
+
+    def ask(port, path, **headers):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", path, headers={k.replace("_", "-"): v for k, v in headers.items()})
+            r = conn.getresponse()
+            return r.status, r.headers.get("Access-Control-Allow-Origin"), r.read()
+        finally:
+            conn.close()
+
+    page = "http://localhost:3000"
+    for allow in ([], ["--allow-origin", page]):
+        proc = None
+        try:
+            proc, port, _ = start_server_proc(allow)
+            st, cors, _ = ask(port, "/api/health", Origin=page)
+            if allow:
+                test("--allow-origin: that page is answered", (st, cors) == (200, page), f"{st} {cors}")
+                st, _, _ = ask(port, "/api/health", Origin="http://localhost:3001")
+                test("--allow-origin: another page is still refused", st == 403, f"status={st}")
+                continue
+            test("GET /api from a page on another port is refused", st == 403 and cors != page, f"{st} {cors}")
+            for site in ("same-site", "cross-site"):  # what <img>, no-cors fetch and links send
+                st, _, _ = ask(port, "/api/health", Sec_Fetch_Site=site)
+                test(f"GET /api without Origin, Sec-Fetch-Site {site}: refused", st == 403, f"status={st}")
+            for site in ("same-origin", "none"):
+                st, _, _ = ask(port, "/api/health", Sec_Fetch_Site=site)
+                test(f"GET /api, Sec-Fetch-Site {site}: answered", st == 200, f"status={st}")
+            st, _, _ = ask(port, "/api/health")
+            test("GET /api from a program (no browser headers): answered", st == 200, f"status={st}")
+            st, _, _ = ask(port, "/index.html", Sec_Fetch_Site="cross-site")
+            test("a link to the page itself still works", st == 200, f"status={st}")
+        finally:
+            stop_server(proc)
+    for bad in ("localhost:3000", "http://localhost:3000/", "*", "http://*", "http://localhost:*", "https://*.example.com:3000"):
+        try:
+            r = subprocess.run([sys.executable, os.path.join(_ROOT, "server", "server.py"), "0", "--allow-origin", bad],
+                               capture_output=True, text=True, timeout=5)
+            code, said = r.returncode, r.stderr
+        except subprocess.TimeoutExpired:
+            code, said = None, "the server started"
+        test(f"--allow-origin {bad} is refused at start", code == 2 and "--allow-origin needs" in said
+             and ("not a wildcard" in said) is ("*" in bad), said[-200:])
+
+
 def test_qr_scanner_allowlist():
     section("H2. QR scanner page is served; the rest of tools/ is not")
     proc = None
@@ -210,8 +260,10 @@ def test_host_and_origin(lan):
         accepted("loopback IP", f"127.0.0.1:{port}", local)
         accepted("localhost", f"localhost:{port}", f"http://localhost:{port}")
         accepted("bracketed ::1", f"[::1]:{port}", f"http://[::1]:{port}")
-        accepted("loopback Origin on another port", f"127.0.0.1:{port}",
-                 "http://localhost:5173")
+        accepted("another loopback name, same port", f"127.0.0.1:{port}", f"http://localhost:{port}")
+        accepted("SSH tunnel on another port", "localhost:9000", "http://localhost:9000")
+        refused("loopback page on another port", f"127.0.0.1:{port}", "http://localhost:5173")
+        refused("https loopback page", f"127.0.0.1:{port}", f"https://127.0.0.1:{port}")
         refused("Origin null", f"127.0.0.1:{port}", "null")
         refused("foreign Origin", f"127.0.0.1:{port}", "https://evil.example")
         refused("Origin with userinfo", f"127.0.0.1:{port}",
@@ -347,6 +399,193 @@ def test_credential_env():
         rc, out = run_to_exit(["--connect"], DUSTPAN_RPCUSER="eu")
         test("--connect with only a user (no cookie flag) still errors",
              rc == 2 and "must be given together" in out, out[-200:])
+
+
+# A bitcoin-cli that notes how many of its kind run at the same time. Lookups of
+# a txid starting with "aa" take a while; one starting with "bb" fails like a
+# busy node, "cc" like a node that does not know the transaction.
+_COUNTING_CLI = """#!/bin/sh
+case "$*" in
+  *getblockchaininfo*) echo '{"chain": "regtest", "blocks": 1}' ;;
+  *"getrawtransaction aa"*)
+    mkdir "$CLI_DIR/$$"; ls "$CLI_DIR" | wc -l >> "$CLI_DIR.peak"; sleep 0.3; rmdir "$CLI_DIR/$$"; echo 0200 ;;
+  *"getrawtransaction bb"*) echo "error code: -9" >&2; exit 9 ;;
+  *"getrawtransaction cc"*) echo "error code: -5" >&2; exit 5 ;;
+  *) echo 0200 ;;
+esac
+"""
+
+
+def test_many_requests():
+    section("H5. Many lookups at once: bounded, and the server stays available")
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = os.path.join(tmp, "bitcoin-cli")
+        with open(fake, "w", encoding="utf-8") as f:
+            f.write(_COUNTING_CLI)
+        os.chmod(fake, 0o755)
+        running = os.path.join(tmp, "running")
+        os.mkdir(running)
+        port = free_port()
+        base = f"http://127.0.0.1:{port}"
+        # stderr is a pipe nobody reads, as when a script starts the server.
+        proc = subprocess.Popen(
+            [sys.executable, _SERVER, str(port), "--connect", "--chain", "regtest", "--rpcuser", "u", "--rpcpassword", "p"],
+            cwd=_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            env=child_env(PATH=f"{tmp}:/usr/bin:/bin", CLI_DIR=running))
+
+        def get(path, timeout):
+            started = time.monotonic()
+            try:
+                with urllib.request.urlopen(base + path, timeout=timeout) as r:
+                    status = r.status
+                    r.read()
+            except urllib.error.HTTPError as e:
+                status = e.code
+            except OSError as e:
+                status = str(e)
+            return status, time.monotonic() - started
+
+        def ask(count, prefix, parallel):
+            """count lookups, `parallel` clients. Returns (answers, slowest index.html meanwhile)."""
+            todo = [prefix + format(i, "062x") for i in range(count)]
+            answers = []
+
+            def client():
+                while todo:
+                    try:
+                        txid = todo.pop()
+                    except IndexError:
+                        return
+                    answers.append(get(f"/api/tx/{txid}/hex", 10)[0])
+            threads = [threading.Thread(target=client, daemon=True) for _ in range(parallel)]
+            for t in threads:
+                t.start()
+            slowest = 0
+            deadline = time.monotonic() + 15
+            while any(t.is_alive() for t in threads) and time.monotonic() < deadline:
+                status, took = get("/index.html", 5)
+                slowest = max(slowest, took if status == 200 else 99)
+                if slowest == 99:
+                    break
+                time.sleep(0.1)
+            return answers[:], slowest
+
+        try:
+            for _ in range(100):
+                if get("/api/health", 1)[0] == 200:
+                    break
+                time.sleep(0.1)
+            answers, slowest = ask(60, "aa", 60)
+            with open(running + ".peak", encoding="utf-8") as f:
+                peak = max(int(line) for line in f)
+            test("60 lookups at once: all answered", answers == [200] * 60, f"{answers}")
+            test("60 lookups at once: at most 8 bitcoin-cli processes, and more than one", 1 < peak <= 8, f"{peak}")
+            test("60 lookups at once: index.html is served meanwhile", slowest < 3, f"{slowest:.1f}s")
+            # 1,000 request lines are 95 KB; a pipe holds 64 KB.
+            answers, slowest = ask(1000, "dd", 40)
+            test("1,000 lookups with an unread log: all answered", answers == [200] * 1000,
+                 f"{len(answers)} {set(answers)}")
+            test("1,000 lookups with an unread log: index.html is served", slowest < 3, f"{slowest:.1f}s")
+            test("the node does not know the transaction: 404", get("/api/tx/" + "cc" * 32 + "/hex", 5)[0] == 404)
+            test("any other failure of the node: 500, so the page asks again",
+                 get("/api/tx/" + "bb" * 32 + "/hex", 5)[0] == 500)
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.stderr.close()
+
+
+def test_broadcast_answers():
+    section("H7. Broadcast: only the node's no is a 400")
+    mod = load_server_module()
+    mod._mode = "connect"
+
+    def answer(error):
+        def broadcast(_raw_hex):
+            raise RuntimeError(error)
+        mod._broadcast_connect = broadcast
+        said = []
+        handler = next(c for c in vars(mod).values() if isinstance(c, type) and "_handle_broadcast" in vars(c))
+        fake = type("Fake", (), {"_send_text": lambda self, text, status=200: said.append((status, text))})()
+        handler._handle_broadcast(fake, "00")
+        return said
+    no = "error code: -26\nerror message:\nmin relay fee not met"
+    late = "bitcoin-cli sendrawtransaction timed out after 30s"
+    test("control: the node refuses: 400 with its reason", answer(no) == [(400, no)], str(answer(no)))
+    test("no answer in time: 504, the outcome is open", answer(late) == [(504, late)], str(answer(late)))
+    # What bitcoin-cli 31.1 prints when the connection is dropped before an answer, when nothing
+    # listens, and when the node refuses the login or is overloaded. None has "error code:" with a colon.
+    for what, error in (
+            ("the connection is dropped", 'error: timeout on transient error: Could not connect to the server 127.0.0.1:18443 (error code 1 - "EOF reached")'),
+            ("the node is stopped", "error: timeout on transient error: Could not connect to the server 127.0.0.1:18443"),
+            ("wrong login", "error: Authorization failed: Incorrect rpcuser or rpcpassword"),
+            ("the node is overloaded", "error: Server response: Work queue depth exceeded")):
+        error = f"bitcoin-cli sendrawtransaction failed (rc=1): {error}"
+        test(f"{what}: 502, the outcome is open", answer(error) == [(502, error)], str(answer(error)))
+
+
+# A bitcoin-cli that answers sendrawtransaction as $CLI_SAYS tells it to.
+_BROADCAST_CLI = """#!/bin/sh
+case "$CLI_SAYS" in
+  no) printf 'error code: -26\\nerror message:\\nmin relay fee not met, 0 < 100\\n' >&2; exit 26 ;;
+  dropped) echo 'error: timeout on transient error: Could not connect to the server 127.0.0.1:1 (error code 1 - "EOF reached")' >&2; exit 1 ;;
+  late) exec sleep 20 ;;
+  size) echo "$(printf '%s' "$*" | wc -c) $(wc -c) $2 $#" | tr -s ' ' ;;
+esac
+"""
+
+
+def test_broadcast_error_text():
+    section("H8. A broadcast error shows the reason, not the transaction or the login")
+    mod = load_server_module()
+    handler = next(c for c in vars(mod).values() if isinstance(c, type) and "_handle_broadcast" in vars(c))
+    tx = "0200" + "ab" * 5000
+    connect = mod.ConnectNode("127.0.0.1", 1, "regtest", rpcuser="MARKUSER", rpcpassword="MARKPASS")
+    regtest = mod.RegtestNode()
+    before = {k: os.environ.get(k) for k in ("PATH", "CLI_SAYS")}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = os.path.join(tmp, "bitcoin-cli")
+            with open(fake, "w", encoding="utf-8") as f:
+                f.write(_BROADCAST_CLI)
+            os.chmod(fake, 0o755)
+            os.environ["PATH"] = f"{tmp}:/usr/bin:/bin"
+            for mode, node in (("connect", connect), ("regtest", regtest)):
+                mod._mode, mod._connect_node, mod._regtest_node = mode, connect, regtest
+                real = node._cli
+                for says, status, want in (
+                        ("no", 400, "bitcoin-cli sendrawtransaction failed (rc=26): error code: -26\nerror message:\nmin relay fee not met, 0 < 100"),
+                        ("dropped", 502, 'bitcoin-cli sendrawtransaction failed (rc=1): error: timeout on transient error: '
+                                         'Could not connect to the server 127.0.0.1:1 (error code 1 - "EOF reached")'),
+                        ("late", 504, "bitcoin-cli sendrawtransaction timed out after 1s")):
+                    os.environ["CLI_SAYS"] = says
+                    node._cli = (lambda *a, timeout=0: real(*a, timeout=1)) if says == "late" else real
+                    said = []
+                    fake_self = type("Fake", (), {"_send_text": lambda self, text, status=200: said.append((status, text))})()
+                    handler._handle_broadcast(fake_self, tx)
+                    text = said[0][1] if said else ""
+                    test(f"{mode}, {says}: {status}, the reason in full and nothing else", said == [(status, want)], f"{[(s, t[:200]) for s, t in said]}")
+                    test(f"{mode}, {says}: no transaction, no login in it", "abab" not in text and "MARK" not in text and "rpcpassword" not in text, text[:200])
+                node._cli = real
+            # Linux refuses an argument over 131,072 characters, so the transaction goes in by stdin.
+            os.environ["CLI_SAYS"] = "size"
+            mod._mode = "connect"
+            for body, want in (("ab" * 400_000, (200, True)), ("abcd\n0", (400, False)), ("--help", (400, False))):
+                said = []
+                fake_self = type("Fake", (), {"_send_text": lambda self, text, status=200: said.append((status, text))})()
+                handler._handle_broadcast(fake_self, body)
+                status, text = said[0]
+                counts = text.split()
+                sent = status == 200 and int(counts[0]) < 1000 and counts[1] == "800000"
+                test(f"a body of {len(body)} characters: {'sent by stdin, not as an argument' if want[1] else 'not hex, never reaches bitcoin-cli'}",
+                     (status, sent) == want, f"{status} {text[:200]}")
+    finally:
+        for k, v in before.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(regtest.datadir, ignore_errors=True)
 
 
 def main():
@@ -507,7 +746,11 @@ def main():
     test_qr_scanner_allowlist()
     test_host_and_origin(lan=False)
     test_host_and_origin(lan=True)
+    test_foreign_pages()
     test_credential_env()
+    test_many_requests()
+    test_broadcast_answers()
+    test_broadcast_error_text()
 
     suite_finish(_pass, _fail, _failures)
 

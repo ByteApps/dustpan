@@ -29,7 +29,25 @@
     // xpub lookup still running then must not add its rows (or a WIF) to the
     // new page: see beginLookup(). Create and the PSBT file reader compare it too.
     let pageSession = 0;
+    let sessionStop = new AbortController();  // aborted at the same moment
+    function endPageSession() {
+      pageSession++;
+      sessionStop.abort();
+      sessionStop = new AbortController();
+      stopQrScanner();
+      stopFetchQrScanner();
+      outputVsizes.clear();
+    }
+    // The Create that is running, or null. One left behind by a reset does not
+    // block the new page: see updateCreateButton().
+    let creating = null;  // { session, progress }
+    // The same for a Combine that waits for its button to be painted.
+    let combining = null;
+    // What holds the Broadcast button back, see updateBroadcastButton().
+    let finalShown = { from: 0 };  // when it may first be used; Infinity: not yet
+    const sends = new Set();       // transactions (hex) whose POST is not answered yet
     let latestLookup = 0;
+    const outputVsizes = new Map();  // "network|address" -> vB, see outputVsize()
     // Call before the first await. stale(): the page was reset or the network
     // changed since. cancelled(text): reports it, unless a newer lookup
     // already owns the status line. The network is compared by the select's
@@ -174,7 +192,7 @@
         labelSpan.textContent = item.label;
         const sizeSpan = document.createElement('span');
         sizeSpan.style.cssText = 'color:var(--text-secondary); white-space:nowrap; font-size:0.82rem;';
-        sizeSpan.textContent = `${item.data.length} bytes`;
+        sizeSpan.textContent = `${item.data.length.toLocaleString('en-US')} bytes`;
         // Inspect this file on its own in the decoder -- useful when a
         // hardware wallet hands back something unexpected.
         const inspect = document.createElement('a');
@@ -198,6 +216,11 @@
       });
     }
 
+    function blankCanvas(id) {
+      const canvas = document.getElementById(id);
+      canvas.width = canvas.height = 0;  // whoever draws next sets the size
+    }
+
     // Camera scanner functions
     async function startQrScanner() {
       const area = document.getElementById('qrScannerArea');
@@ -207,18 +230,26 @@
       document.getElementById('qrProgressBarContainer').style.display = 'none';
       document.getElementById('qrProgressBar').style.width = '0%';
       progress.textContent = 'Starting camera...';
+      const session = pageSession;
+      let stream = null;
       try {
-        scannerStream = await navigator.mediaDevices.getUserMedia({
+        stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'environment' }
         });
-        video.srcObject = scannerStream;
+        // The page was reset, or another scan began, while the browser asked for
+        // permission: release this camera at once.
+        if (pageSession !== session || scannerStream) return stream.getTracks().forEach(t => t.stop());
+        scannerStream = stream;
+        video.srcObject = stream;
         await video.play();
+        if (scannerStream !== stream) return;  // stopped meanwhile
         area.style.display = '';
         progress.textContent = 'Point camera at QR code...';
         scanFrame();
       } catch (err) {
+        if (pageSession !== session || (stream && scannerStream !== stream)) return;
+        stopQrScanner();
         progress.textContent = '';
-        area.style.display = 'none';
         alert('Camera access denied or unavailable: ' + err.message);
       }
     }
@@ -235,6 +266,7 @@
       const video = document.getElementById('qrVideo');
       video.srcObject = null;
       document.getElementById('qrScannerArea').style.display = 'none';
+      blankCanvas('qrScanCanvas');
       document.getElementById('scanQrBtn').textContent = '\u{1F4F7} Scan QR Code';
       bbqrParts = [];
     }
@@ -332,6 +364,7 @@
             document.getElementById('combinedResult').innerText = finalTxHex;
             // Show broadcast section (already on the broadcast card)
             document.getElementById('broadcastSection').style.display = '';
+            finalTransactionShown();
             return;
           }
         }
@@ -415,18 +448,24 @@
       const video = document.getElementById('fetchQrVideo');
       const progress = document.getElementById('fetchScanProgress');
       progress.textContent = 'Starting camera...';
+      const session = pageSession;
+      let stream = null;
       try {
-        fetchScannerStream = await navigator.mediaDevices.getUserMedia({
+        stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'environment' }
         });
-        video.srcObject = fetchScannerStream;
+        if (pageSession !== session || fetchScannerStream) return stream.getTracks().forEach(t => t.stop());
+        fetchScannerStream = stream;
+        video.srcObject = stream;
         await video.play();
+        if (fetchScannerStream !== stream) return;  // stopped meanwhile
         area.style.display = '';
         progress.textContent = 'Point camera at QR code...';
         fetchScanFrame();
       } catch (err) {
+        if (pageSession !== session || (stream && fetchScannerStream !== stream)) return;
+        stopFetchQrScanner();
         progress.textContent = '';
-        area.style.display = 'none';
         document.getElementById('fetchStatus').textContent = 'Camera access denied: ' + err.message;
       }
     }
@@ -442,6 +481,7 @@
       }
       const video = document.getElementById('fetchQrVideo');
       video.srcObject = null;
+      blankCanvas('fetchQrScanCanvas');  // its last frame can show a private key
       document.getElementById('fetchScannerArea').style.display = 'none';
     }
 
@@ -519,7 +559,7 @@
           if (opt) opt.remove();
         }
         networkEl.dispatchEvent(new Event('change'));
-        if (typeof updateBroadcastLabel === 'function') updateBroadcastLabel();
+        if (typeof updateBroadcastButton === 'function') updateBroadcastButton();
         networkDetected = true;
         return;
       }
@@ -554,7 +594,7 @@
       }
       networkEl.dispatchEvent(new Event('change'));
       // Update broadcast button label now that serverMode is known
-      if (typeof updateBroadcastLabel === 'function') updateBroadcastLabel();
+      if (typeof updateBroadcastButton === 'function') updateBroadcastButton();
       networkDetected = true;
     })();
 
@@ -623,23 +663,92 @@
       if (rawTxCache.has(want)) return rawTxCache.get(want);
       if (window.__OFFLINE_BUILD__) throw new Error('Offline build: no network lookups');
       const base = getMempoolBaseUrl();
+      const wrongAnswer = (why) => Object.assign(new Error(why), { final: true });
       // Bounded: this is awaited inside the Create click; a stalled
       // mempool.space response used to hang creation with no feedback.
-      const resp = await fetch(`${base}/tx/${want}/hex`, { signal: AbortSignal.timeout(10000) });
-      if (!resp.ok) throw new Error(`Failed to fetch tx ${want}: ${resp.status}`);
+      const timeout = AbortSignal.timeout(10000);
+      const signal = AbortSignal.any ? AbortSignal.any([timeout, sessionStop.signal]) : timeout;
+      const resp = await fetch(`${base}/tx/${want}/hex`, { signal });
+      if (!resp.ok) {
+        throw Object.assign(new Error(`Failed to fetch tx ${want}: ${resp.status}`), {
+          final: resp.status === 404,  // asking again would not help
+          slowDown: resp.status === 429,
+          retryAfter: resp.headers.get('Retry-After'),
+        });
+      }
       const hex = (await resp.text()).trim().toLowerCase();
       if (!/^[0-9a-f]+$/.test(hex) || hex.length < 20 || hex.length % 2 !== 0) {
-        throw new Error(`Backend returned non-hex transaction for ${want}`);
+        throw wrongAnswer(`Backend returned non-hex transaction for ${want}`);
       }
       let parsed;
       try { parsed = bitcoin.Transaction.fromHex(hex); }
-      catch (e) { throw new Error(`Backend returned undecodable transaction for ${want}`); }
+      catch (e) { throw wrongAnswer(`Backend returned undecodable transaction for ${want}`); }
       const got = parsed.getId().toLowerCase();
       if (got !== want) {
-        throw new Error(`Previous-tx hash mismatch: requested ${want}, got ${got}`);
+        throw wrongAnswer(`Previous-tx hash mismatch: requested ${want}, got ${got}`);
       }
       rawTxCache.set(want, hex);
       return hex;
+    }
+
+    // ---------------- Previous transactions, many at a time ----------------
+    const TX_PARALLEL = 6;
+    const TX_RETRIES = 3;
+    let txRetryUnit = 1000;  // ms; tests shorten it
+
+    // Pause before retry number `retry` (1, 2, 3): 1, 2, 4 seconds, or what the
+    // server asked for in Retry-After (seconds or a date), at most 30 seconds.
+    function txRetryPause(retry, retryAfter) {
+      const asked = /^\d+$/.test(retryAfter || '') ? retryAfter * 1000 : Date.parse(retryAfter) - Date.now();
+      return Math.min(30000, asked > 0 ? asked : txRetryUnit * 2 ** (retry - 1));
+    }
+
+    // Fetches transactions into rawTxCache. Failures are not reported: whoever
+    // needs one looks it up with cachedPrevout(). onDone(txid) is called for each
+    // one that was fetched or given up. After TX_PARALLEL failures in a row the
+    // server is taken to be down, and the rest is not asked for. onStall(true) after
+    // the third failed attempt in a row, onStall(false) at the next answer; a 429 is
+    // an answer.
+    async function fetchPrevTxs(txids, stopped, { retries = TX_RETRIES, onDone = () => {}, onStall = () => {} } = {}) {
+      const waiting = [...new Set(txids)].filter(txid => !rawTxCache.has(txid));
+      const { signal } = sessionStop;
+      const pause = (ms) => new Promise(resolve => {
+        const timer = setTimeout(resolve, ms);
+        signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
+      let failedInARow = 0, unanswered = 0, resumeAt = 0;
+      const worker = async () => {
+        while (waiting.length && !stopped() && failedInARow < TX_PARALLEL) {
+          const txid = waiting.shift();
+          for (let attempt = 1; ; attempt++) {
+            // A 429 to one request holds back all of them.
+            while (Date.now() < resumeAt && !stopped()) await pause(resumeAt - Date.now());
+            if (stopped()) return;
+            try {
+              await fetchRawTx(txid);
+              failedInARow = 0;
+              if (unanswered >= 3) onStall(false);
+              unanswered = 0;
+              break;
+            } catch (err) {
+              if (stopped()) return;
+              if (!err.final && !err.slowDown) {
+                if (++unanswered === 3) onStall(true);
+              } else {
+                if (unanswered >= 3) onStall(false);
+                unanswered = 0;
+              }
+              if (err.final) break;
+              if (attempt > retries) { failedInARow++; break; }
+              const ms = txRetryPause(attempt, err.retryAfter);
+              if (err.slowDown) resumeAt = Math.max(resumeAt, Date.now() + ms);
+              else await pause(ms);
+            }
+          }
+          onDone(txid);
+        }
+      };
+      await Promise.all(Array.from({ length: TX_PARALLEL }, worker));
     }
 
     function validateUtxoShape(u, expectAddress) {
@@ -668,13 +777,24 @@
     async function fetchAddressUtxos(base, address) {
       const bad = (why) => Object.assign(new Error(`Malformed response: ${why}`), { malformed: true });
       const resp = await fetch(`${base}/address/${address}/utxo`, { signal: AbortSignal.timeout(utxoFetchTimeoutMs()) });
-      if (!resp.ok) throw new Error(`API error: ${resp.status}`);
+      if (!resp.ok) {
+        // mempool.space: 400 "Too many unspent transaction outputs (>500)..."
+        const answer = resp.status === 400 ? await resp.text().catch(() => '') : '';
+        const tooMany = /too many unspent[^(]*(?:\(>\s*(\d+)\))?/i.exec(answer);
+        if (tooMany) {
+          throw Object.assign(new Error(`this address has ${tooMany[1] ? `more than ${tooMany[1]} coins, too many` : 'too many coins'} ` +
+            'for this server to list; to sweep it, use your own node under Backend'), { tooMany: true });
+        }
+        throw new Error(`API error: ${resp.status}`);
+      }
+      // Not resp.json(): Safari's error for bad JSON is not a SyntaxError. An error
+      // while reading is the network's, so it stays outside the try.
+      const answer = await resp.text();
       let body;
       try {
-        body = await resp.json();
-      } catch (e) {
-        if (e instanceof SyntaxError) throw bad('not valid JSON');
-        throw e;
+        body = JSON.parse(answer);
+      } catch {
+        throw bad('not valid JSON');
       }
       if (!Array.isArray(body)) throw bad('UTXO list is not an array');
       const seen = new Set();
@@ -727,14 +847,133 @@
       });
     }
 
-    async function fetchAllNonWitnessUtxos() {
-      const txids = new Set();
-      document.querySelectorAll('[data-utxo]').forEach(row => {
-        const { txid } = rowCoin(row);
-        if (txid.length === 64) txids.add(txid);
+    // Any witness program (BIP 141): a version, then one push of 2 to 40 bytes.
+    function isWitnessScript(scriptHex) {
+      const bytes = scriptHex.length / 2;
+      return /^(00|5[1-9a-f]|60)([0-9a-f]{2})+$/i.test(scriptHex) &&
+        bytes >= 4 && bytes <= 42 && parseInt(scriptHex.slice(2, 4), 16) === bytes - 2;
+    }
+
+    // True when the user can type the row's txid, output index, amount or script.
+    // addFetchedInput() keeps those four in hidden fields.
+    function isEditableRow(row) {
+      return Array.from(row.querySelectorAll('input')).slice(0, 4).some(input => input.type !== 'hidden');
+    }
+
+    // A P2WPKH (or nested) signature covers only its own coin's amount. A server that
+    // lies about a different coin in each of two signings could join the good halves
+    // into one valid transaction with a huge fee. So when two or more such coins are
+    // signed with keys on this page, their previous transactions are compared too.
+    // Above 50 transactions that would take too long: Create asks instead.
+    const CROSS_CHECK_MAX_TXS = 50;
+    function amountsAtRisk(utxos) {
+      const signedHere = utxos.filter(u => u.wif &&
+        (/^0014[0-9a-f]{40}$/i.test(u.scriptPubKey) || isP2shScript(u.scriptPubKey.toLowerCase())));
+      return new Set(signedHere.length >= 2 ? signedHere.map(u => u.txid) : []);
+    }
+
+    function crossCheckedTxids(utxos) {
+      const txids = amountsAtRisk(utxos);
+      return txids.size <= CROSS_CHECK_MAX_TXS ? txids : new Set();
+    }
+
+    function usesMempoolSpace() {
+      return getMempoolBaseUrl().startsWith('https://mempool.space/');
+    }
+
+    // The coins above whose amounts were not compared, or null when there is nothing
+    // to ask: `skipped` were not looked up, because there are too many transactions,
+    // `failed` were. Your own node may simply lack txindex, so there Create goes on.
+    function uncheckedAmounts(utxos) {
+      if (window.__OFFLINE_BUILD__ || !usesMempoolSpace()) return null;
+      const atRisk = amountsAtRisk(utxos);
+      const rows = document.querySelectorAll('#utxoContainer [data-utxo]');
+      const lookedUp = new Set(lookedUpTxids(utxos, rows));
+      const skipped = [], failed = [];
+      utxos.forEach((u, i) => {
+        if (!atRisk.has(u.txid) || rawTxCache.has(u.txid)) return;
+        (lookedUp.has(u.txid) ? failed : skipped).push(`Input #${i + 1}`);
       });
-      const promises = Array.from(txids).map(txid => fetchRawTx(txid));
-      await Promise.allSettled(promises);
+      return skipped.length || failed.length ? { skipped, failed } : null;
+    }
+
+    // The one question Create asks about coins whose previous transactions it does
+    // not have, or null: legacy coins that go into the PSBT without (see
+    // coinsMissingPrevTx()), and amounts that were not compared.
+    function prevTxQuestion(utxos) {
+      const legacy = coinsMissingPrevTx(utxos);
+      const unchecked = uncheckedAmounts(utxos);
+      if (!legacy.length && !unchecked) return null;
+      const said = [];
+      if (legacy.length) {
+        const one = legacy.length === 1;
+        said.push(`${countLegacy(legacy)} would go into the PSBT without ${one ? 'its previous transaction' : 'their previous transactions'}, ` +
+          `which ${window.__OFFLINE_BUILD__ ? 'this offline build cannot look up' : 'could not be fetched'}: ${shortList(legacy.map(u => u.name))}.`,
+        'Bitcoin Core can still sign this file, because it looks the transactions up itself. ' +
+          `A hardware wallet or Sparrow will refuse it.${nestedHint(legacy)}`);
+        if (!unchecked) said.push(`The ${one ? 'amount of this coin' : 'amounts of these coins'} could not be checked.`);
+      }
+      const skipped = unchecked ? unchecked.skipped : [], failed = unchecked ? unchecked.failed : [];
+      if (skipped.length) {
+        const one = skipped.length === 1;
+        said.push(`The ${one ? 'amount of this coin was' : 'amounts of these coins were'} not double-checked, because this sweep has ` +
+          `too many coins to check (they come from more than ${CROSS_CHECK_MAX_TXS} transactions): ${shortList(skipped)}.`);
+      }
+      if (failed.length) {
+        const one = failed.length === 1;
+        said.push(`The ${one ? 'amount of this coin' : 'amounts of these coins'} could not be double-checked, because mempool.space ` +
+          `did not send ${one ? 'its transaction' : 'their transactions'}: ${shortList(failed)}.`);
+      }
+      said.push('If an amount is wrong, the miner fee could be much higher than shown.');
+      const fewer = 'sweep fewer coins at a time, so that Dustpan can check them';
+      const safer = window.__OFFLINE_BUILD__ ? 'create the PSBT with the online page'
+        : !skipped.length ? 'try again in a moment'
+        : legacy.length || failed.length ? `${fewer}, and try the others again in a moment` : fewer;
+      said.push(`Press Cancel and ${safer} (safer), or OK to continue anyway.` +
+        (window.__OFFLINE_BUILD__ || usesMempoolSpace() ? '' : ' If it keeps failing, your node needs txindex=1.'));
+      return said.join('\n\n');
+    }
+
+    function shortList(names) {
+      return names.slice(0, 3).join(', ') + (names.length > 3 ? ` and ${(names.length - 3).toLocaleString('en-US')} more` : '');
+    }
+
+    // Create's lookup of previous transactions, only for the coins that need it:
+    //  - any script but native SegWit and Taproot: the signer needs it (nested
+    //    SegWit can do without, but a device then trusts the amount);
+    //  - rows the user can type, which checkPrevoutsAgree() compares with it.
+    // A looked-up native SegWit or Taproot row has a script made from its address,
+    // and its signature covers the amount, so a wrong one makes an invalid
+    // transaction. But P2WPKH signs only its own amount, so several such coins
+    // signed here are looked up too: see crossCheckedTxids().
+    function lookedUpTxids(utxos, rows) {
+      const crossChecked = crossCheckedTxids(utxos);
+      return utxos.filter((u, i) =>
+        isEditableRow(rows[i]) || !isWitnessScript(u.scriptPubKey) || crossChecked.has(u.txid)).map(u => u.txid);
+    }
+
+    async function fetchAllNonWitnessUtxos(onProgress = () => {}) {
+      const session = pageSession;
+      const asked = new Set();
+      for (;;) {  // again for rows added during the wait
+        const rows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
+        const inputs = gatherInputs();
+        const coins = lookedUpTxids(inputs, rows);
+        const missing = coins.filter(txid => txid.length === 64 && !rawTxCache.has(txid) && !asked.has(txid));
+        if (!missing.length) return;
+        missing.forEach(txid => asked.add(txid));
+        let checked = coins.length - missing.length, stalled = false;
+        const report = () => onProgress(checked, coins.length, stalled);
+        report();
+        await fetchPrevTxs(missing, () => pageSession !== session, {
+          onDone: (txid) => {
+            checked += missing.filter(t => t === txid).length;
+            report();
+          },
+          onStall: (now) => { stalled = now; report(); },
+        });
+        if (pageSession !== session) return;
+      }
     }
 
     function getSelectedNetwork() {
@@ -790,6 +1029,16 @@
       "  (b) Self-host these static files on the same origin as your backend " +
       "(same-origin is always allowed).";
 
+    // An https page and an http node on this computer: the browser itself may refuse,
+    // or hold the request until the user allows it.
+    function localNodeHint(base) {
+      const u = new URL(base);
+      if (location.protocol !== 'https:' || u.protocol !== 'http:' || !/^(localhost|127\.0\.0\.1)$/.test(u.hostname)) return '';
+      return 'Could not reach your node. Check that it is running.\n' +
+        'Chrome: allow access to the local network when it asks, then try again.\n' +
+        'Safari: not possible from an https:// page; run Dustpan from your own computer.';
+    }
+
     // Accepts only: same-origin ('self'), https://mempool.space (any path),
     // or localhost/127.0.0.1 on any port with http or https -- exactly what
     // the CSP connect-src directive allows. Anything else is rejected here
@@ -827,10 +1076,15 @@
         return { height };
       } catch (e) {
         if (e instanceof TypeError) {
+          // An allowed local address: the node is down or the address is wrong.
+          if (/^(localhost|127\.0\.0\.1)$/.test(new URL(base, location.href).hostname)) {
+            return { error: localNodeHint(base) ||
+              'Could not reach your node. Check that it is running and that the address and port are right.' };
+          }
           return { error: `Request blocked before it left the page. ${BACKEND_BLOCKED_EXPLANATION}` };
         }
         if (e.name === 'TimeoutError' || e.name === 'AbortError') {
-          return { error: 'Backend did not respond within 10 seconds.' };
+          return { error: localNodeHint(base) || 'Backend did not respond within 10 seconds.' };
         }
         return { error: `Could not reach backend: ${e.message || e}` };
       }
@@ -848,13 +1102,19 @@
     // Loads the saved override (if any) for the currently selected network
     // into the input -- called at init and on every network switch.
     function loadBackendForNetwork() {
+      backendAttempt++;
       const net = document.getElementById('network').value;
       document.getElementById('backendUrl').value = getBackendOverride(net) || '';
       document.getElementById('backendStatus').textContent = '';
       updateBackendSummary();
     }
 
+    // Bumped by everything that sets the Backend box. A probe that answers after
+    // that belongs to another network or address and must not say or save anything.
+    let backendAttempt = 0;
+
     async function applyBackendOverride() {
+      const attempt = ++backendAttempt;
       const net = document.getElementById('network').value;
       const input = document.getElementById('backendUrl');
       const statusEl = document.getElementById('backendStatus');
@@ -872,7 +1132,15 @@
 
       statusEl.textContent = 'Checking backend...';
       const probe = await probeBackendUrl(validated.url);
-      if (probe.error) { statusEl.textContent = `Not saved -- ${probe.error}`; return; }
+      if (attempt !== backendAttempt) return;
+      if (probe.error) {
+        const notSaved = document.createElement('span');
+        notSaved.className = 'not-saved';
+        notSaved.textContent = 'Not saved.';
+        statusEl.textContent = '';
+        statusEl.append(notSaved, `\n${probe.error}`);
+        return;
+      }
 
       setBackendOverride(net, validated.url);
       input.value = validated.url;
@@ -882,6 +1150,7 @@
     }
 
     function resetBackendOverride() {
+      backendAttempt++;
       const net = document.getElementById('network').value;
       setBackendOverride(net, null);
       document.getElementById('backendUrl').value = '';
@@ -1090,14 +1359,14 @@
         }
         added = true;
 
-        statusEl.textContent = `Added ${utxos.length} UTXO(s). Fetching full transactions...` + skipNote;
+        // A head start for Create, which retries what fails here.
+        if (!isWitnessScript(scriptPubKey)) {
+          statusEl.textContent = `Added ${utxos.length} UTXO(s). Fetching full transactions...` + skipNote;
+          await fetchPrevTxs(utxos.map(u => u.txid), lookup.stale, { retries: 0 });
+          if (lookup.stale()) return;  // the rows added above are already gone
+        }
 
-        // Fetch raw txs for nonWitnessUtxo
-        const txids = new Set(utxos.map(u => u.txid));
-        await Promise.allSettled(Array.from(txids).map(txid => fetchRawTx(txid)));
-        if (lookup.stale()) return;  // the rows added above are already gone
-
-        statusEl.textContent = `Added ${utxos.length} UTXO(s) with full transaction data.` + skipNote;
+        statusEl.textContent = `Added ${utxos.length} UTXO(s).` + skipNote;
         clearFetchInputIfStill(address);
         updateFeeCalc();
         updateOutputPercentages();
@@ -1107,7 +1376,7 @@
           if (!added) lookup.cancelled(LOOKUP_CANCELLED);
           return;
         }
-        statusEl.textContent = 'Error: ' + err.message;
+        statusEl.textContent = `Error: ${err.message}${err.tooMany ? '.' : ''}`;
       }
     }
 
@@ -1271,6 +1540,7 @@
       if (!hd.busy) {
         go.textContent = `Import ${n} address${n === 1 ? '' : 'es'}`;
         go.disabled = n === 0;
+        go.classList.toggle('nothing-selected', n === 0);
       }
     }
 
@@ -1291,7 +1561,7 @@
         } catch (err) {
           // A timed-out node scan already took minutes; do not repeat it unasked.
           const slowScan = serverConnectMode && err.name === 'TimeoutError';
-          if (err.malformed || slowScan || attempt >= HD_RETRIES) throw err;
+          if (err.malformed || err.tooMany || slowScan || attempt >= HD_RETRIES) throw err;
           await new Promise(r => setTimeout(r, HD_RETRY_DELAY));
         }
       }
@@ -1403,7 +1673,7 @@
             const e = batch[j];
             const path = `${e.chain}/${e.index}`;
             if (r.status === 'rejected') {
-              failed.push({ path, reason: r.reason.message });
+              failed.push({ path, reason: r.reason.message, tooMany: !!r.reason.tooMany });
               return;
             }
             const keys = r.value.map(u => `${u.txid}:${u.vout}`);
@@ -1420,9 +1690,9 @@
         }
         // Previous transactions, before any row is added: this is the last
         // await, so an import is either cancelled whole or added whole.
-        if (!stopped()) {
-          const txids = new Set(found.flatMap(f => f.utxos.map(u => u.txid)));
-          await Promise.allSettled(Array.from(txids).map(txid => fetchRawTx(txid)));
+        // Only nested SegWit uses them, and Create retries what fails here.
+        if (!stopped() && hd.type === 'p2sh-p2wpkh') {
+          await fetchPrevTxs(found.flatMap(f => f.utxos.map(u => u.txid)), stopped, { retries: 0 });
         }
         // Rows are labelled from `hd` (key, type, path) and the selected
         // network. If either changed during the lookups, these results belong
@@ -1479,9 +1749,11 @@
           ? ` No UTXOs on: ${empty.slice(0, 8).join(', ')}${empty.length > 8 ? ` +${empty.length - 8} more` : ''}.`
           : '';
         const skipNote = skippedUtxoNote(skipped);
+        // Asking again cannot help an address with too many coins.
+        const retry = failed.filter(f => !f.tooMany).map(f => f.path);
         const failNote = failed.length
           ? `⚠ Could not check: ${failed.map(f => `${f.path} (${f.reason})`).join(', ')}. ` +
-            'These may hold funds. Press Import to retry them. '
+            (retry.length ? `These may hold funds. Press Import to retry ${retry.length === failed.length ? 'them' : shortList(retry)}. ` : '')
           : '';
         if (totalUtxoCount === 0) {
           let summary;
@@ -1560,7 +1832,6 @@
       statusEl.textContent = 'Fetching UTXOs from WIF...';
 
       const lookup = beginLookup();
-      let added = false;
       try {
         // Look up and validate BOTH address types before adding anything.
         const results = [];
@@ -1577,7 +1848,9 @@
             }
             results.push({ addr, type, utxos });
           } catch (e) {
-            throw new Error(`${type} lookup failed: ${e.message}. Nothing was added.`);
+            const kind = type === 'P2TR' ? 'Taproot' : 'Native SegWit';
+            throw Object.assign(new Error(`Could not look up this key's ${kind} address: ${e.message}. Nothing was added.`),
+              { wholeSentence: true });
           }
         }
 
@@ -1593,7 +1866,6 @@
 
         let totalUtxoCount = 0;
         let totalSatsFound = 0;
-        const allTxids = new Set();
 
         for (const { addr, type, utxos } of results) {
           if (utxos.length > 0) {
@@ -1614,7 +1886,6 @@
 
             for (const utxo of utxos) {
               addFetchedInput(utxo.txid, utxo.vout, utxo.value, scriptPubKey, addr, null, wif);
-              allTxids.add(utxo.txid);
               totalUtxoCount++;
               totalSatsFound += utxo.value;
             }
@@ -1626,22 +1897,14 @@
           return;
         }
 
-        added = true;
-        statusEl.textContent = `Found ${totalUtxoCount} UTXO(s). Fetching full transactions...` + skipNote;
-        await Promise.allSettled(Array.from(allTxids).map(txid => fetchRawTx(txid)));
-        if (lookup.stale()) return;  // the rows added above are already gone
-
         const totalBtc = (totalSatsFound / 1e8).toFixed(8).replace(/\.?0+$/, '');
         statusEl.textContent = `Added ${totalUtxoCount} UTXO(s) (${totalBtc} BTC) from WIF.` + skipNote;
         updateFeeCalc();
         updateOutputPercentages();
         updateStepLayout();
       } catch (err) {
-        if (lookup.stale()) {
-          if (!added) lookup.cancelled(LOOKUP_CANCELLED);
-          return;
-        }
-        statusEl.textContent = 'Error: ' + err.message;
+        if (lookup.stale()) return lookup.cancelled(LOOKUP_CANCELLED);
+        statusEl.textContent = err.wholeSentence ? err.message : 'Error: ' + err.message;
       }
     }
 
@@ -1912,6 +2175,7 @@
         document.getElementById(c).classList.add('hidden');
       });
       document.getElementById(id).classList.remove('hidden');
+      if (id === 'cardBroadcast' && finalTxHex) finalTransactionShown();
     }
 
     function updateStepLayout() {
@@ -1936,23 +2200,120 @@
       const combineSection = document.getElementById('combineSection');
       const broadcastSection = document.getElementById('broadcastSection');
       if (wifMode) {
+        const wasHidden = broadcastSection.style.display === 'none';
         combineSection.style.display = 'none';
         broadcastSection.style.display = '';
+        // Only then: this runs on every change of the rows.
+        if (wasHidden && finalTxHex) finalTransactionShown();
       } else {
         combineSection.style.display = '';
         broadcastSection.style.display = 'none';
       }
 
-      // Update Create button text
-      const createBtn = document.getElementById('createPsbt');
-      createBtn.textContent = wifMode ? 'Create, Sign & Finalize' : 'Create PSBT';
+      // Update the buttons' text
+      updateCreateButton();
+      updateCombineButton();
 
       // Reset to step 1
       setStep(1);
     }
 
+    // Shown under the clicked button while more coins than LONG_SIGNING_COINS are
+    // signed, because signing freezes the page.
+    function showBusyNote(id, signing) {
+      document.getElementById(id).textContent = signing > LONG_SIGNING_COINS
+        ? 'The page does not respond while it signs. Leave this tab open.' : '';
+    }
+
+    // One Create at a time; while it looks coins up, the button shows how far it is.
+    function updateCreateButton() {
+      const running = creating && creating.session === pageSession ? creating : null;
+      const button = document.getElementById('createPsbt');
+      button.disabled = !!running;
+      button.textContent = (running && running.progress) ||
+        (allUtxosHaveWif() ? 'Create, Sign & Finalize' : 'Create PSBT');
+      showBusyNote('createBusy', running && running.signing);
+    }
+
+    function updateCombineButton() {
+      const running = combining && combining.session === pageSession ? combining : null;
+      const button = document.getElementById('combinePsbt');
+      button.disabled = !!running;
+      button.textContent = running ? running.progress : 'Combine & Finalize';
+      showBusyNote('combineBusy', running && running.signing);
+    }
+
+    // For a short label: a backend other than mempool.space is this computer or
+    // this page's own server.
+    function serverName() {
+      return new URL(getMempoolBaseUrl(), location.href).hostname === 'mempool.space' ? 'mempool.space' : 'Your node';
+    }
+
+    // Signing freezes the page: 1,468 coins took 68 s. With more coins than this
+    // the clicked button says so first.
+    const BUSY_LABEL_COINS = 50;
+    const LONG_SIGNING_COINS = 200;  // above this: a rough time, and showBusyNote()
+
+    function signingLabel(coins) {
+      const label = `Signing ${coins.toLocaleString('en-US')} coin${coins === 1 ? '' : 's'}`;
+      if (coins <= LONG_SIGNING_COINS) return `${label}…`;
+      const seconds = coins * 0.046;  // measured on a Mac; a phone may be slower
+      const time = seconds < 20 ? 'about 10 seconds' : seconds < 45 ? 'about 30 seconds'
+        : seconds <= 75 ? 'about a minute' : 'over a minute';
+      return `${label}, ${time}…`;
+    }
+
+    // Resolves once the browser has painted, or after 200 ms: a tab that gets
+    // hidden paints no frames. The page can change meanwhile, so call this before
+    // the form is read and compare pageSession after it.
+    function afterPaint() {
+      if (document.hidden) return Promise.resolve();
+      return new Promise(resolve => {
+        setTimeout(resolve, 200);
+        requestAnimationFrame(() => setTimeout(resolve, 0));  // the callback itself runs before the paint
+      });
+    }
+
+    // The second click of a double-click, or one made while the page was frozen, can
+    // land on a Broadcast button that was not there when it was aimed. So the button
+    // is disabled until the final transaction has been on the screen this long.
+    const LOOK_FIRST_MS = 700;
+
+    // Call it where a final transaction is put on the page. Does not wait.
+    function finalTransactionShown() {
+      const mine = finalShown = { from: Infinity };
+      updateBroadcastButton();
+      afterPaint().then(() => setTimeout(() => {
+        mine.from = performance.now();  // the real time: a busy page fires timers late
+        updateBroadcastButton();        // stays disabled if a newer one is shown by now
+      }, LOOK_FIRST_MS));
+    }
+
+    // In a hidden tab the time runs out unseen, so it starts again when the tab is shown.
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && finalTxHex) finalTransactionShown();
+    });
+
+    // The only place that sets the Broadcast button's text and whether it can be used.
+    function updateBroadcastButton() {
+      const button = document.getElementById('broadcastTx');
+      const sending = sends.has(finalTxHex);
+      button.disabled = sending || performance.now() < finalShown.from;
+      button.textContent = sending ? 'Broadcasting…' : broadcastLabel();
+    }
+
+    // Behind the disabled button: an event can still be delivered late.
+    function clickedTooEarly(event) {
+      const now = performance.now();
+      if (now < finalShown.from) return true;
+      // Queued clicks arrive at once when the page is free again. A minute later an
+      // early time can only be a wrong clock, which must not block the button for good.
+      const made = event ? event.timeStamp : 0;
+      return made > 0 && made < finalShown.from && now - finalShown.from < 60000;
+    }
+
     function resetAll() {
-      pageSession++;  // running lookups must not add rows to the new page
+      endPageSession();  // running lookups must not add rows to the new page
       // Drop the keys while the rows can still be found, then the rows
       const utxoContainer = document.getElementById('utxoContainer');
       utxoContainer.querySelectorAll('[data-utxo]').forEach(clearRowWif);
@@ -1969,18 +2330,15 @@
       document.getElementById('fetchStatus').textContent = '';
       // Clear PSBT state
       lastPsbt = null;
-      finalPsbt = null;
-      finalTxHex = null;
+      dropFinalTransaction();
       clearIntent();
       clearHdOrigins();
       hidePsbtResult();
-      document.getElementById('wifSignResult').style.display = 'none';
+      document.getElementById('psbtHex').textContent = '';
       // Clear accumulator and list
       psbtAccumulator.length = 0;
       renderPsbtList();
       // Clear results
-      renderTxPreview('finalTxPreview', null);
-      document.getElementById('combinedResult').innerText = '';
       document.getElementById('broadcastResult').innerText = '';
       // Reset fee rate and re-fetch defaults (auto-selects slow)
       document.getElementById('feeRate').value = '';
@@ -2556,43 +2914,78 @@
     function scriptSizes(scriptHex) {
       const known = SCRIPT_SIZES.find(([re]) => re.test(scriptHex));
       const [, dustLimit, inputVsize] = known || OTHER_SCRIPT;
-      // Bitcoin Core's rule for a witness script the table lacks: a version
-      // (0 to 16), then one push of the remaining 2 to 40 bytes.
-      const bytes = scriptHex.length / 2;
-      if (!known && /^(00|5[1-9a-f]|60)([0-9a-f]{2})+$/i.test(scriptHex) &&
-          bytes >= 4 && bytes <= 42 && parseInt(scriptHex.slice(2, 4), 16) === bytes - 2) {
-        return { dustLimit: 3 * (bytes + 76), inputVsize };
-      }
+      // Bitcoin Core's rule for a witness script the table lacks.
+      if (!known && isWitnessScript(scriptHex)) return { dustLimit: 3 * (scriptHex.length / 2 + 76), inputVsize };
       return { dustLimit, inputVsize };
     }
 
     // 8 bytes of amount, 1 of script length, then the script. 31 (P2WPKH) while
     // the address is empty or invalid.
     function outputVsize(address) {
-      try { return 9 + bitcoin.address.toOutputScript(address, getSelectedNetwork()).length; }
-      catch { return 31; }
+      if (!address) return 31;
+      // Decoding is slow, and every added row sizes all the others again.
+      const key = `${document.getElementById('network').value}|${address}`;
+      if (!outputVsizes.has(key)) {
+        // Only valid addresses are kept: anything else could be a mispasted key.
+        try {
+          outputVsizes.set(key, 9 + bitcoin.address.toOutputScript(address, getSelectedNetwork()).length);
+        } catch { return 31; }
+      }
+      return outputVsizes.get(key);
     }
 
-    // Size in vB of the transaction the form describes, by script type, with
-    // the longest signatures. The page's fee, Wipe and Create's questions all
-    // use this one number.
-    function estimateVsize() {
-      const rows = Array.from(document.querySelectorAll('[data-utxo]'));
+    // Size in vB of each coin on the page as an input, by script type, with the
+    // longest signature.
+    function coinVsizes() {
+      const rows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
       const scripts = rows.map(row => row.querySelectorAll('input')[3].value.trim());
+      const isLegacy = script => /^76a914/i.test(script);
+      const mixed = !scripts.every(isLegacy);
+      return rows.map((row, i) => {
+        if (!scripts[i]) return 68;
+        const { inputVsize } = scriptSizes(scripts[i]);
+        if (!isLegacy(scripts[i])) return inputVsize;
+        // Next to a SegWit input, a P2PKH input carries an empty witness: 1/4 vB.
+        // An uncompressed key (its WIF has 51 characters, not 52) is 32 bytes longer.
+        return inputVsize + (mixed ? 0.25 : 0) + (getRowWif(row).length === 51 ? 32 : 0);
+      });
+    }
+
+    // Size in vB of the transaction the form describes. The page's fee, Wipe and
+    // Create's questions all use this one number.
+    function estimateVsize(coins = coinVsizes()) {
       const addresses = Array.from(document.querySelectorAll('#outputContainer [data-output] .output-address'))
         .map(input => input.value.trim());
       const nOut = Math.max(1, addresses.length) + getTipOutputCount();
       let vsize = 10.5 + 31 * (nOut - addresses.length);  // the tip is P2WPKH
       // Above 252, a count of inputs or outputs takes 3 bytes instead of 1.
-      vsize += (scripts.length > 252 ? 2 : 0) + (nOut > 252 ? 2 : 0);
-      for (const script of scripts) vsize += script ? scriptSizes(script).inputVsize : 68;
+      vsize += (coins.length > 252 ? 2 : 0) + (nOut > 252 ? 2 : 0);
+      for (const size of coins) vsize += size;
       for (const address of addresses) vsize += outputVsize(address);
-      // Next to a SegWit input, a P2PKH input carries an empty witness: 1/4 vB.
-      const legacy = rows.filter((row, i) => /^76a914/i.test(scripts[i]));
-      if (legacy.length < rows.length) vsize += legacy.length / 4;
-      // An uncompressed key (its WIF has 51 characters, not 52) is 32 bytes longer.
-      vsize += 32 * legacy.filter(row => (getRowWif(row) || '').length === 51).length;
       return Math.ceil(vsize);
+    }
+
+    // Nodes do not relay a larger transaction (400,000 weight units), so Create
+    // refuses it before it looks anything up, builds or signs.
+    const MAX_RELAY_VSIZE = 100000;
+    function overRelaySize() {
+      const coins = coinVsizes();
+      const vsize = estimateVsize(coins);
+      if (vsize <= MAX_RELAY_VSIZE) return null;
+      // Smallest coins first: then removing this many is enough whichever they are.
+      const smallest = [...coins].sort((a, b) => a - b);
+      let remove = 0;
+      for (let excess = vsize - MAX_RELAY_VSIZE; excess > 0 && remove < smallest.length; remove++) excess -= smallest[remove];
+      return { coins, vsize, remove, outputsAlone: remove >= smallest.length };
+    }
+    function tooLargeProblem() {
+      const over = overRelaySize();
+      if (!over) return null;
+      const { coins, vsize, remove, outputsAlone } = over;
+      const n = x => x.toLocaleString('en-US');
+      const size = `The transaction would be about ${n(vsize)} vB. Nodes do not relay more than ${n(MAX_RELAY_VSIZE)} vB.`;
+      if (outputsAlone) return `Pay some of the outputs in a second transaction. The outputs alone are too many.\n\n${size}`;
+      return `Remove about ${n(remove)} of the ${n(coins.length)} coins, and sweep those in a second transaction.\n\n${size}`;
     }
 
     // 0 for an invalid address: createPsbtFromInputs() reports that one.
@@ -2982,14 +3375,8 @@
     function checkPsbtFinalizedInputs(psbt) {
       const bad = [];
       psbt.data.inputs.forEach((inp, i) => {
-        let spk = '';
-        if (inp.witnessUtxo) spk = Buffer.from(inp.witnessUtxo.script).toString('hex');
-        else if (inp.nonWitnessUtxo) {
-          try {
-            const prev = bitcoin.Transaction.fromBuffer(Buffer.from(inp.nonWitnessUtxo));
-            spk = Buffer.from(prev.outs[psbt.txInputs[i].index].script).toString('hex');
-          } catch (e) { /* unknown */ }
-        }
+        const prevout = nonWitnessPrevout(psbt, i) || inp.witnessUtxo;
+        const spk = prevout ? Buffer.from(prevout.script).toString('hex') : '';
         if (!isWitnessProgramScript(spk)) return;
         if (inp.finalScriptSig && inp.finalScriptSig.length > 0) {
           const txid = Buffer.from(psbt.txInputs[i].hash).reverse().toString('hex');
@@ -3227,6 +3614,19 @@
       return derItems(stack);
     }
 
+    // The output a PSBT input spends according to the previous transaction in the
+    // PSBT; null without one, or when it is unreadable or another transaction.
+    // This is the only place a P2PKH input has its amount and script.
+    function nonWitnessPrevout(psbt, index) {
+      const { nonWitnessUtxo } = psbt.data.inputs[index];
+      if (!nonWitnessUtxo) return null;
+      const txIn = psbt.txInputs[index];
+      try {
+        const prev = bitcoin.Transaction.fromBuffer(Buffer.from(nonWitnessUtxo));
+        return Buffer.compare(Buffer.from(prev.getHash()), Buffer.from(txIn.hash)) === 0 ? prev.outs[txIn.index] || null : null;
+      } catch (e) { return null; }
+    }
+
     // Prevout script hex per outpoint: a PSBT's own UTXO data, overridden by
     // the page's rows.
     function prevoutScripts(psbt) {
@@ -3235,14 +3635,8 @@
         psbt.data.inputs.forEach((inp, i) => {
           const txIn = psbt.txInputs[i];
           const txid = Buffer.from(txIn.hash).reverse().toString('hex');
-          let script = inp.witnessUtxo ? inp.witnessUtxo.script : null;
-          if (inp.nonWitnessUtxo) {
-            try {
-              const prev = bitcoin.Transaction.fromBuffer(Buffer.from(inp.nonWitnessUtxo));
-              if (prev.getId() === txid && prev.outs[txIn.index]) script = prev.outs[txIn.index].script;
-            } catch (e) { /* unreadable: keep witnessUtxo */ }
-          }
-          if (script) map.set(`${txid}:${txIn.index}`, Buffer.from(script).toString('hex'));
+          const prevout = nonWitnessPrevout(psbt, i) || inp.witnessUtxo;
+          if (prevout) map.set(`${txid}:${txIn.index}`, Buffer.from(prevout.script).toString('hex'));
         });
       }
       rowScriptsByOutpoint().forEach((spk, outpoint) => map.set(outpoint, spk));
@@ -3386,7 +3780,8 @@
     function signInputWithWif(psbt, index, wif, network) {
       const kp = ECPair.fromWIF(wif, network);
       const input = psbt.data.inputs[index];
-      const spk = input && input.witnessUtxo ? Buffer.from(input.witnessUtxo.script).toString('hex') : '';
+      const prevout = input && (input.witnessUtxo || nonWitnessPrevout(psbt, index));
+      const spk = prevout ? Buffer.from(prevout.script).toString('hex') : '';
 
       // Decide taproot the way bitcoinjs does: from the prevout script when
       // we have it, else from the taproot-only fields. A third-party PSBT
@@ -3471,18 +3866,18 @@
           hash:      u.txid,
           index:     u.vout,
           sequence:  0xfffffffd,               // RBF
-          witnessUtxo: {
-            script: hexToBytes(u.scriptPubKey),
-            value:  BigInt(u.value),
-          },
         };
+        // Built for every row: throws on a script or amount that is no such thing.
+        const witnessUtxo = { script: hexToBytes(u.scriptPubKey), value: BigInt(u.value) };
 
-        // Add nonWitnessUtxo if cached — but only for non-native-segwit inputs.
-        // Native segwit (P2WPKH 0014, P2TR 5120, P2WSH 0020) needs only witnessUtxo.
-        // Including nonWitnessUtxo on segwit inputs can cause some HW wallets
-        // (e.g. Coldcard Q) to incorrectly sign as legacy P2PKH.
+        // Native SegWit and Taproot carry only witnessUtxo: a previous transaction
+        // there can make some HW wallets (e.g. Coldcard Q) sign as legacy P2PKH.
+        // P2SH may be nested SegWit and carries both. Anything else (P2PKH) carries
+        // only its previous transaction: BIP 174 keeps witnessUtxo for witness
+        // inputs, and Sparrow refuses the whole PSBT otherwise.
         const spk = u.scriptPubKey.toLowerCase();
-        const isNativeSegwit = spk.startsWith('0014') || spk.startsWith('5120') || spk.startsWith('0020');
+        const isNativeSegwit = isWitnessScript(spk);
+        if (isNativeSegwit || isP2shScript(spk)) inputData.witnessUtxo = witnessUtxo;
         const rawHex = rawTxCache.get(u.txid);
         if (rawHex && !isNativeSegwit) {
           inputData.nonWitnessUtxo = Buffer.from(rawHex, 'hex');
@@ -3693,7 +4088,7 @@
     function formatIntentOuts(outs) {
       return outs.map((o, i) => {
         const btc = (o.value / 1e8).toFixed(8).replace(/\.?0+$/, '');
-        return `  #${i}: ${o.address || o.scriptHex.slice(0, 20) + '…'} = ${o.value} sats (${btc} BTC)`;
+        return `  #${i + 1}: ${o.address || o.scriptHex.slice(0, 20) + '…'} = ${o.value} sats (${btc} BTC)`;
       }).join('\n');
     }
 
@@ -3742,7 +4137,7 @@
         if (got.outs[i].scriptHex !== want.outs[i].scriptHex || Number(got.outs[i].value) !== Number(want.outs[i].value)) {
           return {
             ok: false,
-            error: `Output #${i} does not match the transaction you created.\n\nIntended:\n${formatIntentOuts(want.outs)}\n\nGot:\n${formatIntentOuts(got.outs)}`,
+            error: `Output #${i + 1} does not match the transaction you created.\n\nIntended:\n${formatIntentOuts(want.outs)}\n\nGot:\n${formatIntentOuts(got.outs)}`,
           };
         }
       }
@@ -3757,6 +4152,63 @@
         const prev = bitcoin.Transaction.fromHex(rawTxCache.get(txid));
         return prev.getId() === txid ? prev.outs[vout] || null : undefined;
       } catch (e) { return undefined; }
+    }
+
+    // Coins no signer can sign without their previous transaction: neither SegWit
+    // nor nested SegWit with a known redeemScript. A Coldcard and Sparrow refuse the
+    // whole PSBT when one lacks it, so Create refuses first. Bitcoin Core is the
+    // exception: it adds the previous transactions of its own wallet. So with the
+    // software-signer box ticked, a coin without a key here is only asked about.
+    function coinsMissingPrevTx(utxos) {
+      const network = getSelectedNetwork();
+      return utxos.map((u, i) => ({ ...u, name: `Input #${i + 1}` })).filter(u =>
+        !isWitnessScript(u.scriptPubKey) && !cachedPrevout(u.txid, u.vout) &&
+        // A key of another coin has its own message, in createPsbtFromInputs().
+        !(u.pubkey && isSingleKeyScript(u.scriptPubKey) && !pubkeyMatchesScript(u.pubkey, u.scriptPubKey, network)) &&
+        !p2shP2wpkhRedeemScript(inputPubkey(u, network), u.scriptPubKey, network));
+    }
+
+    // What the addresses of these coins start with, or '' when that differs.
+    function addressStart(coins) {
+      const mainnet = getSelectedNetwork().pubKeyHash === 0;
+      if (coins.every(u => /^76a914[0-9a-f]{40}88ac$/i.test(u.scriptPubKey))) return mainnet ? '1' : 'm or n';
+      if (coins.every(u => isP2shScript(u.scriptPubKey.toLowerCase()))) return mainnet ? '3' : '2';
+      return '';
+    }
+
+    // "1 legacy coin (its address starts with 1)", "60 legacy coins (addresses starting with 1)".
+    // A P2SH coin here may be nested SegWit, so it is only called a coin.
+    function countLegacy(coins) {
+      const start = addressStart(coins);
+      const kind = coins.some(u => isP2shScript(u.scriptPubKey)) ? 'coin' : 'legacy coin';
+      if (coins.length === 1) return `1 ${kind}${start && ` (its address starts with ${start})`}`;
+      return `${coins.length.toLocaleString('en-US')} ${kind}s${start && ` (addresses starting with ${start})`}`;
+    }
+
+    // Both ways give the row a public key, from which its redeemScript follows. A WIF
+    // in the fetch field would not do: that looks up SegWit and Taproot addresses only.
+    function nestedHint(coins) {
+      const nested = coins.filter(u => isP2shScript(u.scriptPubKey));
+      if (!nested.length) return '';
+      const start = addressStart(nested);
+      return `\n\nA nested SegWit coin (its address starts with ${start}) does not need its previous transaction if you enter ` +
+        `its private key (WIF) in its row, or add it with the wallet's ${start === '3' ? 'ypub' : 'upub'} instead of its address.`;
+    }
+
+    function missingPrevTxProblem(utxos) {
+      const softwareSigner = document.getElementById('softwareSignerOverride').checked;
+      const missing = coinsMissingPrevTx(utxos).filter(u => u.wif || !softwareSigner);
+      if (!missing.length) return null;
+      const one = missing.length === 1;
+      const names = shortList(missing.map(u => u.name));
+      const what = `${countLegacy(missing)} cannot be signed without ${one ? 'its previous transaction' : 'their previous transactions'}`;
+      if (window.__OFFLINE_BUILD__) {
+        return `${what}, which this offline build cannot look up: ${names}.\n\n` +
+          `Nothing was created. Create the PSBT with the online page, then sign it here.${nestedHint(missing)}`;
+      }
+      return `${what}, and ${one ? 'that' : 'those'} could not be fetched: ${names}.\n\n` +
+        `Nothing was created. Try again in a moment. If it keeps failing, ${!usesMempoolSpace() ? 'your node needs txindex=1'
+          : one ? 'remove this coin and sweep it later' : 'remove these coins and sweep them later'}.${nestedHint(missing)}`;
     }
 
     // Every amount and script known for one coin must agree: the page's rows,
@@ -3789,14 +4241,8 @@
           const addOut = (from, o) =>
             add(outpoint, from, BigInt(o.value), Buffer.from(o.script).toString('hex'));
           if (inp.witnessUtxo) addOut('the PSBT (witnessUtxo)', inp.witnessUtxo);
-          if (inp.nonWitnessUtxo) {
-            let out = null;
-            try {
-              const prev = bitcoin.Transaction.fromBuffer(Buffer.from(inp.nonWitnessUtxo));
-              if (prev.getId() === txid) out = prev.outs[txIn.index];
-            } catch (e) { /* unreadable: nothing known from it */ }
-            if (out) addOut('the previous transaction in the PSBT', out);
-          }
+          const out = nonWitnessPrevout(psbt, i);
+          if (out) addOut('the previous transaction in the PSBT', out);
         });
       }
       const lines = [];
@@ -3832,13 +4278,8 @@
         const inp = psbt.data.inputs[i];
         const txid = Buffer.from(txIn.hash).reverse().toString('hex');
         const outpoint = `${txid}:${txIn.index}`;
-        let value;
-        if (inp.nonWitnessUtxo) {
-          try {
-            const prev = bitcoin.Transaction.fromBuffer(Buffer.from(inp.nonWitnessUtxo));
-            if (prev.getId() === txid) value = Number(prev.outs[txIn.index].value);
-          } catch (e) { /* unreadable: next source */ }
-        }
+        const out = nonWitnessPrevout(psbt, i);
+        let value = out ? Number(out.value) : undefined;
         if (value === undefined && rows.get(outpoint) >= 0) value = rows.get(outpoint);
         if (value === undefined && inp.witnessUtxo) {
           value = Number(inp.witnessUtxo.value);
@@ -3981,6 +4422,7 @@
     function renderTxPreview(containerId, hex) {
       const box = document.getElementById(containerId);
       if (!box) return;
+      if (containerId === 'finalTxPreview') hideFinalTxQr();  // it showed the earlier transaction
       if (!hex) { box.style.display = 'none'; box.innerHTML = ''; return; }
       // A new final transaction: a confirmed TXID belongs to the earlier one. Any
       // other message (rejected, outcome unknown) stays to be acted on. A preview
@@ -4044,16 +4486,32 @@
       });
     });
 
+    // The final transaction and everything on the page that shows it. What a
+    // broadcast answered stays: an unknown outcome still has to be acted on.
+    function dropFinalTransaction() {
+      finalPsbt = null;
+      finalTxHex = null;
+      renderTxPreview('finalTxPreview', null);  // hides its QR code too
+      document.getElementById('combinedResult').innerText = '';
+      document.getElementById('wifSignResult').style.display = 'none';
+      document.getElementById('wifSignedTxHex').textContent = '';
+      updateBroadcastButton();
+    }
+
+    function hideFinalTxQr() {
+      document.getElementById('finalTxQrDisplay').style.display = 'none';
+      if (window._finalQrInterval) { clearInterval(window._finalQrInterval); window._finalQrInterval = null; }
+      blankCanvas('finalTxQrCanvas');
+      document.getElementById('showFinalTxQr').textContent = 'Show QR Code';
+    }
+
     // A new PSBT after a confirmed broadcast: take the sent transaction off the
     // Broadcast card. Without its TXID it would look ready to broadcast; with it,
     // "Sent to the network" would seem to be about the new one. A transaction
     // that was rejected, or whose outcome is unknown, stays.
     function forgetSentTransaction() {
       if (!broadcastConfirmed()) return;
-      finalPsbt = null;
-      finalTxHex = null;
-      renderTxPreview('finalTxPreview', null);
-      document.getElementById('combinedResult').innerText = '';
+      dropFinalTransaction();
       document.getElementById('broadcastResult').innerText = '';
       document.getElementById('broadcastSection').style.display = 'none';  // until the next Combine
     }
@@ -4063,6 +4521,8 @@
       document.getElementById('psbtResult').style.display = 'none';
       document.getElementById('showQrPsbt').textContent = 'Show QR Code (Air-gap signing)';
       if (window._qrInterval) { clearInterval(window._qrInterval); window._qrInterval = null; }
+      document.getElementById('qrDisplay').style.display = 'none';
+      blankCanvas('psbtQrCanvas');
     }
 
     document.getElementById('downloadPsbt').onclick = () => {
@@ -4110,7 +4570,26 @@
       }
     };
 
+    // The largest PSBT a Coldcard Mk4 or Q takes (MAX_TXN_LEN_MK4 in its firmware).
+    const COLDCARD_MAX_PSBT = 2 * 1024 * 1024;
+
     document.getElementById('createPsbt').onclick = async () => {
+      if (creating && creating.session === pageSession) return;
+      const mine = creating = { session: pageSession, progress: '' };
+      updateCreateButton();
+      try {
+        await createTransaction((text, signing) => {
+          mine.progress = text;
+          mine.signing = signing;
+          updateCreateButton();
+        });
+      } finally {
+        if (creating === mine) creating = null;
+        updateCreateButton();
+      }
+    };
+
+    async function createTransaction(showProgress) {
       // After every await below: a reset or network switch since the click means
       // the form now belongs to a new page. Stop without a word; going on would
       // create, or even sign, a transaction nobody asked for.
@@ -4118,22 +4597,27 @@
       let kept = false;  // this click has replaced lastPsbt
       try {
         // Before the waits only to answer at once; the check after them decides.
-        const typo = inputRowsProblem();
+        const typo = inputRowsProblem() || tooLargeProblem();
         if (typo) return alert(typo);
-        // Both waits come before the form is read. Everything after them is
+        // All waits come before the form is read. Everything after them is
         // synchronous, so the form cannot change under a Create in progress.
-        // Attempt to fetch any missing raw transactions for nonWitnessUtxo.
-        // Offline build: no network to fetch from -- legacy (P2PKH/nested)
-        // inputs that need nonWitnessUtxo must already carry it (e.g. a PSBT
-        // built elsewhere and uploaded); native segwit inputs are unaffected.
+        // Offline build: no network to fetch from. missingPrevTxProblem() below
+        // refuses the coins that cannot do without.
         if (!window.__OFFLINE_BUILD__) {
-          await fetchAllNonWitnessUtxos().catch(() => {});
+          await fetchAllNonWitnessUtxos((checked, total, stalled) => showProgress(
+            stalled ? `${serverName()}: no answer, retrying…` : `Checking coins: ${checked.toLocaleString('en-US')} of ${total.toLocaleString('en-US')}`)).catch(() => {});
           if (pageSession !== session) return;
         }
         await refreshTipHeightIfStale();
         if (pageSession !== session) return;
+        const coins = document.querySelectorAll('#utxoContainer [data-utxo]').length;  // for the label only
+        if (coins > BUSY_LABEL_COINS) {
+          showProgress(allUtxosHaveWif() ? signingLabel(coins) : 'Creating…', allUtxosHaveWif() ? coins : 0);
+          await afterPaint();
+          if (pageSession !== session) return;
+        }
 
-        const inputsProblem = inputRowsProblem();
+        const inputsProblem = inputRowsProblem() || tooLargeProblem();
         if (inputsProblem) return alert(inputsProblem);
         const utxoRows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
         const utxos = gatherInputs();
@@ -4175,6 +4659,10 @@
         // transaction just fetched.
         const rowsErr = checkPrevoutsAgree();
         if (rowsErr) throw new Error(rowsErr);
+        const noPrevTx = missingPrevTxProblem(utxos);
+        if (noPrevTx) return alert(noPrevTx);
+        const unchecked = prevTxQuestion(utxos);
+        if (unchecked && !confirm(unchecked)) return;
 
         const feeRateVal = parseFloat(document.getElementById('feeRate').value);
         if (!feeRateVal || feeRateVal <= 0) return alert('Enter a fee rate.');
@@ -4207,7 +4695,15 @@
         const psbt = createPsbtFromInputs(utxos, outputs, 0, '', lt.value);
         const prevoutErr = checkPrevoutsAgree(psbt);
         if (prevoutErr) throw new Error(prevoutErr);
-        document.getElementById('feeCalc').textContent = `Transaction fee: ${fee} sats`;
+        if (!allUtxosHaveWif()) {  // else it is signed here and no device sees it
+          const bytes = psbt.toBuffer().length;
+          if (bytes > COLDCARD_MAX_PSBT && !confirm(
+            `A Coldcard will refuse this file. The PSBT is ${(bytes / 1048576).toFixed(1)} MB, and a Coldcard accepts at most 2 MB.\n\n` +
+            'Every legacy or nested SegWit coin carries its whole previous transaction. Fewer of those coins per ' +
+            'transaction make the file smaller. Software wallets can still sign it.\n\n' +
+            'Press Cancel and put fewer of those coins in this transaction, or OK to continue anyway.')) return;
+        }
+        document.getElementById('feeCalc').textContent = `Transaction fee: ${fee.toLocaleString('en-US')} sats`;
 
         kept = true;
         lastPsbt = psbt;
@@ -4249,11 +4745,16 @@
           document.getElementById('psbtResult').style.display = 'none';
           document.getElementById('wifSignResult').style.display = '';
           document.getElementById('wifSignedTxHex').textContent = finalTxHex;
+          document.getElementById('combinedResult').innerText = '';  // an earlier transaction
           renderFinalPreview();
 
-          // Jump to broadcast
+          // Jump to broadcast. The late answer to an earlier send may have hidden
+          // the section while this Create was waiting.
+          document.getElementById('combineSection').style.display = 'none';
+          document.getElementById('broadcastSection').style.display = '';
           setStep(2);
           showCard('cardBroadcast');
+          finalTransactionShown();
           return;
         }
 
@@ -4271,6 +4772,9 @@
         if (window._qrInterval) { clearInterval(window._qrInterval); window._qrInterval = null; }
         document.getElementById('wifSignResult').style.display = 'none';
         forgetSentTransaction();
+        // Hidden while every coin had its key; a broadcast drops the keys without
+        // updateStepLayout(), which would hide the TXID.
+        document.getElementById('combineSection').style.display = '';
         // Show the result before the preview iframe work so a decoder/preview
         // failure cannot leave a successful PSBT invisible to the user.
         document.getElementById('psbtResult').style.display = '';
@@ -4292,19 +4796,17 @@
         }
       } catch (e) {
         if (kept) {
-          // Drop the failed PSBT and its intent. An earlier finalized
-          // transaction goes too: its own intent is already gone, so Broadcast
-          // could no longer check it.
+          // Drop the failed PSBT and its intent. An earlier unsent transaction
+          // goes too, with all that shows it: its own intent is already gone, so
+          // Broadcast could no longer check it. One that was sent stays.
           lastPsbt = null;
-          finalPsbt = null;
-          finalTxHex = null;
+          if (!broadcastConfirmed()) dropFinalTransaction();
           clearIntent();
           hidePsbtResult();
-          document.getElementById('wifSignResult').style.display = 'none';
         }
         alert('Error creating PSBT: ' + e.message);
       }
-    };
+    }
 
     // Navigation: Next to Broadcast step
     document.getElementById('nextToSign').addEventListener('click', () => {
@@ -4373,6 +4875,25 @@
 
     // Combine & Finalize: read from accumulator
     document.getElementById('combinePsbt').onclick = async () => {
+      if (combining && combining.session === pageSession) return;
+      const rows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
+      const keys = rows.filter(row => !!getRowWif(row)).length;
+      if (!psbtAccumulator.length || !keys || rows.length <= BUSY_LABEL_COINS) return combineAndFinalize();
+      // The only wait comes before anything is read or asked, so what the user
+      // confirms is what gets signed.
+      const mine = combining = { session: pageSession, progress: signingLabel(keys), signing: keys };
+      updateCombineButton();
+      try {
+        await afterPaint();
+        if (pageSession === mine.session) combineAndFinalize();
+      } finally {
+        if (combining === mine) combining = null;
+        updateCombineButton();
+      }
+    };
+
+    // Synchronous from start to end; keep it so.
+    function combineAndFinalize() {
       if (psbtAccumulator.length === 0) {
         return alert("Please upload PSBT files or scan QR codes first");
       }
@@ -4499,12 +5020,15 @@
         renderPsbtList();
         // Show broadcast section (already on the broadcast card)
         document.getElementById('broadcastSection').style.display = '';
+        finalTransactionShown();
       } catch (e) {
         alert("Error combining/finalizing PSBTs: " + e.message);
       }
-    };
+    }
 
-    document.getElementById('broadcastTx').onclick = async () => {
+    const BROADCAST_TIMEOUT_MS = 120000;  // then the outcome is unknown and it can be sent again
+    document.getElementById('broadcastTx').onclick = async (event) => {
+      if (clickedTooEarly(event) || sends.has(finalTxHex)) return;
       if (!finalTxHex) return alert("No finalized transaction available");
       const witErr = checkFinalTx(finalTxHex, finalPsbt);
       if (witErr) return alert('Not broadcasting:\n\n' + witErr);
@@ -4536,70 +5060,153 @@
       // A reset or network switch does not stop the POST. Its late answer must
       // not touch the new page (rows, keys, intent, result), but money may have
       // moved, so the outcome is still told, in an alert only.
+      // The same goes for a Create (or Combine) meanwhile: the keys and the intent
+      // may then belong to the new transaction, even if this one is still shown.
       const session = pageSession;
-      const sentTxid = bitcoin.Transaction.fromHex(finalTxHex).getId();
-      const tellLate = (outcome) =>
-        alert(`TXID:\n${sentTxid}\n\nThe transaction sent before the page was reset or the network changed ${outcome}`);
+      const sentHex = finalTxHex, sentIntent = intentSnapshot;
+      const sentRows = document.querySelectorAll('#utxoContainer [data-utxo]');
+      const stillShown = () => pageSession === session && finalTxHex === sentHex && !creating && !combining &&
+        (intentSnapshot === sentIntent || !intentSnapshot);  // null: this one was already reported sent
+      const sentTxid = bitcoin.Transaction.fromHex(sentHex).getId();
+      const tellLate = (outcome) => alert(`TXID:\n${sentTxid}\n\nThe transaction you sent ` +
+        `${pageSession !== session ? 'before the page was reset or the network changed' : 'earlier'} ${outcome}`);
       const unknownOutcome = (reason) =>
         'may or may not have been broadcast: its outcome is unknown. ' +
         `Look up its TXID before spending the same coins again.\n\n${reason}`;
+      // The TXID of a confirmed send stays, whatever a second click is answered.
+      const sentBefore = () => broadcastConfirmed() &&
+        document.getElementById('broadcastResult').textContent.toLowerCase().includes(sentTxid);
+      const showResult = (message) => {
+        if (!sentBefore()) document.getElementById('broadcastResult').innerText = message;
+      };
+      const tell = (message) => alert(message +
+        (sentBefore() ? '\n\nAn earlier attempt was accepted, so its TXID stays on the page.' : ''));
+      const tellUnknown = (message, reason) => {
+        showResult(`TXID:\n${sentTxid}\n\nThis transaction ${unknownOutcome(reason)}`);
+        alert(!sentBefore() ? message : 'This transaction was already sent; its TXID stays on the page. ' +
+          `Sending it again got no clear answer.\n\n${reason}`);
+      };
+      // Page work around a send. An error in it says nothing about the send.
+      const pageWork = (work) => {
+        try { work(); } catch (e) { console.error('[Broadcast] page update failed:', e.name); }
+      };
 
+      // One POST at a time for a transaction: the node rejects a second one, and
+      // that answer would replace the TXID. Released before the outcome is told.
+      const post = async () => {
+        sends.add(sentHex);
+        pageWork(updateBroadcastButton);
+        try {
+          const response = await fetch(broadcastUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain' },
+            body: sentHex,
+            signal: AbortSignal.timeout(BROADCAST_TIMEOUT_MS),
+          });
+          return { status: response.status, ok: response.ok, body: (await response.text()).trim() };
+        } catch (error) {
+          return { error };
+        } finally {
+          sends.delete(sentHex);
+          // A double-click can outlast a fast answer, so that is shown first too.
+          pageWork(() => { if (finalTxHex === sentHex) finalTransactionShown(); });
+        }
+      };
+
+      const { error, status, ok, body } = await post();
+      const sentText = "Broadcasted TXID:\n" + sentTxid;
+      let confirmed = false;  // the node answered with our TXID
       try {
-        const response = await fetch(broadcastUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain' },
-          body: finalTxHex
-        });
-
-        const body = (await response.text()).trim();
+        if (error) {
+          const timedOut = error.name === 'TimeoutError';
+          const reason = timedOut ? 'No answer within 2 minutes.' : `The request failed: ${error.message}`;
+          if (!stillShown()) return tellLate(unknownOutcome(reason));
+          return tellUnknown((timedOut ? 'No answer within 2 minutes: the outcome is unknown.' : `Broadcast may have failed: ${error.message}`) +
+            '\n\nLook up the TXID first, or press Broadcast again. Sending the same transaction twice cannot pay twice: ' +
+            `if the first attempt worked, the node returns the TXID or says that it already has the transaction.\n\nTXID:\n${sentTxid}`, reason);
+        }
 
         const isTxid = /^[0-9a-fA-F]{64}$/.test(body);
-        // The id is fixed by what was sent. Another one means the answer is
-        // not about our transaction, whatever the status says.
-        const otherTxid = isTxid && body.toLowerCase() !== sentTxid
-          ? `The node answered with the TXID of another transaction: ${body}` : '';
+        // Both ends of a long answer: the reason can be at the end, after what was sent.
+        const said = body.length > 300 ? `${body.slice(0, 150)} … ${body.slice(-150)}` : body;
+        // Bitcoin Core's words for a transaction in its mempool or in a block. Not a
+        // conflict or a missing input: then another transaction may have spent the coins.
+        const known = !isTxid &&
+          /txn-already-known|txn-already-in-mempool|already in block ?chain|outputs already in utxo set/i.test(body);
+        // Still a rejection, but after an unknown outcome it can mean that the first
+        // attempt worked and was mined. The node cannot tell the two apart.
+        const spent = /missing-?or-?spent|missing or spent|missing[- ]inputs/i.test(body)
+          ? '\n\nCoins in this transaction are already spent (or unknown to the node), possibly by this very ' +
+            'transaction. Look up its TXID before you try anything else.' : '';
+        // Answers that leave open whether our transaction was sent. A 5xx or a 408 can
+        // come from a gateway after the node got it. The TXID is fixed by what was sent,
+        // so with another one the answer is not about our transaction.
+        const open = known ? '' : status >= 500 || status === 408 ? `The server answered with an error (HTTP ${status}): ${said}`
+          : ok && isTxid && body.toLowerCase() !== sentTxid ? `The node answered with the TXID of another transaction: ${body}` : '';
 
-        if (pageSession !== session) {
-          const said = body.length > 300 ? body.slice(0, 300) + '…' : body;
-          if (!response.ok) return tellLate(`was REJECTED (HTTP ${response.status}):\n\n${said}`);
+        if (!stillShown()) {
+          if (known) return tellLate(`is already known to the node.\n\nThe node said: ${said}`);
+          if (open) return tellLate(unknownOutcome(open));
+          if (!ok) return tellLate(`was REJECTED (HTTP ${status}):\n\n${said}${spent}`);
           if (!isTxid) return tellLate(unknownOutcome(`The node did not return a TXID. It said: ${said}`));
-          if (otherTxid) return tellLate(unknownOutcome(otherTxid));
+          confirmed = true;
+          // A new PSBT leaves this one on the Broadcast card, as if unsent.
+          pageWork(() => {
+            if (pageSession === session && finalTxHex === sentHex) {
+              dropFinalTransaction();
+              document.getElementById('broadcastSection').style.display = 'none';
+            }
+          });
           return tellLate('was broadcast.');
         }
+
+        // No TXID came back, so this is not a confirmed send: keys and intent stay.
+        if (known) {
+          const msg = `The node already has this transaction.\n\nTXID:\n${sentTxid}`;
+          if (sentBefore()) return alert(msg);
+          const more = `${msg}\n\nLook it up to be sure. Private keys you entered stay on this page until you reset or close it.` +
+            `\n\nThe node said: ${said}`;
+          showResult(more);
+          return alert(more);
+        }
+
+        // The keys and the intent stay.
+        if (open) return tellUnknown(`TXID:\n${sentTxid}\n\nThis transaction ${unknownOutcome(open)}`, open);
 
         // A rejected broadcast still returns a body -- mempool.space answers
         // HTTP 400 with the node's error string ("min relay fee not met",
         // "bad-txns-inputs-missingorspent", ...). Printing that as a TXID
         // reports failure as success, so check the status AND the shape of
         // the body: a real result is exactly 64 hex characters.
-        if (!response.ok) {
-          document.getElementById('broadcastResult').innerText =
-            `Broadcast REJECTED (HTTP ${response.status}):\n${body}`;
-          return alert(`Broadcast rejected by the node (HTTP ${response.status}):\n\n${body}`);
+        if (!ok) {
+          const lookUp = spent && `${spent}\n\nTXID:\n${sentTxid}`;
+          showResult(`Broadcast REJECTED (HTTP ${status}):\n${said}${lookUp}`);
+          return tell(`Broadcast rejected by the node (HTTP ${status}):\n\n${said}${lookUp}`);
         }
 
         if (!isTxid) {
-          document.getElementById('broadcastResult').innerText =
-            `Broadcast returned an unexpected response:\n${body}`;
-          return alert(`Broadcast did not return a TXID. The node said:\n\n${body}`);
+          showResult(`Broadcast returned an unexpected response:\n${said}`);
+          return tell(`Broadcast did not return a TXID. The node said:\n\n${said}`);
         }
 
-        if (otherTxid) {  // the keys and the intent stay
-          const msg = `TXID:\n${sentTxid}\n\nThis transaction ${unknownOutcome(otherTxid)}`;
-          document.getElementById('broadcastResult').innerText = msg;
-          return alert(msg);
-        }
-
-        document.getElementById('broadcastResult').innerText = "Broadcasted TXID:\n" + sentTxid;
-        // Drop keys only after a successful broadcast.
-        document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
-          clearRowWif(row);
-          syncWifUi(row);
-        });
+        // Drop keys only after a successful broadcast. Rows added since keep theirs.
+        // All keys before anything that only updates the page.
+        confirmed = true;
+        sentRows.forEach(clearRowWif);
         clearIntent();
-      } catch (err) {
-        if (pageSession !== session) return tellLate(unknownOutcome(`The request failed: ${err.message}`));
-        alert("Broadcast failed: " + err.message);
+        sentRows.forEach(row => pageWork(() => syncWifUi(row)));
+        pageWork(updateCreateButton);
+        document.getElementById('broadcastResult').innerText = sentText;  // last: an error here ends the work
+      } catch (e) {
+        // The answer could not be shown. The transaction may be out, so never end in
+        // silence. No key is dropped here, and the alert does not depend on the page.
+        pageWork(() => { confirmed = confirmed || sentBefore(); });
+        const outcome = confirmed ? 'was broadcast, but the page failed to show it.'
+          : unknownOutcome('The page failed while it handled the answer.');
+        const message = `TXID:\n${sentTxid}\n\nThis transaction ${outcome}`;
+        pageWork(() => { if (stillShown()) showResult(confirmed ? sentText : message); });
+        alert(message);
+        console.error('[Broadcast] handling the answer failed:', e && e.name);
       }
     };
 
@@ -4970,24 +5577,15 @@
       colourField(fetchAddrInput, valid);
     });
 
-    function updateBroadcastLabel() {
-      const btn = document.getElementById('broadcastTx');
-      if (window.__OFFLINE_BUILD__) {
-        btn.textContent = 'Copy / download & broadcast from an online device';
-        return;
-      }
+    function broadcastLabel() {
+      if (window.__OFFLINE_BUILD__) return 'Copy / download & broadcast from an online device';
       const net = document.getElementById('network').value;
-      if (net === 'regtest' && serverMode) {
-        btn.textContent = 'Broadcast via regtest';
-      } else if (net === 'testnet') {
-        btn.textContent = 'Broadcast via mempool.space (testnet4)';
-      } else if (net === 'regtest') {
-        btn.textContent = 'Broadcast via mempool.space (signet)';
-      } else {
-        btn.textContent = 'Broadcast via mempool.space';
-      }
+      if (net === 'regtest' && serverMode) return 'Broadcast via regtest';
+      if (net === 'testnet') return 'Broadcast via mempool.space (testnet4)';
+      if (net === 'regtest') return 'Broadcast via mempool.space (signet)';
+      return 'Broadcast via mempool.space';
     }
-    updateBroadcastLabel();
+    updateBroadcastButton();
 
     const TIP_ADDRESSES = {
       mainnet: 'bc1qkmg7qek6vuuw6hqp9sm06krzcr7pwd5jhcr43f',
@@ -5027,7 +5625,9 @@
       }
       if (changed) {
         previousNetwork = e.target.value;
-        pageSession++;  // running lookups belong to the old network
+        endPageSession();  // running lookups belong to the old network
+        updateCreateButton();
+        updateCombineButton();
         clearHdOrigins();  // derived addresses belong to one network
         rawTxCache.clear();
       }
@@ -5035,7 +5635,7 @@
       loadBackendForNetwork();
       fetchFeeRates().catch(() => {});
       fetchTipHeight();
-      updateBroadcastLabel();
+      updateBroadcastButton();
       updateTipAddress();
       // Re-validate fetch address
       const fa = document.getElementById('fetchAddress');
@@ -5052,25 +5652,42 @@
       const utxos = document.querySelectorAll('[data-utxo]');
       const totalIn = Array.from(utxos).reduce((s, r) => s + (+r.querySelectorAll('input')[2].value || 0), 0);
 
-      let feeText = '';
+      let feeText = '', tooLarge = false;
       let estFee = 0;
+      const sats = n => n.toLocaleString('en-US');  // vB too
+      // The warning is an element of its own, for its colour.
+      const warning = (tag, text) => {
+        const el = document.createElement(tag);
+        el.className = 'too-large';
+        el.textContent = text;
+        return el;
+      };
+      const showSummary = (el, text) => {
+        el.textContent = text;
+        if (tooLarge) el.append(' ', warning('span', '⚠ too large to send'));
+      };
       if (totalIn > 0 && feeRateSat > 0) {
         const vsize = estimateVsize();
         estFee = Math.ceil(feeRateSat * vsize);
         const totalOut = Array.from(document.querySelectorAll('#outputContainer [data-output]'))
           .reduce((s, r) => s + (parseInt(r.querySelector('.output-value').value) || 0), 0)
           + (parseInt(document.getElementById('tipSats').value) || 0);
-        const sats = n => n.toLocaleString('en-US');
-        feeText = `Estimated fee: ${sats(estFee)} sats (${vsize} vB, ${(estFee / totalIn * 100).toFixed(2)}%)`;
+        feeText = `Estimated fee: ${sats(estFee)} sats (${sats(vsize)} vB, ${(estFee / totalIn * 100).toFixed(2)}%)`;
         // Money no output claims goes to the miner on top of the estimate.
         const unassigned = totalIn - totalOut - estFee;
         if (unassigned > 0) feeText += ` | Unassigned: ${sats(unassigned)} sats`;
+        tooLarge = vsize > MAX_RELAY_VSIZE;
       } else if (totalIn > 0) {
         feeText = '(enter fee rate to estimate fee)';
       }
 
       const feeCalc = document.getElementById('feeCalc');
       feeCalc.textContent = feeText;
+      if (tooLarge) {
+        const { vsize, outputsAlone } = overRelaySize();
+        feeCalc.append(warning('div', `⚠ Too large to send: about ${sats(vsize)} vB, the limit is ` +
+          `${sats(MAX_RELAY_VSIZE)} vB. Remove some ${outputsAlone ? 'outputs' : 'coins'}.`));
+      }
       feeCalc.style.display = feeText ? '' : 'none';
 
       // Update collapsed summary: "~110 sats • Slow (1 sat/vB) | 0.02%"
@@ -5083,21 +5700,21 @@
           if (feeRateSat > 0) {
             const feePct = (totalIn > 0 && estFee) ? (estFee / totalIn * 100).toFixed(2) : '';
             text += ` (${feeRateSat} sat/vB`;
-            if (estFee) text += `, ~${estFee} sats`;
+            if (estFee) text += `, ~${sats(estFee)} sats`;
             if (feePct) text += ` | ${feePct}%`;
             text += ')';
           }
-          summary.textContent = text;
+          showSummary(summary, text);
         } else if (feeRateSat > 0) {
           const activeBtn = document.querySelector('.fee-preset.active');
           const speedLabel = activeBtn ? activeBtn.dataset.speed.charAt(0).toUpperCase() + activeBtn.dataset.speed.slice(1) : '';
           const feePct = (totalIn > 0 && estFee) ? (estFee / totalIn * 100).toFixed(2) : '';
           let text = '';
-          if (estFee) text += `~${estFee} sats \u2022 `;
+          if (estFee) text += `~${sats(estFee)} sats \u2022 `;
           if (speedLabel) text += `${speedLabel} (${feeRateSat} sat/vB)`;
           else text += `${feeRateSat} sat/vB`;
           if (feePct) text += ` | ${feePct}%`;
-          summary.textContent = text;
+          showSummary(summary, text);
         } else {
           summary.textContent = '';
         }
@@ -5155,7 +5772,8 @@
         hexToBytes, estimateVirtualSize, createPsbtFromInputs, getSelectedNetwork,
         toXOnly, isTaprootScript, taprootInternalKey, signInputWithWif, isInputSigned,
         isP2shScript, inputPubkey, p2shP2wpkhRedeemScript, clearFetchInputIfStill,
-        getMempoolBaseUrl, fetchRawTx, fetchAllNonWitnessUtxos, fetchUtxos,
+        getMempoolBaseUrl, fetchRawTx, fetchAllNonWitnessUtxos, fetchUtxos, txRetryPause, isEditableRow,
+        coinVsizes, tooLargeProblem, signingLabel,
         fetchFeeRates, rawTxCache,
         colourField, addInput, addFetchedInput, addOutput, updateFeeCalc,
         normalizeExtendedKey, getRelativePath, derivePublicKeyFromXpub,
@@ -5208,6 +5826,7 @@
         validateLocktime, getSelectedLocktime, getLocktimeMode, setLocktimeMode,
         fetchTipHeight, updateLocktimeSummary, locktimeIsFuture, resetLocktime,
         get tipHeight() { return tipHeight; },
+        set txRetryUnit(ms) { txRetryUnit = ms; },
         set tipHeight(v) { tipHeight = v; tipHeightFetchedAt = Date.now(); },
         get locktimeAuto() { return locktimeAuto; },
         // Step wizard

@@ -39,6 +39,7 @@ import ipaddress
 import json
 import math
 import os
+import queue
 import socket
 import re
 import resource
@@ -91,6 +92,7 @@ _STATIC_DENY_NAMES = frozenset({
 
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+_extra_origins = frozenset()  # --allow-origin
 _HOSTPORT_RE = re.compile(
     r"(?:\[(?P<v6>[0-9A-Fa-f:.]+)\]|(?P<name>[^\[\]:/?#@\s]+))(?::(?P<port>[0-9]{1,5}))?")
 
@@ -140,17 +142,33 @@ def _host_header_ok(handler) -> bool:
 
 
 def _origin_allowed(handler, origin: str) -> bool:
-    """Loopback origins, plus (--lan only) exactly the page's own origin:
-    http, with the same host and port as the Host header. "null" fails."""
+    """The page this server serves: http, with the same host and port as the
+    Host header (any loopback name counts as the same host). Pages of other
+    programs on this computer use another port and are refused: they could look
+    up addresses and broadcast. --allow-origin admits one. "null" fails."""
+    if origin in _extra_origins:
+        return True
     scheme, sep, rest = origin.partition("://")
     if not sep or scheme not in ("http", "https"):
         return False
     parsed = _split_hostport(rest)
     if not parsed:
         return False
-    if parsed[0] in _LOOPBACK_HOSTS:
-        return True
-    return _is_lan() and scheme == "http" and parsed == _request_host(handler)
+    own = _request_host(handler)
+    if scheme != "http" or not own:
+        return False
+    if parsed[0] in _LOOPBACK_HOSTS and own[0] in _LOOPBACK_HOSTS:
+        return parsed[1] == own[1]
+    return _is_lan() and parsed == own
+
+
+def _foreign_page(handler) -> bool:
+    """True when a browser says another page is asking. A plain GET carries no
+    Origin, so Sec-Fetch-Site covers it; other programs send neither."""
+    origin = (handler.headers.get("Origin") or "").strip()
+    if origin:
+        return not _origin_allowed(handler, origin)
+    return (handler.headers.get("Sec-Fetch-Site") or "").strip() in ("cross-site", "same-site")
 
 
 def _cors_origin_for_request(handler):
@@ -178,6 +196,70 @@ def _static_path_allowed(url_path):
     if rel in _STATIC_ALLOW_EXACT:
         return True
     return any(rel.startswith(p) for p in _STATIC_ALLOW_PREFIXES)
+
+
+# A page with a thousand coins asks for a thousand transactions. Requests beyond
+# this many bitcoin-cli processes wait their turn; static files do not.
+MAX_CLI_PROCESSES = 8
+_cli_slots = threading.BoundedSemaphore(MAX_CLI_PROCESSES)
+
+# Commands that take a whole transaction. An error message names only the
+# command: up to 800,000 hex characters would bury the reason.
+_TX_COMMANDS = ("sendrawtransaction", "fundrawtransaction", "signrawtransactionwithwallet")
+
+
+def _run_cli(cmd, args, timeout):
+    """Run one bitcoin-cli command and return its output. `args` is what an
+    error message may show: `cmd` can hold the RPC password. The timeout does
+    not include the wait for a slot."""
+    shown = args[0] if args[0] in _TX_COMMANDS else " ".join(args)
+    stdin = None
+    if args[0] == "sendrawtransaction":
+        # Linux allows 131,072 characters in one argument; the largest sweeps have
+        # several times that. -stdin adds each line of the input as an argument.
+        *cmd, tx_hex = cmd
+        cmd.insert(1, "-stdin")
+        stdin = tx_hex.encode()
+    with _cli_slots:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = proc.communicate(stdin, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+            raise RuntimeError(
+                f"bitcoin-cli {shown} timed out after {timeout}s"
+            )
+
+    stdout_str = stdout.decode("utf-8", errors="replace").strip()
+    stderr_str = stderr.decode("utf-8", errors="replace").strip()
+
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"bitcoin-cli {shown} failed (rc={proc.returncode}): "
+            f"{stderr_str}"
+        )
+    return stdout_str
+
+
+# Request lines are written by one thread, and dropped when it falls behind.
+# Written by the request itself, they stopped the whole server, index.html
+# included, once stderr was a pipe that nobody read: 64 KB, some 650 lookups.
+_log_lines = queue.Queue(maxsize=1000)
+
+
+def _write_log():
+    while True:
+        try:
+            os.write(2, _log_lines.get())
+        except OSError:
+            pass  # stderr is closed
+
+
+threading.Thread(target=_write_log, daemon=True).start()
 
 
 # ============================================================
@@ -227,28 +309,7 @@ class RegtestNode:
             cmd.append(f"-rpcwallet={wallet}")
         cmd.extend(args)
 
-        proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-            raise RuntimeError(
-                f"bitcoin-cli {' '.join(args)} timed out after {timeout}s"
-            )
-
-        stdout_str = stdout.decode("utf-8", errors="replace").strip()
-        stderr_str = stderr.decode("utf-8", errors="replace").strip()
-
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"bitcoin-cli {' '.join(args)} failed (rc={proc.returncode}): "
-                f"{stderr_str}"
-            )
-        return stdout_str
+        return _run_cli(cmd, args, timeout)
 
     def _cli_json(self, *args, wallet=None, timeout=30):
         """Run bitcoin-cli and parse JSON output."""
@@ -423,28 +484,7 @@ class ConnectNode:
             cmd.append(f"-rpccookiefile={self.cookie_file}")
         cmd.extend(args)
 
-        proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-            raise RuntimeError(
-                f"bitcoin-cli {' '.join(args)} timed out after {timeout}s"
-            )
-
-        stdout_str = stdout.decode("utf-8", errors="replace").strip()
-        stderr_str = stderr.decode("utf-8", errors="replace").strip()
-
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"bitcoin-cli {' '.join(args)} failed (rc={proc.returncode}): "
-                f"{stderr_str}"
-            )
-        return stdout_str
+        return _run_cli(cmd, args, timeout)
 
     def _cli_json(self, *args, timeout=30):
         return json.loads(self._cli(*args, timeout=timeout))
@@ -683,7 +723,7 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=_PROJECT_ROOT, **kwargs)
 
     def do_OPTIONS(self):
-        # Preflight for browser tools hitting the API from another loopback port.
+        # Preflight, for a page admitted by --allow-origin.
         if not _host_header_ok(self):
             self.send_error(400, "Invalid Host")
             return
@@ -725,6 +765,9 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
             return
         parsed = urlparse(self.path)
         path = parsed.path
+        if path.startswith("/api/") and _foreign_page(self):
+            self._send_json({"error": "Foreign origin"}, 403)
+            return
 
         if path == "/api/health":
             self._handle_health()
@@ -748,8 +791,7 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
         if not _host_header_ok(self):
             self._send_json({"error": "Invalid Host"}, 400)
             return
-        origin = (self.headers.get("Origin") or "").strip()
-        if origin and not _origin_allowed(self, origin):
+        if _foreign_page(self):
             self._send_json({"error": "Foreign origin"}, 403)
             return
         parsed = urlparse(self.path)
@@ -840,7 +882,9 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
             raw_hex = fetcher(txid)
             self._send_text(raw_hex)
         except Exception as e:
-            self._send_text(str(e), 404)
+            # 404 only when the node says so (RPC error -5): the page does not
+            # retry it, and a timeout or a busy node deserves a retry.
+            self._send_text(str(e), 404 if "error code: -5" in str(e) else 500)
 
     def _handle_broadcast(self, raw_hex):
         if _mode == "regtest":
@@ -853,11 +897,18 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
         if not raw_hex:
             self._send_text("Empty transaction hex", 400)
             return
+        if not re.fullmatch(r"[0-9a-fA-F]+", raw_hex):  # a second line would be a second argument
+            self._send_text("The transaction is not in hex", 400)
+            return
         try:
             txid = broadcaster(raw_hex)
             self._send_text(txid)
         except Exception as e:
-            self._send_text(str(e), 400)
+            # 400 only when the node itself refuses (bitcoin-cli then prints
+            # "error code: -26"). In every other case it may have accepted the
+            # transaction, and a 5xx tells the page that the outcome is open.
+            said = str(e)
+            self._send_text(said, 400 if "error code:" in said else 504 if "timed out after" in said else 502)
 
     def _handle_faucet(self, params):
         if _mode != "regtest":
@@ -918,12 +969,16 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def log_message(self, format, *args):
-        sys.stderr.write(f"[Server] {args[0]}\n")
+        try:
+            _log_lines.put_nowait(f"[Server] {args[0]}\n".encode("utf-8", "replace"))
+        except queue.Full:
+            pass
 
 
 class ReusableTCPServer(HTTPServer):
     allow_reuse_address = True
     allow_reuse_port = True
+    request_queue_size = 128  # with the default 5, a burst is refused
 
     def handle_error(self, request, client_address):
         # A client dropping a connection mid-transfer is routine; the default
@@ -1054,11 +1109,21 @@ if __name__ == "__main__":
                         help="--connect only; prefer --rpccookie or env "
                              "DUSTPAN_RPCPASSWORD / BITCOIN_RPC_PASSWORD so the "
                              "secret is not on argv")
+    parser.add_argument("--allow-origin", action="append", default=[], metavar="ORIGIN",
+                        help="also accept requests from this page, for example "
+                             "http://localhost:3000 (repeatable; default: only this server's own page)")
     parser.add_argument("--lan", action="store_true",
                         help="bind 0.0.0.0 instead of 127.0.0.1 (exposes the "
                              "server on all interfaces; default is localhost-only). "
                              "Open it by IP address: other host names are refused")
     args = parser.parse_args()
+    for origin in args.allow_origin:
+        if "*" in origin:
+            parser.error("--allow-origin needs one exact origin like http://localhost:3000, "
+                         f"not a wildcard, got {origin!r}")
+        if not re.fullmatch(r"https?://[^/\s@?#]+", origin):
+            parser.error(f"--allow-origin needs an origin like http://localhost:3000, got {origin!r}")
+    _extra_origins = frozenset(args.allow_origin)
 
     if args.regtest and args.connect is not None:
         parser.error("--regtest and --connect are mutually exclusive")

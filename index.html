@@ -122,13 +122,39 @@
       color: var(--text-primary);
     }
     .btn-secondary:hover { background: rgba(255,255,255,0.15); }
-    .btn-success { background: var(--success); color: #fff; font-weight: 600; }
-    .btn-success:hover { background: #27ae60; transform: translateY(-1px); }
+    .btn-success { background: #1b8148; color: #fff; font-weight: 600; }
+    .btn-success:hover { background: #176f3e; transform: translateY(-1px); }
     button.remove {
       width: 50px; flex: 0 0 50px;
       background: transparent; border: 1px solid rgba(231,76,60,0.5); color: var(--danger);
     }
     button.remove:hover { background: var(--danger); color: #fff; }
+    /* The :hover selector so that no button's hover effect outranks this. */
+    button:disabled, button:disabled:hover { opacity: 0.6; cursor: default; transform: none; box-shadow: none; }
+    /* A filled button that is busy still has to be readable: its label shows the progress. */
+    .btn-primary:disabled, .btn-primary:disabled:hover { opacity: 1; background: #8a5a1c; color: #fff; }
+    .btn-success:disabled, .btn-success:disabled:hover { opacity: 1; background: #17593a; color: #fff; }
+    /* Not busy: nothing to do yet, so it must not look ready. */
+    .btn-primary.nothing-selected:disabled, .btn-primary.nothing-selected:disabled:hover { background: rgba(255,255,255,0.1); color: var(--text-secondary); }
+    .btn-secondary:disabled:hover { background: rgba(255,255,255,0.1); }
+    button.remove:disabled:hover { background: transparent; color: var(--danger); }
+    .too-large { color: #ff8a80; font-weight: 600; }
+    span.too-large { white-space: nowrap; }  /* in the collapsed summary it wraps as a whole */
+    .not-saved { color: #ff8a80; }
+    /* Lies over what follows the button, so that nothing moves when it comes and goes. */
+    .busy-anchor { position: relative; height: 0; }
+    .busy-note {
+      position: absolute; top: 0.3rem; left: 0; right: 0; z-index: 2; margin: 0; padding: 0.4rem 0.6rem;
+      font-size: 0.8rem; color: var(--text-secondary); background: var(--btc-dark);
+      border: 1px solid rgba(255,255,255,0.15); border-radius: 8px;
+    }
+    .busy-note:empty { display: none; }
+    /* What the line covers is hidden meanwhile, so that no cut-off text shows around it. */
+    /* At once: a button's transition would still show it when signing freezes the page. */
+    .busy-anchor:has(.busy-note:not(:empty)) + label,
+    #cardBroadcast:has(#combineBusy:not(:empty)) :is(#combinedDone, #combinedRaw, #backToCreate) {
+      visibility: hidden; transition: none;
+    }
     .row { display: flex; gap: 0.5rem; width: 100%; }
     .row .grow { flex: 1; }
     #addOutputButton { margin-bottom: 0.8rem; }
@@ -246,6 +272,8 @@
       [data-output] .row > div { flex: 1 1 0; }
       [data-output] .output-value { width: 100% !important; }
       #fetchUtxosBtn { flex: 1 1 0 !important; }
+      /* Room for the progress labels on one line at 360 px. */
+      #createPsbt, #combinePsbt { padding-left: 0.5rem; padding-right: 0.5rem; }
     }
   </style>
 </head>
@@ -333,9 +361,9 @@
 
     <div id="feeRateGroup" style="margin-top:1rem;">
       <div style="display:flex;align-items:center;gap:0.5rem;cursor:pointer;" id="feeRateToggle">
-        <h3 style="margin:0;">Fee Rate</h3>
+        <h3 style="margin:0;white-space:nowrap;flex-shrink:0;">Fee Rate</h3>
         <span id="feeRateChevron" style="font-size:0.7rem;color:var(--text-secondary);transition:transform 0.2s;transform:rotate(-90deg);">&#9660;</span>
-        <span id="feeRateSummary" style="color:var(--text-secondary);font-size:0.85rem;"></span>
+        <span id="feeRateSummary" style="color:var(--text-secondary);font-size:0.85rem;min-width:0;"></span>
       </div>
       <div id="feeRateBody" style="display:none;">
         <div class="fee-presets" id="feePresets">
@@ -398,6 +426,7 @@
     </div>
 
     <button id="createPsbt" class="btn-primary" style="margin-top:1rem;">Create PSBT</button>
+    <div class="busy-anchor"><p id="createBusy" class="busy-note" role="status"></p></div>
     <label id="softwareSignerOverrideLabel" style="display:flex;gap:0.5rem;align-items:flex-start;margin-top:0.6rem;font-size:0.8rem;color:var(--text-secondary);cursor:pointer;">
       <input type="checkbox" id="softwareSignerOverride" style="margin-top:0.15rem;flex:0 0 auto;width:auto;">
       <span>Inputs with no private key and no key origin will be signed by a <strong>software wallet that recognises its own addresses</strong> (Bitcoin Core, Sparrow, Electrum). A hardware wallet will <strong>not</strong> be able to sign them.</span>
@@ -458,6 +487,7 @@
       </div>
 
       <button id="combinePsbt" class="btn-primary" style="margin-top:0.8rem;">Combine & Finalize</button>
+      <div class="busy-anchor"><p id="combineBusy" class="busy-note" role="status"></p></div>
       <p id="combinedDone" role="status"></p>
       <details id="combinedRaw"><summary id="combinedRawToggle" aria-controls="combinedResult">Raw transaction</summary></details>
       <pre id="combinedResult"></pre>

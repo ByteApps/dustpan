@@ -148,7 +148,7 @@ def build_plan(args):
                         timeout=300, needs_results=False),
         "server": Suite("server", [py, t("test_server_hardening.py")], timeout=300),
         "sign-cli": Suite("sign-cli", [py, t("test_sign_psbt_cli.py")], timeout=180),
-        "security": Suite("security", [py, t("test_security_hardening.py")], timeout=600),
+        "security": Suite("security", [py, t("test_security_hardening.py")], timeout=1200),
         "pages": Suite("pages", [py, t("test_pages_static.py")], timeout=600),
         "decoder-int": Suite("decoder-int", [py, t("test_decoder_integration.py")],
                              skip_reason=decoder_skip, timeout=600),

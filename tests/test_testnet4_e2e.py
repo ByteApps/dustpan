@@ -288,7 +288,7 @@ def fetch_utxos_for_address(page, address, min_utxo_count=1, prev_utxo_count=0):
     target_count = prev_utxo_count + min_utxo_count
     page.wait_for_function(
         f"() => document.querySelectorAll('[data-utxo]').length >= {target_count}"
-        f" && document.getElementById('fetchStatus').textContent.includes('full transaction')",
+        f" && document.getElementById('fetchStatus').textContent.startsWith('Added')",
         timeout=60000)
 
     return len(page.query_selector_all("[data-utxo]"))

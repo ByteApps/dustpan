@@ -3142,7 +3142,7 @@ def run_tests(page, base_url):
          [h[:4] for h in lookup["hits"]] == ["bc1q", "bc1p"], f"{lookup['hits']}")
     test("WIF P2TR failure: nothing added, failing type named",
          s["rows"] == 0 and s["labels"] == 0
-         and s["status"] == "Error: P2TR lookup failed: API error: 500. Nothing was added.", f"{s}")
+         and s["status"] == "Could not look up this key's Taproot address: API error: 500. Nothing was added.", f"{s}")
 
     # --- an outpoint already on the page is not added twice ---
     reset_fetch()
@@ -3319,6 +3319,7 @@ def run_tests(page, base_url):
     phone.close()
 
     section("45d. Create refuses to lose money to the miner or the tip")
+    page.evaluate("() => { window._fn.txRetryUnit = 1; }")  # no pauses between failed lookups
     W, NONE = None, ""  # amount None = the Wipe output, "" = left blank
     GO_ON = "\n\nContinue anyway?"
     no_digits = "{}: the amount must be a whole number of sats, digits only.".format
@@ -3509,6 +3510,7 @@ def run_tests(page, base_url):
         gp.on("dialog", reply)
         gp.goto(page.url)
         gp.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
+        gp.evaluate("() => { window._fn.txRetryUnit = 1; }")  # no pauses between failed lookups
         gp.select_option("#network", form["net"])
         want = f"Fast: {form['fastest'] or 'N/A'}"
         gp.wait_for_function("([t, any]) => { const l = document.querySelector('.fee-preset').textContent;"
@@ -3540,10 +3542,19 @@ def run_tests(page, base_url):
           const address = kind => kind === '' ? '' : kind.startsWith('v2')
             ? b.address.toBech32(new Uint8Array(parseInt(kind.slice(4)) || 32).fill(17), 2, net.bech32)
             : b.address.fromOutputScript(window._Buffer.from(scripts[kind], 'hex'), net);
+          // Create refuses legacy coins without their previous transaction, so those get a real one.
+          let txid = 'ab'.repeat(32);
+          if (['pkh', 'sh'].includes(form.kind)) {
+            const prev = new b.Transaction();
+            prev.addInput(new Uint8Array(32).fill(3), 0);
+            form.coins.forEach(sats => prev.addOutput(window._Buffer.from(scripts[form.kind], 'hex'), BigInt(sats)));
+            txid = prev.getId();
+            window._fn.rawTxCache.set(txid, prev.toHex());
+          }
           form.coins.forEach((sats, i) => {
             document.getElementById('addInputButton').click();
             const r = [...document.querySelectorAll('[data-utxo]')].pop(), f = r.querySelectorAll('input');
-            put(f[0], 'ab'.repeat(32)); put(f[1], i); put(f[2], sats);
+            put(f[0], txid); put(f[1], i); put(f[2], sats);
             put(r.querySelector('.script-input'), form.wif
               ? window._Buffer.from(b.payments.p2wpkh({ pubkey: key.publicKey }).output).toString('hex') : scripts[form.kind]);
             if (form.wif) put(r.querySelector('.wif-key'), key.toWIF());
@@ -3660,7 +3671,7 @@ def run_tests(page, base_url):
     said.clear()
     gp.click('.step[data-step="2"]')
     changed = ("The form changed after you clicked Create. Those changes are NOT in this transaction.\n\n"
-               "It will actually send:\n  #0: " + gp.input_value(".output-address") + " = 99780 sats (0.0009978 BTC)\n\n"
+               "It will actually send:\n  #1: " + gp.input_value(".output-address") + " = 99780 sats (0.0009978 BTC)\n\n"
                "To use the changed form, cancel and click Create again.\n\nContinue with the transaction above?")
     gp.click("#broadcastTx")
     gp.wait_for_timeout(300)
@@ -3686,6 +3697,7 @@ def run_tests(page, base_url):
     gp.add_init_script("window.__TEST_MODE__ = true;")
     gp.goto(page.url)
     gp.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
+    gp.evaluate("() => { window._fn.txRetryUnit = 1; }")  # no pauses between failed lookups
     gp.select_option("#network", "mainnet")
     def after_refresh():
         gp.fill("#feeRate", "")
@@ -3742,6 +3754,7 @@ def run_tests(page, base_url):
     gp.on("dialog", lambda d: (said.append(d.message), d.accept()))
     gp.goto(page.url)
     gp.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
+    gp.evaluate("() => { window._fn.txRetryUnit = 1; }")  # no pauses between failed lookups
 
     def pending(where):
         """The oldest unanswered fee request to that backend, or None (a later check then fails)."""
@@ -3847,6 +3860,7 @@ def run_tests(page, base_url):
     ui.route("https://mempool.space/**", lambda route, req: route.abort())
     ui.goto(page.url)
     ui.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
+    ui.evaluate("() => { window._fn.txRetryUnit = 1; }")  # no pauses between failed lookups
     ui.select_option("#network", "mainnet")
     ui_addr = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
     ui_tr = "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr"
@@ -4787,6 +4801,7 @@ def run_tests(page, base_url):
         p.goto(base_url)
         p.wait_for_function("() => window._fn !== undefined", timeout=15000)
         p.wait_for_function("() => window._fn.networkDetected === true", timeout=15000)
+        p.evaluate("() => { window._fn.txRetryUnit = 1; }")  # no pauses between failed lookups
         return p
 
     # --- static-mode health (mode: 'static') does not enable serverMode;
