@@ -29,15 +29,23 @@ Single-page web app (formerly Bitcoin Address Sweeper) for sweeping Bitcoin addr
 
 ### Network Auto-Selection
 On load, the frontend detects the environment and auto-selects the network:
-- **Regtest server** (`/api/health` responds with 2s timeout) → selects regtest, `serverMode=true`
+- **Regtest server** (`/api/health` says `mode: "regtest"`) → selects regtest, `serverMode=true`
 - **Connect bridge** (`mode: "connect"`) → selects the bridged chain's network, `serverMode` and `serverConnectMode` true
-- **Static server** (localhost but no `/api/health`) → selects testnet4
+- **Static server** (localhost, and `/api/health` is answered below 500 with anything but a bridge's document, e.g. a 404) → selects testnet4
 - **GitHub Pages** (not localhost) → selects mainnet, removes regtest option from dropdown
 
-`serverNetwork` is the network behind `server.py` (null without one). Until `serverKnown` is true no request goes to any backend:
-lookups, Create and the tip height await `serverDetection`, fee rates are loaded by detection itself, Broadcast is disabled.
+`serverNetwork` is the network behind `server.py` (null without one). Until `backendDecided()` (`serverKnown`, or
+the selected network has a Backend override) no request goes to any backend: lookups, Create and the tip height await
+`serverReady()`, fee rates are loaded by detection itself, Broadcast is disabled.
 Lookups check after the wait that the network is still theirs. Only pages at localhost or an IP address wait, the only names
-`server.py` answers to; any other name (dustpan.byteapps.com, or a proxy with its own name) starts with `serverKnown = true`.
+`server.py` answers to; any other name (dustpan.byteapps.com, or a proxy with its own name) starts with `serverKnown = true`
+and asks `/api/health` once.
+
+**No answer is not "no bridge"**: a timeout, a lost connection or a 5xx leaves the page undecided. `detectServer()` tries three times
+(2, 5 and 8 s, 1 s between: 17 s at most), then sets `serverSilent`. The Backend line, the fetch status, Create and Broadcast say that
+nothing was sent and what to do. A click on Fetch, Import, Create, Broadcast or ↻ asks again (`serverReady(true)`); nothing else does.
+On Broadcast that click only asks; sending takes another one. An answer after the first try is `late`: a bridge for another network
+than the one shown always asks before it switches, and a plain web server leaves the network as it is. Never fall back to mempool.space here.
 
 Detection is async and rewrites `#network` when it settles. Tests that set the network must first wait on `window._fn.networkDetected` (test mode only), or the value they set gets overwritten.
 

@@ -556,8 +556,53 @@
     // /api/health's 'chain' (server/server.py --connect mode) -> this page's
     // network dropdown values.
     const CONNECT_CHAIN_TO_NETWORK = { mainnet: 'mainnet', testnet4: 'testnet', regtest: 'regtest' };
-    // Await it when serverKnown is false; it takes 2 seconds at most.
-    const serverDetection = (async function detectServer() {
+    // True after every try of a detection went without an answer. Not the same as "no
+    // node here": the page then asks nobody, says so, and the next click asks again.
+    let serverSilent = false;
+    // The first limit is for the usual case. A second tab that holds all the browser's
+    // connections, weak Wi-Fi or a busy node needs the longer ones: 17 seconds in all.
+    const HEALTH_LIMITS_MS = [2000, 5000, 8000], HEALTH_PAUSE_MS = 1000;
+    const NO_SERVER_ANSWER = "This page's own server did not answer, so nothing was sent anywhere. " +
+      'Try again, reload the page, or enter a server under Backend.';
+
+    // Whether requests for the selected network may go out. A Backend is the user's own
+    // choice, so with one it does not matter whose page this is.
+    function backendDecided() {
+      return serverKnown || !!getBackendOverride(document.getElementById('network').value);
+    }
+
+    // Returns when requests may go out, else throws. Await it before every request.
+    // `again`: the user clicked, so ask the server again if it did not answer before.
+    async function serverReady(again = false) {
+      if (backendDecided()) return;
+      if (again && serverSilent) serverDetection = detectServer(true).catch(detectFailed);
+      let over = false;
+      const end = serverDetection.then(() => { over = true; });
+      // A Backend applied meanwhile ends the wait too.
+      while (!over && !backendDecided()) await Promise.race([end, new Promise(done => setTimeout(done, 200))]);
+      if (!backendDecided()) throw Object.assign(new Error(NO_SERVER_ANSWER), { final: true, noServer: true });
+    }
+
+    // /api/health's document, null for any other answer (a plain web server), or
+    // undefined when nothing answered: a timeout, a lost connection, a 5xx.
+    async function askHealth(limit) {
+      let text;
+      try {
+        const resp = await fetch('/api/health', { signal: AbortSignal.timeout(limit) });
+        if (resp.status >= 500) return undefined;
+        text = await resp.text();
+      } catch { return undefined; }
+      try {
+        const data = JSON.parse(text);
+        return data && data.status === 'ok' ? data : null;
+      } catch { return null; }
+    }
+
+    const detectFailed = e => console.error('[detectServer]', e && e.name);
+    let serverDetection = detectServer().catch(detectFailed);
+    // `late`: the user may be at work on the page by now. Then no network is chosen for
+    // them: a bridge for another one asks first, a plain web server changes nothing.
+    async function detectServer(late = false) {
       // Offline build: no server can ever answer, and the file:// origin
       // can't make the request anyway -- skip it outright rather than
       // letting it fail, so a Tails/Tor Browser session never fires a single
@@ -574,27 +619,36 @@
         networkDetected = true;
         return;
       }
-      let mode = null;
-      let chain = null;
-      try {
-        const resp = await fetch('/api/health', { signal: AbortSignal.timeout(2000) });
-        const data = await resp.json();
-        if (data.status === 'ok') {
-          // 'mode' is the current health contract (static/regtest/connect).
-          // A legacy response carrying only 'regtest: true' (no 'mode') is
-          // treated as regtest, same as before.
-          mode = data.mode || (data.regtest ? 'regtest' : 'static');
-          chain = data.chain || null;
-        }
-      } catch { mode = null; }
+      serverSilent = false;
+      if (late) updateBackendSummary();
+      let health = await askHealth(HEALTH_LIMITS_MS[0]);
+      for (const limit of serverKnown ? [] : HEALTH_LIMITS_MS.slice(1)) {
+        if (health !== undefined) break;
+        late = true;
+        await new Promise(done => setTimeout(done, HEALTH_PAUSE_MS));
+        health = await askHealth(limit);
+      }
+      if (health === undefined && !serverKnown) {
+        serverSilent = true;
+        updateBackendSummary();
+        return;
+      }
+      // 'mode' is the current health contract (static/regtest/connect).
+      // A legacy response carrying only 'regtest: true' (no 'mode') is
+      // treated as regtest, same as before.
+      const mode = health ? health.mode || (health.regtest ? 'regtest' : 'static') : null;
+      const chain = health ? health.chain || null : null;
       serverMode = mode === 'regtest' || mode === 'connect';
       serverConnectMode = mode === 'connect';
       if (serverMode) serverNetwork = (serverConnectMode && CONNECT_CHAIN_TO_NETWORK[chain]) || 'regtest';
       serverKnown = true;
 
       const networkEl = document.getElementById('network');
+      const shown = networkEl.value;
       if (serverNetwork) {
         networkEl.value = serverNetwork;
+      } else if (late) {
+        // stays as it is
       } else if (isLocalhost) {
         networkEl.value = 'testnet';
       } else if (!window.__TEST_MODE__) {
@@ -604,21 +658,24 @@
         networkEl.value = 'mainnet';
       }
       const detected = networkEl.value;
-      networkEl.dispatchEvent(new Event('change'));
-      if (networkEl.value !== detected) {  // the user declined the switch; nothing was loaded yet
+      const same = late && detected === shown;  // no event: it would empty the Backend box
+      if (!same) networkEl.dispatchEvent(Object.assign(new Event('change'), { late }));
+      if (same || networkEl.value !== detected) {  // or the user declined the switch; nothing was loaded yet
         updateBackendSummary();
         fetchFeeRates();
         fetchTipHeight();
       }
-      // Update broadcast button label now that serverMode is known
-      if (typeof updateBroadcastButton === 'function') updateBroadcastButton();
+      // The Broadcast button now says where it sends to: time to read it, also for the
+      // second click of a double-click on "Ask again".
+      if (finalTxHex) finalTransactionShown();
+      else updateBroadcastButton();
       networkDetected = true;
-    })().catch(e => console.error('[detectServer]', e && e.name));
+    }
 
     // Whether `base` is this page's own server.py, also when typed as a Backend.
     // It counts localhost and 127.0.0.1 as one host, so this does too.
     function isPageServer(base) {
-      if (!serverMode) return false;
+      if (!serverMode && serverKnown) return false;  // not known yet: its own /api can only be a bridge
       const own = new URL('/api', location.href), u = new URL(base, location.href);
       return u.protocol === own.protocol && u.port === own.port && u.pathname.replace(/\/+$/, '') === own.pathname &&
         (u.hostname === own.hostname || (isLocalhost && /^(localhost|127\.0\.0\.1)$/.test(u.hostname)));
@@ -627,7 +684,7 @@
     // scantxoutset (server/server.py --connect) is synchronous and can take
     // MINUTES against a mainnet node's full UTXO set; the regular ~15s
     // address-fetch timeout applies to every other backend.
-    function scansSlowly(base) { return serverConnectMode && isPageServer(base); }
+    function scansSlowly(base) { return (serverConnectMode || !serverKnown) && isPageServer(base); }
     function utxoFetchTimeoutMs(base = getMempoolBaseUrl()) {
       return scansSlowly(base) ? 600000 : 15000;
     }
@@ -691,7 +748,7 @@
       if (rawTxCache.has(want)) return rawTxCache.get(want);
       if (window.__OFFLINE_BUILD__) throw new Error('Offline build: no network lookups');
       const stop = sessionStop.signal;
-      if (!serverKnown) await serverDetection;
+      await serverReady();
       // The network changed meanwhile: this transaction is not the new backend's business.
       if (stop.aborted) throw new Error('Cancelled');
       const base = getMempoolBaseUrl();
@@ -1129,6 +1186,11 @@
 
     // What the selected network uses without a saved override.
     function defaultBackendName() {
+      if (serverSilent) {
+        return "none. This page's own server did not answer, so nothing was sent anywhere. " +
+          'Try again, reload the page, or enter a server here.';
+      }
+      if (!serverKnown) return 'looking for your node…';
       return document.getElementById('network').value === serverNetwork
         ? 'your node, through server.py (default)' : 'mempool.space (default)';
     }
@@ -1138,7 +1200,7 @@
       const override = getBackendOverride(net);
       const summaryEl = document.getElementById('backendSummary');
       updateBroadcastButton();  // it names the backend too
-      if (!override) { summaryEl.textContent = serverKnown ? defaultBackendName() : 'looking for your node…'; return; }
+      if (!override) { summaryEl.textContent = defaultBackendName(); return; }
       try { summaryEl.textContent = new URL(override).host; }
       catch { summaryEl.textContent = override; }
     }
@@ -1196,7 +1258,7 @@
       const net = document.getElementById('network').value;
       setBackendOverride(net, null);
       document.getElementById('backendUrl').value = '';
-      document.getElementById('backendStatus').textContent = `Reset to ${defaultBackendName()}.`;
+      document.getElementById('backendStatus').textContent = serverKnown ? `Reset to ${defaultBackendName()}.` : 'Removed.';
       updateBackendSummary();
       fetchFeeRates();
     }
@@ -1246,7 +1308,10 @@
       // the offline-init block below, which hides the preset buttons and
       // defaults the field to 1 sat/vB).
       if (window.__OFFLINE_BUILD__) return;
-      if (!serverKnown) return;  // detectServer() loads them
+      if (!backendDecided()) {  // detectServer() loads them, or Backend's Apply
+        if (feeRates) { feeKey = null; clearFeeRates('--'); }  // from a Backend that was just removed
+        return;
+      }
       const buttons = document.querySelectorAll('.fee-preset');
       const base = getMempoolBaseUrl();
       const key = currentFeeKey(), seq = ++feeSeq;
@@ -1358,8 +1423,9 @@
       const lookup = beginLookup();
       let added = false;
       try {
-        if (!serverKnown) {
-          await serverDetection;
+        if (!backendDecided()) {
+          statusEl.textContent = 'Looking for your node…';
+          await serverReady(true);
           if (lookup.stale()) return lookup.cancelled(LOOKUP_CANCELLED);
         }
         const base = getMempoolBaseUrl();
@@ -1423,7 +1489,7 @@
           if (!added) lookup.cancelled(LOOKUP_CANCELLED);
           return;
         }
-        statusEl.textContent = err.tooMany ? err.message : `Error: ${err.message}`;
+        statusEl.textContent = err.tooMany || err.noServer ? err.message : `Error: ${err.message}`;
       }
     }
 
@@ -1705,7 +1771,10 @@
         .map(k => { const [c, i] = k.split('/').map(Number); return hdDerive(hd.type, c, i); })
         .sort((a, b) => a.chain - b.chain || a.index - b.index);
       try {
-        if (!serverKnown) await serverDetection;  // the loop below does not start if stopped()
+        if (!backendDecided()) {
+          go.textContent = 'Looking for your node…';
+          await serverReady(true);  // the loop below does not start if stopped()
+        }
         const base = getMempoolBaseUrl();
         // server.py looks UTXOs up with bitcoind's scantxoutset, which
         // allows only one scan at a time.
@@ -1829,7 +1898,8 @@
         hdRenderList();
         hdShowStatus(statusEl.textContent);
       } catch (err) {
-        statusEl.textContent = 'Error: ' + err.message;
+        if (err.noServer && lookup.stale()) lookup.cancelled(LOOKUP_CANCELLED);
+        else statusEl.textContent = err.noServer ? err.message : 'Error: ' + err.message;
         if (hd.selected !== session) return;
         hdShowStatus(statusEl.textContent);
         hd.busy = false; hdCounts();
@@ -1880,8 +1950,9 @@
 
       const lookup = beginLookup();
       try {
-        if (!serverKnown) {
-          await serverDetection;
+        if (!backendDecided()) {
+          statusEl.textContent = 'Looking for your node…';
+          await serverReady(true);
           if (lookup.stale()) return lookup.cancelled(LOOKUP_CANCELLED);
         }
         const base = getMempoolBaseUrl();
@@ -1957,7 +2028,9 @@
         updateStepLayout();
       } catch (err) {
         if (lookup.stale()) return lookup.cancelled(LOOKUP_CANCELLED);
-        statusEl.textContent = err.wholeSentence ? err.message : 'Error: ' + err.message;
+        // The key was taken out of the field at the start.
+        if (err.noServer) statusEl.textContent = `${err.message} Then enter the key again.`;
+        else statusEl.textContent = err.wholeSentence ? err.message : 'Error: ' + err.message;
       }
     }
 
@@ -2351,14 +2424,14 @@
     function updateBroadcastButton() {
       const button = document.getElementById('broadcastTx');
       const sending = sends.has(finalTxHex);
-      button.disabled = sending || !serverKnown || performance.now() < finalShown.from;
+      button.disabled = sending || (!backendDecided() && !serverSilent) || performance.now() < finalShown.from;
       button.textContent = sending ? 'Broadcasting…' : broadcastLabel();
     }
 
     // Behind the disabled button: an event can still be delivered late.
     function clickedTooEarly(event) {
       const now = performance.now();
-      if (!serverKnown || now < finalShown.from) return true;
+      if (now < finalShown.from) return true;
       // Queued clicks arrive at once when the page is free again. A minute later an
       // early time can only be a wrong clock, which must not block the button for good.
       const made = event ? event.timeStamp : 0;
@@ -4658,10 +4731,11 @@
         // Offline build: no network to fetch from. missingPrevTxProblem() below
         // refuses the coins that cannot do without.
         if (!window.__OFFLINE_BUILD__) {
-          if (!serverKnown) {
+          if (!backendDecided()) {
             showProgress('Looking for your node…');
-            await serverDetection;
+            const silent = await serverReady(true).then(() => null, e => e);
             if (pageSession !== session) return;
+            if (silent) return alert(`Nothing was created.\n\n${silent.message}`);
           }
           await fetchAllNonWitnessUtxos((checked, total, stalled) => showProgress(
             stalled ? `${serverName()}: no answer, retrying…` : `Checking coins: ${checked.toLocaleString('en-US')} of ${total.toLocaleString('en-US')}`)).catch(() => {});
@@ -5089,7 +5163,7 @@
     // node must not be sent there, and regtest is not on it.
     function explorerTxUrl(txid) {
       const net = document.getElementById('network').value;
-      if (window.__OFFLINE_BUILD__ || serverMode || getBackendOverride(net)) return null;
+      if (window.__OFFLINE_BUILD__ || serverMode || !serverKnown || getBackendOverride(net)) return null;
       return net === 'mainnet' ? `https://mempool.space/tx/${txid}`
         : net === 'testnet' ? `https://mempool.space/testnet4/tx/${txid}` : null;
     }
@@ -5098,6 +5172,18 @@
     document.getElementById('broadcastTx').onclick = async (event) => {
       if (clickedTooEarly(event) || sends.has(finalTxHex)) return;
       if (!finalTxHex) return alert("No finalized transaction available");
+      // This click only asks the server again. Once it is known where the button sends
+      // to, the button says so and waits for a click of its own.
+      if (!backendDecided()) {
+        const session = pageSession;
+        const silent = serverSilent && await serverReady(true).then(() => null, e => e);
+        if (silent && pageSession === session) {
+          alert("Not broadcast: this page's own server did not answer, so nothing was sent anywhere.\n\n" +
+            'Try again, or enter a server under Backend. You can also download the transaction and broadcast it ' +
+            'elsewhere. Reloading the page may help too, but it removes this transaction, so download it first.');
+        }
+        return;
+      }
       const witErr = checkFinalTx(finalTxHex, finalPsbt);
       if (witErr) return alert('Not broadcasting:\n\n' + witErr);
       // Final H4 guard: never broadcast a substituted final tx.
@@ -5380,7 +5466,10 @@
         }
       });
     });
-    document.getElementById('refreshFees').addEventListener('click', fetchFeeRates);
+    document.getElementById('refreshFees').addEventListener('click', () => {
+      serverReady(true).catch(() => {});  // the Backend line tells
+      fetchFeeRates();
+    });
 
     // Backend collapsible toggle
     const backendToggle = document.getElementById('backendToggle');
@@ -5580,14 +5669,14 @@
       // local regtest one used to stamp a mainnet height onto a regtest tx,
       // which the node rejected as non-final.
       const seq = ++tipFetchSeq;
-      if (!serverKnown) await serverDetection;  // it asks too, then this one is superseded
+      await serverReady().catch(() => {});  // detection asks too, then this one is superseded
       let h = null;
       // Two attempts with a generous per-attempt timeout: mempool.space
       // normally answers in ~1s but can stall well past 5s when rate-limited,
       // and an aborted attempt shows in devtools as a "cancelled" request
       // with the height stuck on "unknown".
       for (let attempt = 0; attempt < attempts && h === null; attempt++) {
-        if (seq !== tipFetchSeq) return tipHeight;  // superseded mid-retry
+        if (seq !== tipFetchSeq || !backendDecided()) return tipHeight;  // superseded mid-retry, or the Backend was removed
         try {
           const base = getMempoolBaseUrl();
           const resp = await fetch(`${base}/blocks/tip/height`, { signal: AbortSignal.timeout(timeoutMs) });
@@ -5640,6 +5729,7 @@
     });
     document.getElementById('refreshLocktime').addEventListener('click', () => {
       locktimeAuto = true;
+      serverReady(true).catch(() => {});  // fetchTipHeight() waits for the answer
       fetchTipHeight();
       hidePsbtResult();
     });
@@ -5660,6 +5750,11 @@
     // the burst against mempool.space's rate limiting (and its result would
     // be discarded by the sequence guard anyway).
     fetchFeeRates();
+    // Until then the page says that it is looking; a saved Backend is used at once.
+    if (!serverKnown) {
+      loadBackendForNetwork();
+      fetchTipHeight();
+    }
 
     // Fetch UTXOs button
     document.getElementById('fetchUtxosBtn').addEventListener('click', fetchUtxos);
@@ -5676,7 +5771,9 @@
     function broadcastLabel() {
       if (window.__OFFLINE_BUILD__) return 'Copy / download & broadcast from an online device';
       const net = document.getElementById('network').value;
-      if (!serverKnown) return 'Looking for your node…';
+      if (!backendDecided()) {
+        return serverSilent ? "Nothing sent: this page's server did not answer. Ask again" : 'Looking for your node…';
+      }
       if (net === serverNetwork && !serverConnectMode && !getBackendOverride(net)) return 'Broadcast via regtest';
       if (serverName() !== 'mempool.space') return 'Broadcast via your node';
       if (net === 'testnet') return 'Broadcast via mempool.space (testnet4)';
@@ -5714,8 +5811,9 @@
       const changed = e.target.value !== previousNetwork;
       const hasUtxos = document.querySelectorAll('#utxoContainer [data-utxo]').length > 0;
       const hasPsbt = !!lastPsbt || !!finalPsbt || !!finalTxHex;
-      if (changed && (hasUtxos || hasPsbt)) {
-        if (!confirm('Switching networks will clear all inputs, outputs, and PSBTs. Continue?')) {
+      if (changed && (hasUtxos || hasPsbt || e.late)) {
+        const why = e.late ? `This page's own server has answered: your node is on ${e.target.selectedOptions[0].text}. ` : '';
+        if (!confirm(why + 'Switching networks will clear all inputs, outputs, and PSBTs. Continue?')) {
           e.target.value = previousNetwork;
           return;
         }
