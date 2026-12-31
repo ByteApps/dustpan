@@ -37,7 +37,7 @@ Both approaches work through the same Combine & Finalize step.
 - **Optional tip** with preset percentages (0.99%, 0.5%, 0.1%) and per-network donation addresses -- included as a PSBT output only when sats > 0
 - **Output percentage labels** showing each output's share of total input, with a Wipe option to sweep remaining balance
 - **QR code display** using [BBQr](https://bbqr.org/) protocol for air-gapped signing with hardware wallets like Coldcard Q (auto-splits large PSBTs into animated multi-part QR sequences)
-- **QR code scanning** to upload signed PSBTs from hardware wallets via camera, with BBQr multi-part support and progress bar -- combine QR-scanned and file-uploaded PSBTs from different sources
+- **QR code scanning** to upload signed PSBTs from hardware wallets via camera, with multi-part support (BBQr, and UR as shown by SeedSigner and Passport) and progress bar -- combine QR-scanned and file-uploaded PSBTs from different sources
 - **Camera scanning on the Create step** -- scan an address, WIF, xpub, BIP21 URI, or paper-wallet sweep URL straight into the fetch box
 - **Hardware wallet support** with BIP32 derivation paths, master fingerprint input (per xpub source, auto-propagated to all UTXOs), and xpub auto-derivation of compressed public keys (supports xpub/ypub/zpub/vpub/tpub/upub formats via SLIP-132 normalization)
 - **CLI signing tool** (`tools/sign-psbt.py`) for hot wallet signing with WIF keys
@@ -146,7 +146,7 @@ Use this when the keys live in a hardware or software wallet rather than on pape
 
 1. Add the inputs manually (txid / vout / value / scriptPubKey). For a signer that matches inputs by key origin (e.g. a hardware wallet), also fill the input's fingerprint / derivation path / pubkey fields; for a signer that matches by address (Bitcoin Core's `walletprocesspsbt`, Sparrow or Electrum with the keys loaded), tick the **"Inputs with no private key and no key origin will be signed by a software wallet..."** checkbox instead.
 2. Add outputs, fee rate, and lock time as above, then click **Create PSBT**. Show the PSBT as an animated QR (**Show QR Code**) or download the `.psbt` file to the USB stick.
-3. Sign it in the other wallet (e.g. a Coldcard Q scans the QR directly; Sparrow opens the file). Bring the signed PSBT back the same way -- the Broadcast step's upload section accepts files and scans QR codes, including multi-part BBQr.
+3. Sign it in the other wallet (e.g. a Coldcard Q scans the QR directly; Sparrow opens the file). Bring the signed PSBT back the same way -- the Broadcast step's upload section accepts files and scans QR codes, including multi-part BBQr and UR.
 4. Click **Combine & Finalize**, verify the Transaction Preview, and hand the finished transaction out via QR or `.txn` exactly as in Example 1. Mixed sweeps work too: rows that *do* have a WIF are signed in the page automatically at the combine step.
 
 **Tip for both flows:** double-check the scriptPubKey you typed -- an input whose script doesn't match its address simply can't be signed, and offline there's no fetch step to catch the typo for you. The Transaction Preview on both steps shows amounts, addresses, and the fee before anything leaves the page.
@@ -382,6 +382,7 @@ the reasoning behind each one.
 - **Frontend**: `index.html` + `app.js` (sweeper) + `donate.html` + `donate.js`, no build step. A strict `Content-Security-Policy` meta tag on every page (`script-src 'self'`, no inline scripts) is why the app logic lives in `app.js` rather than inline — see "Content Security Policy" above.
 - **JS Libraries** (vendored locally into `vendor/deps.js`/`vendor/jsqr.js`, built from hash-pinned npm tarballs — see `vendor/pins.json`): [bitcoinjs-lib](https://github.com/bitcoinjs/bitcoinjs-lib) v7.0.1, [bip32](https://github.com/bitcoinjs/bip32) v5.0.1, [bs58check](https://github.com/bitcoinjs/bs58check) v3.0.1, [ecpair](https://github.com/bitcoinjs/ecpair) v3.0.0, [bbqr](https://github.com/coinkite/BBQr), [jsQR](https://github.com/cozmo/jsQR)
 - **QR Generator**: Custom `qr_generator.js` (shared with [bitcoin-gift-paper-wallet](https://github.com/ByteApps/bitcoin-gift-paper-wallet))
+- **UR decoder**: Custom `ur_decoder.js`, written from the Blockchain Commons specifications (no dependencies)
 - **Dev Server**: Python stdlib (`http.server`) + Bitcoin Core RPC
 - **Tests**: [Playwright](https://playwright.dev/python/) (Python sync API)
 

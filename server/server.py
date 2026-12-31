@@ -70,6 +70,7 @@ _STATIC_ALLOW_EXACT = frozenset({
     "app.js",
     "donate.js",
     "qr_generator.js",
+    "ur_decoder.js",
     "LICENSE",
     "README.md",
     "favicon.ico",

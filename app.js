@@ -265,6 +265,7 @@
     let scannerStream = null;
     let scannerAnimFrame = null;
     let bbqrParts = [];
+    const urDecoder = URDecoder.create();
 
     // Fetch QR scanner (separate from PSBT scanner)
     let fetchScannerStream = null;
@@ -423,6 +424,7 @@
       const video = document.getElementById('qrVideo');
       const progress = document.getElementById('qrScanProgress');
       bbqrParts = [];
+      urDecoder.reset();
       document.getElementById('qrProgressBarContainer').style.display = 'none';
       document.getElementById('qrProgressBar').style.width = '0%';
       progress.textContent = 'Starting camera...';
@@ -451,6 +453,9 @@
     }
 
     function stopQrScanner() {
+      // First, so that the parts go even if the camera cannot be stopped
+      bbqrParts = [];
+      urDecoder.reset();
       if (scannerAnimFrame) {
         cancelAnimationFrame(scannerAnimFrame);
         scannerAnimFrame = null;
@@ -464,7 +469,6 @@
       document.getElementById('qrScannerArea').style.display = 'none';
       blankCanvas('qrScanCanvas');
       document.getElementById('scanQrBtn').textContent = '\u{1F4F7} Scan QR Code';
-      bbqrParts = [];
     }
 
     function scanFrame() {
@@ -498,6 +502,11 @@
       // BBQr frame
       if (data && data.startsWith('B$')) {
         handleBBQrPart(data);
+        return;
+      }
+      // UR frame (SeedSigner, Passport)
+      if (URDecoder.isUR(data)) {
+        handleURPart(data);
         return;
       }
       // Try raw binary PSBT (byte-mode QR from hardware wallets like Coldcard Q)
@@ -606,6 +615,51 @@
           bbqrParts = [];
           bar.style.width = '0%';
         }
+      }
+    }
+
+    // What else wallets show as a UR code, for the message
+    const UR_TYPE_NAMES = {
+      'crypto-account': 'an account', 'account-descriptor': 'an account', 'crypto-multi-accounts': 'a list of accounts',
+      'crypto-hdkey': 'an extended key', 'hdkey': 'an extended key',
+      'crypto-output': 'a wallet descriptor', 'output-descriptor': 'a wallet descriptor',
+      'crypto-address': 'an address', 'address': 'an address',
+      'crypto-seed': 'a seed', 'seed': 'a seed', 'crypto-bip39': 'seed words',
+      'crypto-sskr': 'a share of a seed', 'sskr': 'a share of a seed',
+      'crypto-eckey': 'a key', 'eckey': 'a key',
+    };
+
+    function handleURPart(data) {
+      const progress = document.getElementById('qrScanProgress');
+      const bar = document.getElementById('qrProgressBar');
+      const result = urDecoder.receive(data);
+      if (result.state === 'progress') {
+        document.getElementById('qrProgressBarContainer').style.display = '';
+        // Mixed parts count in the bar at once, in the text when they are solved
+        bar.style.width = `${(result.useful / result.total) * 100}%`;
+        progress.textContent = `Recovered ${result.recovered} of ${result.total} parts`;
+      } else if (result.state === 'other-type') {
+        const name = Object.hasOwn(UR_TYPE_NAMES, result.type) ? UR_TYPE_NAMES[result.type] : 'something else';
+        progress.textContent = `This QR code is ${name} (${result.type}), not a signed PSBT`;
+      } else if (result.state === 'refused') {
+        if (result.reason === 'too-large') {
+          progress.textContent = 'This UR code is too large (more than 2 MB or 4,000 parts)';
+        } else if (result.reason === 'damaged') {
+          bar.style.width = '0%';
+          progress.textContent = 'The scanned parts do not fit together. Starting again...';
+        } else if (result.reason === 'other-content') {
+          bar.style.width = '0%';
+          progress.textContent = 'This QR code holds other data, not a PSBT. Starting again...';
+        } else if (bar.style.width === '0%' || !bar.style.width) {
+          progress.textContent = 'This UR code could not be read. Hold the camera still...';
+        }
+      } else if ([0x70, 0x73, 0x62, 0x74, 0xff].every((byte, i) => result.bytes[i] === byte)) {
+        progress.textContent = 'UR scan complete!';
+        addPsbtToList(`UR scan (${result.total} ${result.total === 1 ? 'part' : 'parts'}, PSBT)`, 'qr', result.bytes);
+        stopQrScanner();
+      } else {
+        bar.style.width = '0%';
+        progress.textContent = `This QR code holds other data (${result.type}), not a PSBT`;
       }
     }
 
@@ -6704,7 +6758,7 @@
         getAvailableSats, estimateVsize, gatherOutputs, updateOutputPercentages,
         handleWipeToggle, recalcWipeOutput, renderQrToCanvas, hidePsbtResult,
         addPsbtToList, removePsbtFromList, renderPsbtList,
-        handleScannedQR, handleBBQrPart,
+        handleScannedQR, handleBBQrPart, handleURPart,
         startQrScanner, stopQrScanner,
         // Fetch QR scanner
         parseFetchQrData, handleFetchScannedQR,
