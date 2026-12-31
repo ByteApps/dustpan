@@ -316,10 +316,12 @@ const URDecoder = (function () {
     return frame;
   }
 
+  const isPsbt = bytes => [0x70, 0x73, 0x62, 0x74, 0xff].every((byte, i) => bytes[i] === byte);
+
   function create() {
     let current = null;    // { id, parts }: the message being put together
     let stranger = null;   // the last frame, when it belongs to another message
-    let failed = null;     // { id, seqNum, reason }: the frame that showed that a whole message is bad
+    let failed = null;     // { id, seqNum, reason }: the frame that completed a message without a PSBT
     // The camera reads each code several times. Only frames that count are remembered: any
     // other text can be a seed, and must not stay in memory.
     let lastText = null, lastResult = null;
@@ -368,9 +370,12 @@ const URDecoder = (function () {
         let reason = 'damaged';
         if (message) {
           try {
-            return unwrap(frame.type, message, frame.total);
-          } catch {
-            reason = 'other-content';
+            const result = unwrap(frame.type, message, frame.total);
+            if (!isPsbt(result.bytes)) failed = { id: frame.message, seqNum: frame.seqNum, reason: 'other-content' };
+            return result;
+          } catch (err) {
+            if (!(err instanceof Refused)) throw err;
+            reason = err.message === 'too-large' ? 'too-large' : 'other-content';
           }
         }
         failed = { id: frame.message, seqNum: frame.seqNum, reason };

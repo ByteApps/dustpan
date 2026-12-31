@@ -1665,6 +1665,11 @@ def run_tests(page, base_url):
          run["results"][9] == {"state": "refused", "reason": "damaged"} and run["used"] == 20
          and run["last"].get("bytes") == ten["hex"], f"{run['used']} {str(run['results'][9])[:100]}")
 
+    run = ur_run(poisoned + poisoned[-1:] + frames)[0]
+    test("UR: a good scan also succeeds after the last bad part was seen twice",
+         run["results"][9:11] == [{"state": "refused", "reason": "damaged"}] * 2 and run["used"] == 21
+         and run["last"].get("bytes") == ten["hex"], f"{run['used']} {str(run['results'][9:11])[:120]}")
+
     # The checksum is right, but the message is not one byte string
     odd_messages = {"an array": b"\x81" + message, "a tag": b"\xd9\x01\x36" + message, "two byte strings": message + message}
     odd_frames = {name: [ur_part(i + 1, 10, len(m), zlib.crc32(m), m[i * n:(i + 1) * n].ljust(n, b"\x00")) for i in range(10)]
@@ -1747,6 +1752,9 @@ def run_tests(page, base_url):
          == "This QR code is something else (constructor), not a signed PSBT")
     test("UR page: other data of type bytes is no PSBT", scan(*ur["text_bytes_type"])[-1]
          == ["This QR code holds other data (bytes), not a PSBT", "0%"])
+    said = scan(*ur["text_bytes_type"], ur["text_bytes_type"][-1])
+    test("UR page: and it still says so while the last part is filmed again", said[-1]
+         == ["This QR code holds other data, not a PSBT. Starting again...", "0%"], f"{said[-2:]}")
     last_part = odd_frames["an array"][-1].upper()
     said = scan(*odd_frames["an array"], last_part, last_part)
     test("UR page: a whole message that is no byte string says so, and the bar goes back; it stays while the last part is filmed",
