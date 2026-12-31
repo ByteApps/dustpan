@@ -4222,6 +4222,7 @@ def backend_sections(browser, base):
             self.origin = url.rsplit("/", 1)[0]
             self.health, self.held, self.asked = health, [], []
             self.utxos, self.txs, self.dialogs, self.accept = {}, {}, [], True
+            self.fees = {}  # backend -> [fastest, half hour, hour]; else 3, 2, 1
             self.ctx = browser.new_context()
             page = self.page = self.ctx.new_page()
             page.add_init_script("""window.__TEST_MODE__ = true;
@@ -4306,7 +4307,8 @@ def backend_sections(browser, base):
             if url.endswith("/blocks/tip/height"):
                 return rt.fulfill(status=200, content_type="text/plain", headers=cors, body="900000")
             if url.endswith("/v1/fees/recommended"):
-                return rt.fulfill(status=200, content_type="application/json", headers=cors, body='{"fastestFee":3,"halfHourFee":2,"hourFee":1}')
+                rates = self.fees.get(url[:-len("/v1/fees/recommended")], [3, 2, 1])
+                return rt.fulfill(status=200, content_type="application/json", headers=cors, body=json.dumps(dict(zip(("fastestFee", "halfHourFee", "hourFee"), rates))))
             return rt.abort()
 
         def new_key(self, kind):
@@ -5030,6 +5032,214 @@ def backend_sections(browser, base):
     v.page.wait_for_timeout(1000)
     test("the Backend goes while Broadcast asks a question: nothing is sent, the button names the new destination",
          ready and v.page.evaluate("() => ASKED") == 1 and v.posts() == [] and v.button("Broadcast via mempool.space"), f"{ready} {v.posts()} {v.shows()}")
+    MOVED = "Nothing was sent, because the server changed meanwhile: check the button, then click it again."
+    test("and the page says so", v.page.text_content("#broadcastResult") == MOVED, v.page.text_content("#broadcastResult"))
+    v.page.click("#broadcastTx")
+    v.page.wait_for_timeout(1000)
+    test("the next click sends it there, and the answer takes the sentence's place", v.posts() == [f"POST {PUBLIC['mainnet']}/tx"]
+         and v.page.text_content("#broadcastResult").startswith("Broadcasted TXID:"), f"{v.posts()} {v.page.text_content('#broadcastResult')}")
+    v.close()
+
+    # The same after a send whose outcome is unknown: that message stays
+    v = Visit(None, {"mainnet": OWN})
+    v.page.select_option("#network", "mainnet")
+    v.page.route("**/api/tx", lambda rt: rt.fulfill(status=502, headers={"Access-Control-Allow-Origin": "*"}, body="bad gateway"))
+    v.fetch(v.new_key("p2wpkh")["wif"])
+    v.form()
+    v.page.click("#createPsbt")
+    v.page.wait_for_function("() => window._fn.finalTxHex", timeout=10000)
+    v.button(NODE)
+    v.page.click("#broadcastTx")
+    v.page.wait_for_timeout(500)
+    unknown = v.page.text_content("#broadcastResult")
+    ready = v.button(NODE)
+    v.page.evaluate("""() => { window._fn.addOutput(null, T.key('p2wpkh').address, 1000); window.ASKED = 0;
+      window.confirm = () => { ASKED++; localStorage.removeItem('dustpan.backend.mainnet'); return true; }; }""")
+    v.page.click("#broadcastTx")
+    v.page.wait_for_timeout(1000)
+    test("the same after a send with an unknown outcome: that message stays", ready and "its outcome is unknown" in unknown
+         and v.page.evaluate("() => ASKED") == 1 and v.button("Broadcast via mempool.space") and v.page.text_content("#broadcastResult") == unknown,
+         f"{ready} {unknown[:80]} / {v.page.text_content('#broadcastResult')[:80]}")
+    v.close()
+
+    CORS = {"Access-Control-Allow-Origin": "*"}
+
+    def own_mainnet():
+        """A page with no server of its own, on mainnet with a saved Backend."""
+        v = Visit(None, {"mainnet": OWN})
+        v.page.select_option("#network", "mainnet")
+        v.page.wait_for_timeout(300)
+        return v
+
+    def apply_here(page, backend):
+        page.fill("#backendUrl", backend)
+        page.click("#backendApply")
+        page.wait_for_function("() => /^Connected/.test(document.getElementById('backendStatus').textContent)", timeout=10000)
+
+    def until(page, js, wanted):
+        """Waits for this value: another tab's change can take a while to arrive. The checks report it if it never does."""
+        try:
+            page.wait_for_function(f"(wanted) => JSON.stringify(({js})()) === wanted", arg=json.dumps(wanted, separators=(",", ":")), timeout=8000)
+        except PlaywrightTimeoutError:
+            pass
+
+    # The Backend changes and changes back while Create looks up: some txids were never
+    # asked for, and with a Backend these coins would be signed without a question
+    HOST = "() => document.getElementById('backendSummary').textContent"
+    for what in ("in the page", "in another tab", "with no answer in between"):
+        v = own_mainnet()
+        page, prevs = v.page, {}
+        for _ in range(8):
+            k = v.new_key("p2wpkh")
+            prevs[k["txid"]], v.txs[k["txid"]] = k["prev"], "hold"
+            page.evaluate("() => T.addRow(K, true)")
+        v.form()
+        v.dialogs.clear()
+        page.click("#createPsbt")
+        page.wait_for_timeout(500)
+        lookups, v.held = v.held, []
+        v.txs.update(prevs)
+        v.asked.clear()
+        if what == "in another tab":
+            tab = v.other_tab(OWN2)
+        else:
+            apply_here(page, OWN2)
+        until(page, HOST, "127.0.0.1:7")
+        away = page.evaluate(HOST)
+        if what != "with no answer in between":
+            for rt in lookups[:5]:
+                rt.abort()
+            page.wait_for_timeout(300)
+        waits = page.is_disabled("#createPsbt")
+        if what == "in another tab":
+            apply_here(tab, OWN)
+            tab.close()
+        else:
+            apply_here(page, OWN)
+        until(page, HOST, "127.0.0.1:9")
+        back = page.evaluate(HOST)
+        for rt in lookups if what == "with no answer in between" else lookups[5:]:
+            txid = rt.request.url.split("/tx/")[1].split("/")[0]
+            rt.fulfill(status=200, content_type="text/plain", headers=CORS, body=prevs[txid])
+        page.wait_for_timeout(1000)
+        asked = [a for a in v.asked if "/tx/" in a]
+        made = bool(page.evaluate("() => window._fn.finalTxHex || window._fn.lastPsbt"))
+        setup = len(lookups) == 6 and waits and [away, back] == ["127.0.0.1:7", "127.0.0.1:9"]
+        if what == "with no answer in between":
+            test("control: a Backend changes and changes back, unnoticed: every txid is asked of the same server, Create goes on",
+                 setup and made and len(asked) == 2 and v.elsewhere(OWN2) and [a for a in asked if not a.startswith(f"GET {OWN}/")] == []
+                 and ("alert", CHANGED) not in v.dialogs, f"{setup} {made} {asked} {v.dialogs}")
+            v.close()
+            continue
+        test(f"the Backend changes and changes back {what} while Create looks up: nothing is signed, the page says why",
+             setup and not made and asked == [] and v.dialogs == [("alert", CHANGED)], f"{setup} {away} {back} {made} {asked} {v.dialogs}")
+        v.asked.clear()
+        v.dialogs.clear()
+        page.click("#createPsbt")
+        page.wait_for_timeout(1000)
+        asked = [a for a in v.asked if "/tx/" in a]
+        test(f"{what}: the next click asks for the seven that are missing, and goes on", bool(page.evaluate("() => window._fn.finalTxHex"))
+             and len(set(asked)) == len(asked) == 7 and [a for a in asked if not a.startswith(f"GET {OWN}/")] == []
+             and page.evaluate("(ids) => ids.every(id => window._fn.rawTxCache.has(id))", list(prevs)), f"{asked} {v.dialogs}")
+        v.close()
+
+    # Another tab changes the Backend: this one shows it and takes its fee rates
+    FEES = """() => [document.querySelector('.fee-preset').textContent, document.getElementById('feeRate').value,
+      document.getElementById('backendUrl').value, document.getElementById('backendSummary').textContent]"""
+    v = own_mainnet()
+    page = v.page
+    v.fees = {OWN2: [10, 8, 5], PUBLIC["mainnet"]: [30, 20, 15]}
+    before = page.evaluate(FEES)
+    tab = v.other_tab(OWN2)
+    until(page, FEES, ["Fast: 10", "5", OWN2, "127.0.0.1:7"])
+    test("another tab applies a Backend: this tab has its fee rates, its address and its name", before == ["Fast: 3", "1", OWN, "127.0.0.1:9"]
+         and page.evaluate(FEES) == ["Fast: 10", "5", OWN2, "127.0.0.1:7"], f"{before} {page.evaluate(FEES)}")
+    page.fill("#feeRate", "7")
+    page.fill("#backendUrl", "http://localhost:1")  # it has the focus now
+    apply_here(tab, OWN)
+    until(page, FEES, ["Fast: 3", "7", "http://localhost:1", "127.0.0.1:9"])
+    test("a typed fee rate stays, and so does what is being typed in the Backend box", page.evaluate(FEES) == ["Fast: 3", "7", "http://localhost:1", "127.0.0.1:9"],
+         f"{page.evaluate(FEES)}")
+    page.focus("#feeRate")
+    page.evaluate("() => { window.HEARD = []; window.addEventListener('storage', e => HEARD.push(e.key)); }")
+    v.asked.clear()
+    tab.evaluate("(url) => { localStorage.setItem('dustpan.backend.testnet', url); localStorage.setItem('other', '1'); }", OWN2)
+    until(page, "() => HEARD", ["dustpan.backend.testnet", "other"])
+    page.wait_for_timeout(300)
+    test("a Backend for another network, or another key: nothing changes, nothing is asked", v.asked == [] and page.evaluate("() => HEARD.length") == 2
+         and page.evaluate(FEES) == ["Fast: 3", "7", "http://localhost:1", "127.0.0.1:9"], f"{v.asked} {page.evaluate(FEES)}")
+    tab.evaluate("() => localStorage.clear()")
+    until(page, FEES, ["Fast: 30", "7", "", "mempool.space (default)"])
+    test("another tab clears the storage: back to the default, with its fee rates", page.evaluate(FEES) == ["Fast: 30", "7", "", "mempool.space (default)"]
+         and [a for a in v.asked if "fees" in a] == [f"GET {PUBLIC['mainnet']}/v1/fees/recommended"], f"{v.asked} {page.evaluate(FEES)}")
+    page.evaluate("() => { window.__OFFLINE_BUILD__ = true; HEARD.length = 0; }")
+    v.asked.clear()
+    tab.evaluate("(url) => localStorage.setItem('dustpan.backend.mainnet', url)", OWN)
+    until(page, "() => HEARD", ["dustpan.backend.mainnet"])
+    page.wait_for_timeout(300)
+    test("offline build: another tab changes nothing", page.evaluate("() => HEARD.length") == 1 and v.asked == []
+         and page.evaluate(FEES) == ["Fast: 30", "7", "", "mempool.space (default)"], f"{v.asked} {page.evaluate(FEES)}")
+    v.close()
+
+    # The Backend changes during an import: the old server is asked for nothing more
+    v = own_mainnet()
+    page = v.page
+    paths = page.evaluate("""(z) => { const F = window._fn; F.openHdImport(z);
+      for (let i = 0; i < 7; i++) F.hdState.selected.add(`0/${i}`);
+      F.hdRenderList(); return F.hdState.selected.size && [0, 1, 2, 3, 4, 5, 6].map(i => F.hdDerive('p2wpkh', 0, i).address); }""", ZPUB)
+    coins = [{"txid": f"{i + 1:064x}", "vout": 0, "value": 50000} for i in range(7)]
+    v.utxos = {address: "hold" for address in paths}
+    v.asked.clear()
+    page.click("#hdImportGo")
+    page.wait_for_timeout(400)
+    lookups, v.held = v.held, []
+    page.evaluate("() => document.getElementById('backendResetBtn').click()")
+    changed = page.evaluate(HOST) == "mempool.space (default)"
+    for rt in lookups:  # 0/0 has a coin, 0/1 fails, the rest is empty
+        n = paths.index(rt.request.url.split("/address/")[1].split("/")[0])
+        if n == 1:
+            rt.abort()
+        else:
+            rt.fulfill(status=200, content_type="application/json", headers=CORS, body=json.dumps([coins[0]] if n == 0 else []))
+    page.wait_for_timeout(1500)
+    said = page.text_content("#hdImportStatus")
+    asked = [a for a in v.asked if "/address/" in a]
+    test("the Backend changes during an import: no further address is asked for, not even again", len(lookups) == 5 and changed
+         and len(asked) == 5 and v.held == [] and [a for a in asked if not a.startswith(f"GET {OWN}/")] == [], f"{len(lookups)} {changed} {asked}")
+    test("what was found is added; the rest is not looked up, never empty, and the page says why", page.evaluate(COUNT) == 1
+         and "Not looked up, because the server under Backend changed meanwhile: 0/5, 0/6. These may hold funds. Press Import again to look them up." in said
+         and "Could not check: 0/1 (" in said and "No UTXOs on: 0/2, 0/3, 0/4." in said, said)
+    ticked = page.evaluate("() => [...window._fn.hdState.selected]")
+    v.utxos = {address: [coins[i]] for i, address in enumerate(paths)}
+    v.asked.clear()
+    page.click("#hdImportGo")
+    page.wait_for_timeout(1000)
+    asked = [a for a in v.asked if "/address/" in a]
+    test("the next Import asks the new server for exactly those", sorted(ticked) == ["0/1", "0/5", "0/6"] and page.evaluate(COUNT) == 4
+         and sorted(asked) == sorted(f"GET {PUBLIC['mainnet']}/address/{paths[i]}/utxo" for i in (1, 5, 6)), f"{ticked} {asked}")
+    v.close()
+
+    v = own_mainnet()
+    page = v.page
+    k = v.new_key("p2wpkh")
+    v.utxos[k["address"]], found = "hold", v.utxos[k["address"]]
+    v.asked.clear()
+    page.fill("#fetchAddress", k["wif"])
+    page.click("#fetchUtxosBtn")
+    page.wait_for_timeout(300)
+    lookups, v.held = v.held, []
+    page.evaluate("() => document.getElementById('backendResetBtn').click()")
+    changed = page.evaluate(HOST) == "mempool.space (default)"
+    for rt in lookups:
+        rt.fulfill(status=200, content_type="application/json", headers=CORS, body=json.dumps(found))
+    page.wait_for_timeout(500)
+    said, asked = page.text_content("#fetchStatus"), [a for a in v.asked if "/address/" in a]
+    test("the Backend changes while a key is looked up: its second address is asked of nobody, nothing is added", len(lookups) == 1 and changed
+         and asked == [f"GET {OWN}/address/{k['address']}/utxo"] and page.evaluate(COUNT) == 0, f"{len(lookups)} {changed} {len(asked)}")
+    test("the page says why, and the key is nowhere on it", said == "This key's Taproot address was not looked up, because the server under Backend "
+         "changed meanwhile. Nothing was added. Enter the key again and click Fetch Unspent." and page.evaluate(
+             "(wif) => !document.documentElement.outerHTML.includes(wif) && ![...document.querySelectorAll('input, textarea')].some(e => e.value.includes(wif))",
+             k["wif"]), said)
     v.close()
 
     # The Backend changes while Create looks up, and by the time the lookups end the new one could be asked
