@@ -3651,18 +3651,30 @@ def click_sections(browser, base):
     seen(300)
     x, y, _ = where()
     for clock, js in (("", "null"), (", event times are 0", "() => 0"), (", event times count from 1970", "() => Date.now()")):
-        start = fill("Create")
-        page.evaluate(f"() => {{ T.slow(2000); T.clock({js}); }}")
-        page.click(start)  # returns at the wait before the freeze
-        time.sleep(0.7)
-        page.mouse.click(x, y)  # real input for a page that cannot answer: returns after the freeze
-        got = under(x, y)
-        frozen = page.evaluate("() => [T.frozen, T.thawed]")
-        pressed = page.evaluate("() => T.presses.map(p => [p.id, p.real, Math.round(p.made), Math.round(p.came)])")
-        print(f"    frozen {[round(v) for v in frozen]}, pressed {pressed}")
-        page.wait_for_timeout(200)
+        # An attempt counts only if its click was made in the freeze, as measured in the page: on a
+        # loaded machine it can come seconds later, when the button works. Only such a late click
+        # is repeated, and a POST that follows any click made too early fails the test.
+        wrong, late = 0, []
+        for _ in range(4):
+            start = fill("Create")
+            page.evaluate(f"() => {{ T.slow(2000); T.clock({js}); }}")
+            page.click(start)  # returns at the wait before the freeze
+            time.sleep(0.7)
+            page.mouse.click(x, y)  # real input for a page that cannot answer: returns after the freeze
+            got = under(x, y)
+            froze, thawed, painted = page.evaluate("() => [T.frozen, T.thawed, T.painted]")
+            pressed = page.evaluate("() => T.presses.map(p => [p.id, p.real, Math.round(p.made), Math.round(p.came)])")
+            print(f"    frozen {[round(froze), round(thawed)]}, pressed {pressed}")
+            page.wait_for_timeout(200)
+            made = pressed[-1][2]
+            wrong += len(posts) if not painted or made < painted + 700 else 0
+            in_freeze = len(pressed) == 2 and froze - 1 <= made <= thawed + 1
+            if in_freeze or made < thawed:
+                break
+            late.append(made - round(thawed))
         test(f"a click in the freeze lands on the disabled Broadcast button and sends nothing{clock}",
-             got == ["broadcastTx", True] and pressed[-1][:2] == ["broadcastTx", True] and not posts and not dialogs, f"{got} {pressed} {len(posts)} {dialogs}")
+             in_freeze and got == ["broadcastTx", True] and pressed[-1][:2] == ["broadcastTx", True] and not posts and not wrong and not dialogs,
+             f"{got} {pressed} {len(posts)} {wrong}, ms after the freeze before: {late} {dialogs}")
         seen(1000)
         page.mouse.click(x, y)
         page.wait_for_timeout(300)
@@ -3819,9 +3831,11 @@ def click_sections(browser, base):
           seen.shown = performance.now(); requestAnimationFrame(() => setTimeout(() => { seen.painted = performance.now(); }, 0));
         }).observe(document.body, { attributes: true, subtree: true, attributeFilter: ['style', 'class'] }); }); })()"""
 
-    def double_click(width, height, spot, gap):
+    def double_click(width, height, spot, gap, move=0, once=False):
         """A page with one finished form, and two clicks where its Create button is. Returns the
-        page, what the second press hit, its ms after the paint, and the ms between the presses."""
+        page, what the second press hit, its ms after the paint, the ms between the presses, and
+        the height of the clicks. `move` shifts the Broadcast card by so many pixels;
+        `once` leaves out the second click."""
         key = page.evaluate("() => { const k = T.key('p2wpkh'); return [k.kp.toWIF(), k.address, T.key('p2wpkh').address]; }")
         user = browser.new_context(viewport={"width": width, "height": height}).new_page()  # no __TEST_MODE__
         user.add_init_script(WATCH)
@@ -3842,38 +3856,58 @@ def click_sections(browser, base):
         user.wait_for_timeout(300)
         box = user.locator("#createPsbt").bounding_box()
         at = [box["x"] + box["width"] / 2, box["y"] + (box["height"] / 2 if spot == "centre" else 5)]
-        user.evaluate("() => { SEEN.presses.length = 0; }")
+        user.evaluate("""(px) => { SEEN.presses.length = 0;
+          if (px) Object.assign(document.getElementById('cardBroadcast').style, { position: 'relative', top: px + 'px' }); }""", move)
         posts.clear()
         dialogs.clear()
         user.mouse.click(*at)
         user.wait_for_timeout(gap)
-        user.mouse.click(*at)
+        if not once:
+            user.mouse.click(*at)
         # A press inside a frame is not seen here; it was made before now.
         presses, painted, now = user.evaluate("() => [SEEN.presses.slice(), SEEN.painted, performance.now()]")
         hit, made = presses[1] if len(presses) > 1 else ("", now)
-        return user, hit, made - painted if painted else 0, made - presses[0][1]
+        return user, hit, made - painted if painted else 0, made - presses[0][1], at[1]
+
+    # Where the Broadcast button ends up depends on the fonts, so on Linux every second click
+    # missed it. SAME puts it exactly under the Create button, in a window that does not scroll.
+    SAME = "both buttons in one place"
+
+    def distance(width, height):
+        """How far below the Broadcast button the Create button was, once the preview has its height."""
+        user, _, _, _, y = double_click(width, height, "centre", 1300, once=True)  # a second click could fold something
+        box = user.locator("#broadcastTx").bounding_box()
+        user.context.close()
+        return y - box["y"] - box["height"] / 2
 
     hits = []
-    for width, height in ((390, 844), (1280, 900)):
-        for spot in ("centre", "top edge + 5"):
-            for gap in (150, 300):
-                late = []
+    for width, height, spots, gaps in ((390, 844, ("centre", "top edge + 5"), (150, 300)), (1280, 900, ("centre", "top edge + 5"), (150, 300)),
+                                       (390, 2400, (SAME,), (300, 450)), (1280, 2400, (SAME,), (300, 450))):
+        move = distance(width, height) if SAME in spots else 0
+        for spot in spots:
+            for gap in gaps:
+                late, sent = [], 0
                 for _ in range(4):
-                    user, hit, after, between = double_click(width, height, spot, gap)
+                    user, hit, after, between, _ = double_click(width, height, spot, gap, move)
                     user.wait_for_timeout(500)
                     early = len(posts)
                     times = f"second press {after:.0f} ms after the paint, {between:.0f} ms after the first"
                     if after < 700:
-                        break
+                        sent += early  # fails the test, also when the attempt is repeated
+                        if spot != SAME or hit == "broadcastTx":
+                            break
                     # A loaded machine: that was no double-click, and the button may work by now.
-                    late.append(times)
-                    print(f"    {width} px, {spot}, {gap} ms apart: repeated, {times}")
-                    user.context.close()
-                in_time = after < 700
+                    # Or, with SAME, the preview had not reported its height yet: a miss.
+                    late.append(f"{times}, over {hit or 'nothing'}")
+                    print(f"    {width} px, {spot}, {gap} ms apart: repeated, {late[-1]}")
+                    if len(late) < 4:
+                        user.context.close()
+                in_time = after < 700 and (spot != SAME or hit == "broadcastTx")
                 hits.append(hit if in_time else "")
                 test(f"{width} px, {spot}, {gap} ms apart: no POST (second click over: {hit or 'nothing'})",
-                     in_time and early == 0 and not dialogs and user.is_visible("#broadcastTx"), f"{early} POSTs, {times}; too late before: {late} {dialogs}")
+                     in_time and early == sent == 0 and not dialogs and user.is_visible("#broadcastTx"), f"{early} POSTs, {sent} in all, {times}; before: {late} {dialogs}")
                 if not in_time:
+                    user.context.close()
                     continue
                 user.wait_for_timeout(600)
                 user.click("#broadcastTx")
