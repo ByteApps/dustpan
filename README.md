@@ -51,6 +51,29 @@ Both approaches work through the same Combine & Finalize step.
 - **Regtest mode** with a local Python server for development and testing
 - **Connect-bridge mode** -- point `server/server.py --connect` at a bitcoind you already run (any chain) with no address index required, so node-runners without electrs can still fetch UTXOs, fees, and broadcast without leaving their own node (see [Bridge a bare bitcoind](#bridge-a-bare-bitcoind) above)
 
+## Limits
+
+Bitcoin nodes don't relay transactions above 100,000 vB. Dustpan can go right up to that, and refuses anything larger before signing.
+
+| Coins in one sweep, to one address | About |
+|---|---|
+| Native SegWit (`bc1q…`) | 1,465 |
+| Nested SegWit (`3…`) | 1,095 |
+| Taproot (`bc1p…`) | 1,730 |
+| Legacy (`1…`) | 670 |
+
+With only a few coins, one transaction can pay about 3,150 outputs.
+
+**I have more coins than that.** Sweep them in several transactions.
+
+**I use a Coldcard.** Keep legacy coins well under 200 per sweep: 670 took 52 minutes on the simulator, and a real device is slower. Files over 2 MB are refused. Standard firmware can't sign Taproot inputs. For big sweeps, use a file or USB instead of QR.
+
+**The page stops responding while it signs.** That's normal with many private keys: 1,468 coins took about a minute on a Mac. Leave the tab open.
+
+**My address has more than 500 coins.** mempool.space may refuse to list them. Use [your own node](#use-your-own-node) under Backend.
+
+How this was measured: [benchmark report](reports/BENCHMARK-2026-12-30-maximum-sweep-sizes.md).
+
 ## Usage
 
 ### GitHub Pages (Mainnet / Testnet)
