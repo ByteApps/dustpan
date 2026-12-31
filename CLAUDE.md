@@ -64,8 +64,9 @@ pattern as Fee Rate/Tip/Lock Time) sits near the network dropdown.
 - **Apply flow** (`applyBackendOverride()`): validate origin → `probeBackendUrl()` (a 10s-timeout
   `GET ${base}/blocks/tip/height`, the same plain-integer endpoint `fetchTipHeight()` uses, stock
   across mempool.space and esplora) → on success, save + report the tip height; on failure, do
-  **not** save, and report why. A CSP-blocked fetch rejects with a `TypeError` before any request
-  leaves the page — that specific case gets the same why/how explanation as origin rejection,
+  **not** save, and report why ("Not saved." on its own line). A `TypeError` for a `localhost`/`127.0.0.1`
+  URL means the node is down or the address is wrong, and says so (on an https page with an http node,
+  `localNodeHint()`). For any other host it gets the same why/how explanation as origin rejection,
   since it means something bypassed `validateBackendOrigin()`'s pre-check. An answer that comes after a network
   switch, a Reset or another Apply is dropped (`backendAttempt`). An empty input resets
   to default (`resetBackendOverride()`, also wired to the Reset button).
@@ -462,7 +463,7 @@ origin is left out entirely.
 
 ### Size Limits
 - **100,000 vB** (`tooLargeProblem()`): nodes relay nothing larger, so Create refuses, before any lookup, and says
-  how many coins to remove. The fee line and its summary end in " — too large to send" (`.too-large`). No override.
+  how many coins to remove. The fee line then has a second line, "⚠ Too large to send: about … vB, the limit is 100,000 vB. Remove some coins." (or "outputs", when the outputs alone are too many; `overRelaySize()`), and the collapsed summary ends in "⚠ too large to send" (`.too-large`). No override.
 - **2 MB PSBT** (`COLDCARD_MAX_PSBT`, the firmware's `MAX_TXN_LEN_MK4`): Create asks before it shows a larger one.
   Legacy and nested coins each carry their whole previous transaction.
 
@@ -487,7 +488,7 @@ origin is left out entirely.
   was rejected, or whose outcome is unknown, stays.
 - Messages count inputs from 1 ("Input #1"). bitcoinjs counts from 0: `countingFromOne()` corrects its errors.
 - Create does its network waits before it reads the form; everything after them is synchronous.
-- Above 50 coins the clicked button says "Signing 60 coins…" ("Creating…" for a PSBT); above 200 `signingLabel()` adds a rough time ("Signing 1,468 coins, about a minute…"). `afterPaint()` waits for that to show, 200 ms at most: in Create as the last wait before the form is read, in Combine (`combining`) before anything is read or asked. Never wait between a question and signing.
+- Above 50 coins the clicked button says "Signing 60 coins…" ("Creating…" for a PSBT); above 200 `signingLabel()` adds a rough time ("Signing 1,468 coins, about a minute…"). `afterPaint()` waits for that to show, 200 ms at most: in Create as the last wait before the form is read, in Combine (`combining`) before anything is read or asked. Never wait between a question and signing. Above 200 coins being signed, a line under the clicked button (`showBusyNote()`) says the page will not respond; it lies over what follows (`.busy-anchor`), and what it covers is hidden meanwhile (without a transition), so nothing moves.
 - **Broadcast is disabled until the final transaction has been on the screen for 700 ms**, however fast the work was: otherwise the second click of a double-click on Create, or one made during a freeze, sends it. Everything that puts a final transaction on the page calls `finalTransactionShown()`; `showCard('cardBroadcast')` does too, and so do the answer to a POST, a hidden tab that is shown again, and `updateStepLayout()` when it brings back a hidden `#broadcastSection` (only then: it runs on every change of the rows). `clickedTooEarly()` is the second line of defence. Tests click with Playwright, which waits for an enabled button; `element.click()` in the page does nothing on a disabled one.
 - **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms and from `sends`, the transactions whose POST is not answered yet ("Broadcasting…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
 - Broadcast shows the locally computed TXID. Another TXID from the node means "outcome unknown", and

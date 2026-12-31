@@ -3142,7 +3142,7 @@ def run_tests(page, base_url):
          [h[:4] for h in lookup["hits"]] == ["bc1q", "bc1p"], f"{lookup['hits']}")
     test("WIF P2TR failure: nothing added, failing type named",
          s["rows"] == 0 and s["labels"] == 0
-         and s["status"] == "Error: P2TR lookup failed: API error: 500. Nothing was added.", f"{s}")
+         and s["status"] == "Could not look up this key's Taproot address: API error: 500. Nothing was added.", f"{s}")
 
     # --- an outpoint already on the page is not added twice ---
     reset_fetch()

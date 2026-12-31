@@ -1076,7 +1076,12 @@
         return { height };
       } catch (e) {
         if (e instanceof TypeError) {
-          return { error: localNodeHint(base) || `Request blocked before it left the page. ${BACKEND_BLOCKED_EXPLANATION}` };
+          // An allowed local address: the node is down or the address is wrong.
+          if (/^(localhost|127\.0\.0\.1)$/.test(new URL(base, location.href).hostname)) {
+            return { error: localNodeHint(base) ||
+              'Could not reach your node. Check that it is running and that the address and port are right.' };
+          }
+          return { error: `Request blocked before it left the page. ${BACKEND_BLOCKED_EXPLANATION}` };
         }
         if (e.name === 'TimeoutError' || e.name === 'AbortError') {
           return { error: localNodeHint(base) || 'Backend did not respond within 10 seconds.' };
@@ -1128,7 +1133,14 @@
       statusEl.textContent = 'Checking backend...';
       const probe = await probeBackendUrl(validated.url);
       if (attempt !== backendAttempt) return;
-      if (probe.error) { statusEl.textContent = `Not saved -- ${probe.error}`; return; }
+      if (probe.error) {
+        const notSaved = document.createElement('span');
+        notSaved.className = 'not-saved';
+        notSaved.textContent = 'Not saved.';
+        statusEl.textContent = '';
+        statusEl.append(notSaved, `\n${probe.error}`);
+        return;
+      }
 
       setBackendOverride(net, validated.url);
       input.value = validated.url;
@@ -1364,7 +1376,7 @@
           if (!added) lookup.cancelled(LOOKUP_CANCELLED);
           return;
         }
-        statusEl.textContent = 'Error: ' + err.message;
+        statusEl.textContent = `Error: ${err.message}${err.tooMany ? '.' : ''}`;
       }
     }
 
@@ -1835,7 +1847,9 @@
             }
             results.push({ addr, type, utxos });
           } catch (e) {
-            throw new Error(`${type} lookup failed: ${e.message}. Nothing was added.`);
+            const kind = type === 'P2TR' ? 'Taproot' : 'Native SegWit';
+            throw Object.assign(new Error(`Could not look up this key's ${kind} address: ${e.message}. Nothing was added.`),
+              { wholeSentence: true });
           }
         }
 
@@ -1889,7 +1903,7 @@
         updateStepLayout();
       } catch (err) {
         if (lookup.stale()) return lookup.cancelled(LOOKUP_CANCELLED);
-        statusEl.textContent = 'Error: ' + err.message;
+        statusEl.textContent = err.wholeSentence ? err.message : 'Error: ' + err.message;
       }
     }
 
@@ -2203,6 +2217,13 @@
       setStep(1);
     }
 
+    // Shown under the clicked button while more coins than LONG_SIGNING_COINS are
+    // signed, because signing freezes the page.
+    function showBusyNote(id, signing) {
+      document.getElementById(id).textContent = signing > LONG_SIGNING_COINS
+        ? 'The page does not respond while it signs. Leave this tab open.' : '';
+    }
+
     // One Create at a time; while it looks coins up, the button shows how far it is.
     function updateCreateButton() {
       const running = creating && creating.session === pageSession ? creating : null;
@@ -2210,6 +2231,7 @@
       button.disabled = !!running;
       button.textContent = (running && running.progress) ||
         (allUtxosHaveWif() ? 'Create, Sign & Finalize' : 'Create PSBT');
+      showBusyNote('createBusy', running && running.signing);
     }
 
     function updateCombineButton() {
@@ -2217,6 +2239,7 @@
       const button = document.getElementById('combinePsbt');
       button.disabled = !!running;
       button.textContent = running ? running.progress : 'Combine & Finalize';
+      showBusyNote('combineBusy', running && running.signing);
     }
 
     // For a short label: a backend other than mempool.space is this computer or
@@ -2228,10 +2251,11 @@
     // Signing freezes the page: 1,468 coins took 68 s. With more coins than this
     // the clicked button says so first.
     const BUSY_LABEL_COINS = 50;
+    const LONG_SIGNING_COINS = 200;  // above this: a rough time, and showBusyNote()
 
     function signingLabel(coins) {
       const label = `Signing ${coins.toLocaleString('en-US')} coin${coins === 1 ? '' : 's'}`;
-      if (coins <= 200) return `${label}…`;
+      if (coins <= LONG_SIGNING_COINS) return `${label}…`;
       const seconds = coins * 0.046;  // measured on a Mac; a phone may be slower
       const time = seconds < 20 ? 'about 10 seconds' : seconds < 45 ? 'about 30 seconds'
         : seconds <= 75 ? 'about a minute' : 'over a minute';
@@ -2943,17 +2967,23 @@
     // Nodes do not relay a larger transaction (400,000 weight units), so Create
     // refuses it before it looks anything up, builds or signs.
     const MAX_RELAY_VSIZE = 100000;
-    function tooLargeProblem() {
+    function overRelaySize() {
       const coins = coinVsizes();
       const vsize = estimateVsize(coins);
       if (vsize <= MAX_RELAY_VSIZE) return null;
-      const n = x => x.toLocaleString('en-US');
-      const size = `The transaction would be about ${n(vsize)} vB. Nodes do not relay more than ${n(MAX_RELAY_VSIZE)} vB.`;
       // Smallest coins first: then removing this many is enough whichever they are.
-      const smallest = coins.sort((a, b) => a - b);
+      const smallest = [...coins].sort((a, b) => a - b);
       let remove = 0;
       for (let excess = vsize - MAX_RELAY_VSIZE; excess > 0 && remove < smallest.length; remove++) excess -= smallest[remove];
-      if (remove >= smallest.length) return `Pay some of the outputs in a second transaction. The outputs alone are too many.\n\n${size}`;
+      return { coins, vsize, remove, outputsAlone: remove >= smallest.length };
+    }
+    function tooLargeProblem() {
+      const over = overRelaySize();
+      if (!over) return null;
+      const { coins, vsize, remove, outputsAlone } = over;
+      const n = x => x.toLocaleString('en-US');
+      const size = `The transaction would be about ${n(vsize)} vB. Nodes do not relay more than ${n(MAX_RELAY_VSIZE)} vB.`;
+      if (outputsAlone) return `Pay some of the outputs in a second transaction. The outputs alone are too many.\n\n${size}`;
       return `Remove about ${n(remove)} of the ${n(coins.length)} coins, and sweep those in a second transaction.\n\n${size}`;
     }
 
@@ -4547,8 +4577,9 @@
       const mine = creating = { session: pageSession, progress: '' };
       updateCreateButton();
       try {
-        await createTransaction((text) => {
+        await createTransaction((text, signing) => {
           mine.progress = text;
+          mine.signing = signing;
           updateCreateButton();
         });
       } finally {
@@ -4573,14 +4604,14 @@
         // refuses the coins that cannot do without.
         if (!window.__OFFLINE_BUILD__) {
           await fetchAllNonWitnessUtxos((checked, total, stalled) => showProgress(
-            stalled ? `${serverName()}: no answer, retrying…` : `Checking coins: ${checked} of ${total}`)).catch(() => {});
+            stalled ? `${serverName()}: no answer, retrying…` : `Checking coins: ${checked.toLocaleString('en-US')} of ${total.toLocaleString('en-US')}`)).catch(() => {});
           if (pageSession !== session) return;
         }
         await refreshTipHeightIfStale();
         if (pageSession !== session) return;
         const coins = document.querySelectorAll('#utxoContainer [data-utxo]').length;  // for the label only
         if (coins > BUSY_LABEL_COINS) {
-          showProgress(allUtxosHaveWif() ? signingLabel(coins) : 'Creating…');
+          showProgress(allUtxosHaveWif() ? signingLabel(coins) : 'Creating…', allUtxosHaveWif() ? coins : 0);
           await afterPaint();
           if (pageSession !== session) return;
         }
@@ -4849,7 +4880,7 @@
       if (!psbtAccumulator.length || !keys || rows.length <= BUSY_LABEL_COINS) return combineAndFinalize();
       // The only wait comes before anything is read or asked, so what the user
       // confirms is what gets signed.
-      const mine = combining = { session: pageSession, progress: signingLabel(keys) };
+      const mine = combining = { session: pageSession, progress: signingLabel(keys), signing: keys };
       updateCombineButton();
       try {
         await afterPaint();
@@ -5600,14 +5631,16 @@
       let feeText = '', tooLarge = false;
       let estFee = 0;
       const sats = n => n.toLocaleString('en-US');  // vB too
-      // The warning is a span of its own, for its colour.
-      const show = (el, text) => {
+      // The warning is an element of its own, for its colour.
+      const warning = (tag, text) => {
+        const el = document.createElement(tag);
+        el.className = 'too-large';
         el.textContent = text;
-        if (!tooLarge) return;
-        const warning = document.createElement('span');
-        warning.className = 'too-large';
-        warning.textContent = 'too large to send';
-        el.append(' — ', warning);
+        return el;
+      };
+      const showSummary = (el, text) => {
+        el.textContent = text;
+        if (tooLarge) el.append(' ', warning('span', '⚠ too large to send'));
       };
       if (totalIn > 0 && feeRateSat > 0) {
         const vsize = estimateVsize();
@@ -5625,7 +5658,12 @@
       }
 
       const feeCalc = document.getElementById('feeCalc');
-      show(feeCalc, feeText);
+      feeCalc.textContent = feeText;
+      if (tooLarge) {
+        const { vsize, outputsAlone } = overRelaySize();
+        feeCalc.append(warning('div', `⚠ Too large to send: about ${sats(vsize)} vB, the limit is ` +
+          `${sats(MAX_RELAY_VSIZE)} vB. Remove some ${outputsAlone ? 'outputs' : 'coins'}.`));
+      }
       feeCalc.style.display = feeText ? '' : 'none';
 
       // Update collapsed summary: "~110 sats • Slow (1 sat/vB) | 0.02%"
@@ -5642,7 +5680,7 @@
             if (feePct) text += ` | ${feePct}%`;
             text += ')';
           }
-          show(summary, text);
+          showSummary(summary, text);
         } else if (feeRateSat > 0) {
           const activeBtn = document.querySelector('.fee-preset.active');
           const speedLabel = activeBtn ? activeBtn.dataset.speed.charAt(0).toUpperCase() + activeBtn.dataset.speed.slice(1) : '';
@@ -5652,7 +5690,7 @@
           if (speedLabel) text += `${speedLabel} (${feeRateSat} sat/vB)`;
           else text += `${feeRateSat} sat/vB`;
           if (feePct) text += ` | ${feePct}%`;
-          show(summary, text);
+          showSummary(summary, text);
         } else {
           summary.textContent = '';
         }

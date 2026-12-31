@@ -2174,6 +2174,24 @@ def large_sections(browser, base):
         except Exception:
             pass  # the page already dropped the request
 
+    ids = sweep("T.coins('p2sh-p2wpkh', 1050)")
+    served = set(ids[:1000])
+    srv["tx"] = lambda txid, n: (200, {}, srv["txs"][txid]) if txid in served else None
+    page.click("#createPsbt")
+    try:
+        page.wait_for_function("() => /^Checking coins: 1,000 /.test(document.getElementById('createPsbt').textContent)", timeout=30000)
+    except Exception:
+        pass  # the check below shows the label
+    label = page.text_content("#createPsbt")
+    test("the coin counts have thousands separators", label == "Checking coins: 1,000 of 1,050", label)
+    page.evaluate("() => window._fn.resetAll()")
+    for _, rt in srv["held"]:  # Playwright complains about routes left open
+        try:
+            rt.fulfill(status=404, headers={"Access-Control-Allow-Origin": "*"}, body="Transaction not found")
+        except Exception:
+            pass  # the reset aborted it
+    srv["held"].clear()
+
     # ----------------------------------------------------------
     section("Large C. Failed lookups: repeated, slowed down, given up")
     # ----------------------------------------------------------
@@ -2355,21 +2373,25 @@ def large_sections(browser, base):
     n = int(said.group(1).replace(",", "")) if said else 0
     test("1,500 P2WPKH coins: refused before anything is asked or signed", vsize == 102044 and made() == NOTHING and not asked()
          and [t for t, _ in dialogs] == ["alert"] and "102,044 vB" in text() and "100,000 vB" in text() and n > 0, f"{vsize} {dialogs}")
-    test("the fee line says so beforehand", line.startswith("Estimated fee: ") and "(102,044 vB, " in line
-         and line.endswith(" \u2014 too large to send"), line)
+    TOO_LARGE = "\u26a0 Too large to send: about 102,044 vB, the limit is 100,000 vB. Remove some coins."
+    block = page.evaluate("""() => { const w = document.querySelector('#feeCalc .too-large'); return w && [w.textContent, getComputedStyle(w).display]; }""")
+    test("the fee line says so beforehand, on a line of its own", line.startswith("Estimated fee: ") and "(102,044 vB, " in line
+         and line.endswith(TOO_LARGE) and block == [TOO_LARGE, "block"], f"{line} {block}")
     test("the alert starts with what to do", text().startswith("Remove about "), text())
     shown = page.evaluate("""() => ['feeCalc', 'feeRateSummary'].map(id => { const el = document.getElementById(id),
       warning = el.querySelector('.too-large'), probe = document.body.appendChild(document.createElement('i'));
-      probe.style.color = 'var(--danger)';
+      probe.style.color = '#ff8a80';
       const red = !!warning && getComputedStyle(warning).color === getComputedStyle(probe).color; probe.remove();
       return [el.textContent, warning && warning.textContent, red]; })""")
-    test("line and summary: the warning alone is in the danger colour, after a dash",
-         all(t.endswith(" \u2014 too large to send") and w == "too large to send" and red for t, w, red in shown), f"{shown}")
+    test("collapsed summary: the warning alone is marked, after a space and without a dash",
+         shown[1][0].endswith("% \u26a0 too large to send") and "\u2014" not in shown[1][0]
+         and shown[1][1] == "\u26a0 too large to send", f"{shown}")
+    test("line and summary: the warning is in the light red", all(red for _, _, red in shown), f"{shown}")
     test("thousands separators in the collapsed summary", re.match(r"~\d{1,3}(,\d{3})+ sats \u2022 ", shown[1][0]), shown[1][0])
     left = page.evaluate("""(n) => { const F = window._fn, at = () => F.estimateVsize() <= 100000, res = [];
       const drop = k => { [...document.querySelectorAll('#utxoContainer [data-utxo]')].slice(0, k).forEach(r => r.remove()); };
       drop(n - 1); res.push(at()); drop(1); res.push(at()); F.updateOutputPercentages();
-      return [...res, F.tooLargeProblem(), document.getElementById('feeCalc').textContent.includes('too large')]; }""", max(n, 1))
+      return [...res, F.tooLargeProblem(), /too large/i.test(document.getElementById('feeCalc').textContent)]; }""", max(n, 1))
     test("removing that many is exactly enough", left == [False, True, None, False], f"{n} {left}")
     sweep("[...T.coins('p2wpkh', 300), ...T.coins('p2pkh', 640)]")
     create()
@@ -2385,6 +2407,9 @@ def large_sections(browser, base):
     create()
     test("too many outputs: says that, not to remove coins", text().startswith("Pay some of the outputs") and "outputs alone are too many" in text() and "Remove about" not in text()
          and made() == NOTHING, f"{dialogs}")
+    page.evaluate("() => window._fn.updateOutputPercentages()")
+    line = page.text_content("#feeCalc")
+    test("too many outputs: the fee line says to remove outputs", line.endswith(" vB, the limit is 100,000 vB. Remove some outputs."), line[-120:])
 
     # ----------------------------------------------------------
     section("Large G. A PSBT too big for a Coldcard is asked about")
@@ -2435,6 +2460,12 @@ def large_sections(browser, base):
              "more than 500 coins" in status and "own node under Backend" in status and "No UTXO" not in status
              and page.locator("#utxoContainer [data-utxo]").count() == 0 and len(asked()) == 1
              and "Press Import" not in status, f"{status} {asked()}")
+        WHY = "this address has more than 500 coins, too many for this server to list; to sweep it, use your own node under Backend"
+        if what == "address":
+            test("address: the message ends with a full stop", status == f"Error: {WHY}.", status)
+        if what == "wif":
+            test("key: says which of its addresses, in words", status ==
+                 f"Could not look up this key's Native SegWit address: {WHY}. Nothing was added.", status)
         if what == "xpub":
             page.click("#hdImportCancel")
     # Asking again helps only an address that failed for another reason
@@ -2883,8 +2914,12 @@ def large_sections(browser, base):
       T.watchFirst = (sel) => { const b = document.querySelector(sel); let frame = false; T.first = null; T.signCalls = 0;
         const seen = new MutationObserver(() => raf.call(window, () => { frame = true; }));
         seen.observe(b, { childList: true, characterData: true, subtree: true });
+        T.firstNote = null;
         window._bitcoin.Psbt.prototype.signInput = function (...a) {
-          if (!T.signCalls++) { T.first = [b.textContent, b.disabled, frame]; seen.disconnect(); }
+          if (!T.signCalls++) { T.first = [b.textContent, b.disabled, frame]; seen.disconnect();
+            const note = b.nextElementSibling.firstElementChild;
+            T.firstNote = [note.textContent, note.offsetHeight > 0, frame];
+            T.firstCovered = getComputedStyle(document.getElementById('backToCreate')).visibility; }
           return sign.apply(this, a); }; };
     }""")
     CREATE, COMBINE, ONE_CLICK = "#createPsbt", "#combinePsbt", "Create, Sign & Finalize"
@@ -3062,6 +3097,106 @@ def large_sections(browser, base):
                         (1630, "Signing 1,630 coins, about a minute…"), (1631, "Signing 1,631 coins, over a minute…")):
         got = page.evaluate("(n) => window._fn.signingLabel(n)", coins)
         test(f"signing label, {coins:,} coins", got == want, got)
+    # ----------------------------------------------------------
+    section("Large O2. Over 200 coins: a line under the button says the page will not respond")
+    # ----------------------------------------------------------
+    NOTE = "The page does not respond while it signs. Leave this tab open."
+    # Everything that can be clicked, with its place on the page
+    PLACES = """() => [...document.querySelectorAll('button, input, select, summary, label, a, .step')]
+      .filter(e => e.offsetParent).map(e => { const r = e.getBoundingClientRect(); return [e.id, r.top + scrollY, r.left]; })"""
+
+    def notes():
+        return page.evaluate("() => [document.getElementById('createBusy').textContent, document.getElementById('combineBusy').textContent]")
+
+    def moved(note):
+        """Places with the line and without it."""
+        with_line = page.evaluate(PLACES)
+        page.evaluate("(id) => { document.getElementById(id).textContent = ''; }", note)
+        page.wait_for_timeout(300)  # a button comes back through its transition
+        return [with_line, page.evaluate(PLACES)]
+
+    sweep("T.coins('p2wpkh', 201)", True)
+    page.evaluate("(sel) => T.watchFirst(sel)", CREATE)
+    page.click(CREATE)
+    settle(CREATE)
+    first = page.evaluate("() => T.firstNote")
+    test("Create, 201 keys: the line is shown and painted before the first signature", first == [NOTE, True, True], f"{first}")
+    test("Create: the line is gone after success", made() == [201, False, True] and notes() == ["", ""], f"{made()} {notes()}")
+    sweep("T.coins('p2wpkh', 201)", True)
+    start(CREATE)
+    held = [notes(), signed()]
+    covered = page.is_visible("#softwareSignerOverrideLabel")
+    places = moved("createBusy")
+    covered = [covered, page.is_visible("#softwareSignerOverrideLabel")]
+    page.evaluate("() => window._fn.resetAll()")
+    after = notes()
+    release(CREATE)
+    test("Create: what the line covers is hidden only while it is there", covered == [False, True], f"{covered}")
+    test("Create: showing and removing the line moves nothing", places[0] == places[1] and len(places[0]) > 5,
+         f"{[p for p in zip(*places) if p[0] != p[1]][:3]}")
+    test("Create, reset in the wait: the line is gone at once", held == [[NOTE, ""], 0] and after == ["", ""]
+         and notes() == ["", ""] and made() == NOTHING, f"{held} {after} {notes()}")
+    sweep("T.coins('p2wpkh', 201)", True)
+    start(CREATE)
+    held = notes()
+    page.fill("#feeRate", "")
+    release(CREATE)
+    test("Create, an error after the wait: the line is gone", held == [NOTE, ""] and "Enter a fee rate" in text()
+         and notes() == ["", ""] and made() == NOTHING, f"{held} {notes()} {dialogs}")
+    sweep("T.coins('p2wpkh', 200)", True)
+    start(CREATE)
+    held = notes()
+    page.evaluate("() => window._fn.resetAll()")
+    release(CREATE)
+    test("control: 200 coins get no line", held == ["", ""], f"{held}")
+    sweep("T.coins('p2wpkh', 201)")
+    start(CREATE)
+    held = notes()
+    release(CREATE)
+    test("control: a PSBT only is not signed, so no line", held == ["", ""] and made() == UNSIGNED, f"{held} {made()}")
+    to_combine(202)
+    page.evaluate("(sel) => T.watchFirst(sel)", COMBINE)
+    page.click(COMBINE)
+    settle(COMBINE)
+    first = page.evaluate("() => T.firstNote")
+    test("Combine, 201 keys here: the line is shown and painted before the first signature", first == [NOTE, True, True], f"{first}")
+    test("Combine: Back to Create, under the line, is hidden by the first signature", page.evaluate("() => T.firstCovered") == "hidden",
+         page.evaluate("() => T.firstCovered"))
+    test("Combine: the line is gone after success", tx() is not None and notes() == ["", ""], f"{notes()} {dialogs}")
+    to_combine(202)
+    start(COMBINE)
+    held = [notes(), signed()]
+    covered = page.is_visible("#backToCreate")
+    places = moved("combineBusy")
+    covered = [covered, page.is_visible("#backToCreate")]
+    page.click("#psbtList button")
+    release(COMBINE)
+    test("Combine: what the line covers is hidden only while it is there", covered == [False, True], f"{covered}")
+    test("Combine: showing and removing the line moves nothing", places[0] == places[1] and len(places[0]) > 5,
+         f"{[p for p in zip(*places) if p[0] != p[1]][:3]}")
+    test("Combine, an error after the wait: the line is gone", held == [["", NOTE], 0] and "Please upload" in text()
+         and notes() == ["", ""] and signed() == 0, f"{held} {notes()} {dialogs}")
+    AGAIN = ["#combinedDone", "#combinedRawToggle"]
+    to_combine(202)
+    page.click(COMBINE)
+    settle(COMBINE)
+    page.evaluate("() => T.again()")
+    shown = [page.is_visible(s) for s in AGAIN]
+    start(COMBINE)
+    covered = [page.is_visible(s) for s in AGAIN]
+    release(COMBINE)
+    test("Combine again: the earlier result, under the line, is hidden only while it is there",
+         shown == [True, True] and covered == [False, False] and [page.is_visible(s) for s in AGAIN] == [True, True], f"{shown} {covered} {dialogs}")
+    to_combine(202)
+    start(COMBINE)
+    held = notes()
+    click(".step-indicator .step >> nth=0")
+    after = notes()
+    dialogs.clear()
+    release(COMBINE)
+    test("Combine, reset in the wait: the line is gone at once", held == ["", NOTE] and after == ["", ""]
+         and notes() == ["", ""] and signed() == 0, f"{held} {after} {notes()}")
+
     # ----------------------------------------------------------
     section("Large N. One POST at a time, and a Broadcast button that always comes back")
     # ----------------------------------------------------------
@@ -3574,7 +3709,7 @@ def click_sections(browser, base):
         on.wait_for_function("() => !/^Checking/.test(document.getElementById('backendStatus').textContent)", timeout=15000)
         return on.text_content("#backendStatus")
 
-    HINT = ("Not saved -- Could not reach your node. Check that it is running.\nChrome: allow access to the local network when it asks, then try again.\n"
+    HINT = ("Not saved.\nCould not reach your node. Check that it is running.\nChrome: allow access to the local network when it asks, then try again.\n"
             "Safari: not possible from an https:// page; run Dustpan from your own computer.")
     page = open_page(secure + "/index.html")
     for url in ("http://127.0.0.1:9/api", "http://localhost:9/api"):
@@ -3588,12 +3723,19 @@ def click_sections(browser, base):
     said = apply(page, "http://127.0.0.1:9/api")
     test("control: a node that answers with an error", "HTTP 502" in said and "Safari" not in said, said)
     page.evaluate("() => { window.fetch = window.REAL_FETCH; }")
+    DOWN = "Not saved.\nCould not reach your node. Check that it is running and that the address and port are right."
     said = apply(page, "https://localhost:9/api")
-    test("control: a node on https", said.startswith("Not saved") and "Safari" not in said, said)
+    test("a node on https that is down: says so, without the security policy", said == DOWN, said)
     page.context.close()
     page = open_page()
     said = apply(page, "http://127.0.0.1:9/api")
-    test("control: an http page", said.startswith("Not saved") and "Safari" not in said, said)
+    test("http page, a local node that is down: says so, without the security policy", said == DOWN, said)
+    first = page.evaluate("""() => { const e = document.querySelector('#backendStatus .not-saved');
+      return e && [e.textContent, getComputedStyle(e).color]; }""")
+    test("\"Not saved.\" is on its own line, in light red", first == ["Not saved.", "rgb(255, 138, 128)"], f"{first}")
+    said = apply(page, "https://evil.example/api")
+    test("control: a blocked origin still gets the security-policy explanation",
+         "is blocked." in said and "security policy" in said, said)
     # ----------------------------------------------------------
     section("Click D. A double-click on Create, Sign & Finalize sends nothing (the page as users get it)")
     # ----------------------------------------------------------
