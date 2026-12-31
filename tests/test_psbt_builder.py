@@ -1355,6 +1355,43 @@ def run_tests(page, base_url):
     test("renderQrToCanvas: has dark pixels", has_dark)
 
     # ========================================================
+    # A wrong row in the tables of qr_generator.js makes one size unreadable: sizes 10 and 11 were,
+    # so no camera could read the BBQr code of 2 coins into 1 output.
+    section("26b. A reader reads QR codes of every size")
+    sizes = page.evaluate("""() => {
+        const characters = { alphanumeric: '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:', bytes: ',;_~' };
+        const made = [], unread = [];
+        for (const level of ['EC_L', 'EC_M', 'EC_Q', 'EC_H']) {
+            for (const [mode, set] of Object.entries(characters)) {
+                const text = length => {
+                    let x = 7, out = '';
+                    while (out.length < length) { x = (x * 1103515245 + 12345) & 0x7fffffff; out += set[(x >> 8) % set.length]; }
+                    return out;
+                };
+                const version = length => {
+                    try { return (QRGenerator.generateQR(text(length), QRGenerator[level]).length - 17) / 4; } catch { return 99; }
+                };
+                for (let v = 1; v <= 20; v++) {
+                    let low = 1, high = 1300;  // the longest text of this version
+                    while (low < high) {
+                        const middle = (low + high + 1) >> 1;
+                        if (version(middle) <= v) low = middle; else high = middle - 1;
+                    }
+                    const matrix = QRGenerator.generateQR(text(low), QRGenerator[level]);
+                    const canvas = document.createElement('canvas');
+                    window._fn.renderQrToCanvas(matrix, canvas, (matrix.length + 8) * 4);
+                    const image = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+                    const read = window.__vendor.jsQR(image.data, image.width, image.height);
+                    made.push((matrix.length - 17) / 4);
+                    if (!read || read.data !== text(low)) unread.push(`${v}-${level} ${mode}`);
+                }
+            }
+        }
+        return { made, unread };
+    }""")
+    test("QR sizes 1 to 20 were made, at 4 levels and in 2 modes", sizes["made"] == list(range(1, 21)) * 8, f"{sizes['made'][:25]}")
+    test("a reader gets every one of them right", sizes["unread"] == [], f"{sizes['unread']}")
+
     section("27. hidePsbtResult")
     # ========================================================
 
