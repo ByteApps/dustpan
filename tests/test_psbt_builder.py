@@ -3356,22 +3356,22 @@ def run_tests(page, base_url):
                         "Enter an amount, lower the tip or fee rate, or remove the output.").format
     wipe_nothing = ("Output #1 has an address but would receive nothing. "
                     "Lower the tip or fee rate, or add more coins.")
-    dust = ("Output #{} would receive {} sats, below the {} sat minimum for its address type. "
+    dust = ("Output #{} would receive {:,} sats, below the {} sat minimum for its address type. "
             "Nodes would not relay the transaction. Raise the amount or remove the output.").format
-    dust_wipe = ("Output #{} would receive {} sats, below the 294 sat minimum for its address type. "
+    dust_wipe = ("Output #{} would receive {:,} sats, below the 294 sat minimum for its address type. "
                  "Nodes would not relay the transaction. Lower the tip or fee rate, or add more coins.").format
     tip_dust = ("Tip: {} sats is below the 294 sat minimum. "
                 "Nodes would not relay the transaction. Raise the tip or choose No Tip.").format
-    ask_fee = ("The miner fee would be {} sats ({}% of the inputs), but your fee rate needs about {}.\n\n"
+    ask_fee = ("The miner fee would be {:,} sats ({}% of the inputs), but your fee rate needs about {:,}.\n\n"
                "Anything not assigned to an output goes to the miner. To keep it, tick Wipe on an output." + GO_ON).format
-    ask_share = ("The miner fee would be {} sats ({}% of the inputs) at a fee rate of {} sat/vB." + GO_ON).format
-    ask_share_wipe = ("The miner fee would be {} sats ({}% of the inputs), but your fee rate of {} sat/vB needs about {}. "
+    ask_share = ("The miner fee would be {:,} sats ({}% of the inputs) at a fee rate of {} sat/vB." + GO_ON).format
+    ask_share_wipe = ("The miner fee would be {:,} sats ({}% of the inputs), but your fee rate of {} sat/vB needs about {:,}. "
                       "Ticking Wipe on an output keeps the rest." + GO_ON).format
     ask_rate = ("The fee rate is {} sat/vB, which is unusually high. "
-                "The miner fee would be {} sats ({}% of the inputs)." + GO_ON).format
+                "The miner fee would be {:,} sats ({}% of the inputs)." + GO_ON).format
     ask_rate_now = ("The fee rate is {} sat/vB, which is unusually high. The fastest current rate is {} sat/vB. "
-                    "The miner fee would be {} sats ({}% of the inputs)." + GO_ON).format
-    ask_tip = ("The tip is {} sats, {}% of the inputs." + GO_ON).format
+                    "The miner fee would be {:,} sats ({}% of the inputs)." + GO_ON).format
+    ask_tip = ("The tip is {:,} sats, {}% of the inputs." + GO_ON).format
 
     # name, dialogs expected (complete text, in order), outputs built (None = nothing), form.
     # Form: coins, kind (script of the coins), to [(address kind, amount)], tip (custom sats),
@@ -3383,7 +3383,7 @@ def run_tests(page, base_url):
     three_said = [ask_rate(1001, 4400000, "44.00"), ask_fee(4400000, "44.00", 141141), ask_tip(600000, "6.00")]
     cases = [
         ("normal sweep", [], [98728, 990], {}),
-        ("destination address forgotten", ["Output #1 has 98728 sats but no address. Enter the destination address."],
+        ("destination address forgotten", ["Output #1 has 98,728 sats but no address. Enter the destination address."],
          None, dict(to=[("", W)])),
         ("tip uses up the coin", [wipe_nothing], None, dict(coins=[5200], tip=5000)),
         ("nothing filled in", ["Add at least one output with address and value."], None, dict(to=[("", NONE)])),

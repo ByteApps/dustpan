@@ -42,7 +42,9 @@
       outputVsizes.clear();
       // An open question was about the old page: the answer is no. Messages stay. From the
       // end, so that none of them is shown first.
-      [...dialogQueue].reverse().filter(item => item.yes).forEach(item => finishDialog(item, false));
+      for (const item of [...dialogQueue].reverse().filter(item => item.yes)) {
+        try { finishDialog(item, false); } catch (e) { console.error('Closing a question failed:', e && e.name); }
+      }
     }
 
     // ---------------- Questions and messages ----------------
@@ -71,17 +73,29 @@
       });
     }
 
+    // Shows the first one. What cannot be shown must not hold up the rest, and is never a yes.
     function showDialog() {
-      const { text, yes, no } = dialogQueue[0];
       const box = document.getElementById('dialogText');
-      box.textContent = text;
-      dialogYes.hidden = !yes;
-      dialogYes.textContent = yes || '';
-      dialogNo.textContent = no;
-      pageDialog.showModal();
-      dialogNo.focus({ preventScroll: true });
-      pageDialog.scrollTop = box.scrollTop = 0;  // with very large text the dialog scrolls too
-      holdDialogButtons();
+      while (dialogQueue.length) {
+        const { text, yes, no, resolve } = dialogQueue[0];
+        try {
+          box.textContent = text;
+          dialogYes.hidden = !yes;
+          dialogYes.textContent = yes || '';
+          dialogNo.textContent = no;
+          pageDialog.showModal();
+          dialogNo.focus({ preventScroll: true });
+          pageDialog.scrollTop = box.scrollTop = 0;  // with very large text the dialog scrolls too
+          holdDialogButtons();
+          return;
+        } catch (e) {
+          console.error('A dialog could not be shown:', e && e.name);  // never its text
+          dialogQueue.shift();
+          box.textContent = '';
+          resolve(false);
+          try { pageDialog.close(); } catch { /* it never opened */ }
+        }
+      }
     }
 
     // Neither button answers before the dialog has been on the screen for a moment: see
@@ -99,16 +113,20 @@
     }
 
     function finishDialog(item, yes) {
+      if (!dialogQueue.includes(item)) return;
       const onScreen = item === dialogQueue[0];
       dialogQueue.splice(dialogQueue.indexOf(item), 1);
-      if (onScreen) {
-        pageDialog.close();
-        document.getElementById('dialogText').textContent = '';
-        // The Broadcast button may be where the second click of a double-click lands.
-        if (finalTxHex) finalTransactionShown();
-        if (dialogQueue.length) showDialog();
+      try {
+        if (onScreen) {
+          document.getElementById('dialogText').textContent = '';
+          pageDialog.close();
+          // The Broadcast button may be where the second click of a double-click lands.
+          if (finalTxHex) finalTransactionShown();
+        }
+      } finally {  // whatever fails, someone waits for this answer and for the next dialog
+        item.resolve(yes);
+        if (onScreen) showDialog();
       }
-      item.resolve(yes);
     }
 
     function answerDialog(event, yes) {
@@ -116,9 +134,18 @@
     }
     dialogYes.addEventListener('click', (e) => answerDialog(e, true));
     dialogNo.addEventListener('click', (e) => answerDialog(e, false));
-    // Escape and the back gesture. After a click this comes late, when the next one may be open.
-    pageDialog.addEventListener('close', () => {
-      if (!pageDialog.open && dialogQueue.length) finishDialog(dialogQueue[0], false);
+    // Escape and the back gesture wait as long as the buttons do.
+    pageDialog.addEventListener('cancel', (e) => {
+      if (dialogQueue.length && madeTooEarly(e, dialogQueue[0].shown)) e.preventDefault();
+    });
+    // Chrome closes a dialog without asking (no `cancel`, or one that cannot be prevented) when
+    // the user has not clicked or typed since it opened. Closed too early, it was not read: it is
+    // shown again, and its time starts again. After a click this event comes late, when the next
+    // dialog may be open already.
+    pageDialog.addEventListener('close', (e) => {
+      if (pageDialog.open || !dialogQueue.length) return;
+      if (madeTooEarly(e, dialogQueue[0].shown)) showDialog();
+      else finishDialog(dialogQueue[0], false);
     });
 
     // All that a question can be about, to compare before and after it. Keys and PSBTs are
@@ -3589,7 +3616,7 @@
         wipe: r.querySelector('.output-wipe').checked,
       }));
       const noAddress = rows.find(r => !r.address && r.value > 0);
-      if (noAddress) return `Output #${noAddress.n} has ${noAddress.value} sats but no address. Enter the destination address.`;
+      if (noAddress) return `Output #${noAddress.n} has ${noAddress.value.toLocaleString('en-US')} sats but no address. Enter the destination address.`;
       const noValue = rows.find(r => r.address && r.value <= 0);
       if (noValue) {
         return `Output #${noValue.n} has an address but would receive nothing. ` +
@@ -3601,7 +3628,7 @@
       for (const r of rows.filter(r => r.address)) {
         const limit = dustLimitFor(r.address);
         if (r.value < limit) {
-          return `Output #${r.n} would receive ${r.value} sats, below the ${limit} sat minimum for its address type. ` +
+          return `Output #${r.n} would receive ${r.value.toLocaleString('en-US')} sats, below the ${limit.toLocaleString('en-US')} sat minimum for its address type. ` +
             'Nodes would not relay the transaction. ' +
             (r.wipe ? 'Lower the tip or fee rate, or add more coins.' : 'Raise the amount or remove the output.');
         }
@@ -3631,29 +3658,30 @@
     function costlyAmountQuestions(totalIn, fee) {
       const questions = [];
       const pct = sats => (sats / totalIn * 100).toFixed(2);
+      const n = sats => sats.toLocaleString('en-US');
       const feeRate = parseFloat(document.getElementById('feeRate').value);
       if (isUnusualFeeRate(feeRate)) {
         const fastest = fastestFeeRate();
         questions.push(`The fee rate is ${feeRate} sat/vB, which is unusually high. ` +
           (fastest ? `The fastest current rate is ${fastest} sat/vB. ` : '') +
-          `The miner fee would be ${fee} sats (${pct(fee)}% of the inputs).`);
+          `The miner fee would be ${n(fee)} sats (${pct(fee)}% of the inputs).`);
       }
       const estimate = Math.ceil(feeRate * estimateVsize());
       // Whatever the outputs do not claim goes to the miner.
       if (fee - estimate > Math.max(1000, Math.min(estimate / 2, 10000))) {
-        questions.push(`The miner fee would be ${fee} sats (${pct(fee)}% of the inputs), ` +
-          `but your fee rate needs about ${estimate}.\n\n` +
+        questions.push(`The miner fee would be ${n(fee)} sats (${pct(fee)}% of the inputs), ` +
+          `but your fee rate needs about ${n(estimate)}.\n\n` +
           'Anything not assigned to an output goes to the miner. To keep it, tick Wipe on an output.');
       }
       // Small coins can lose a large share to a rate that is not unusual.
       if (questions.length === 0 && fee * 4 > totalIn) {
-        questions.push(`The miner fee would be ${fee} sats (${pct(fee)}% of the inputs)` + (fee > estimate
-          ? `, but your fee rate of ${feeRate} sat/vB needs about ${estimate}. Ticking Wipe on an output keeps the rest.`
+        questions.push(`The miner fee would be ${n(fee)} sats (${pct(fee)}% of the inputs)` + (fee > estimate
+          ? `, but your fee rate of ${feeRate} sat/vB needs about ${n(estimate)}. Ticking Wipe on an output keeps the rest.`
           : ` at a fee rate of ${feeRate} sat/vB.`));
       }
       const tipSats = parseInt(document.getElementById('tipSats').value) || 0;
       if (tipSats * 20 > totalIn) {
-        questions.push(`The tip is ${tipSats} sats, ${pct(tipSats)}% of the inputs.`);
+        questions.push(`The tip is ${n(tipSats)} sats, ${pct(tipSats)}% of the inputs.`);
       }
       return questions;
     }
@@ -4834,12 +4862,12 @@
         else if (prevout) {
           add(outpoint, 'the previous transaction', BigInt(prevout.value), Buffer.from(prevout.script).toString('hex'));
         }
-        for (const [field, what, unit] of [['value', 'amount', ' sats'], ['script', 'script', '']]) {
+        for (const [field, what, show] of [['value', 'amount', v => `${v.toLocaleString('en-US')} sats`], ['script', 'script', v => v]]) {
           const have = (known.get(outpoint) || []).filter(k => k[field] !== null);
           const other = have.find(k => k[field] !== have[0][field]);
           if (other) {
-            lines.push(`${name}: the ${what} is ${have[0][field]}${unit} according to ${have[0].from}, ` +
-              `but ${other[field]}${unit} according to ${other.from}`);
+            lines.push(`${name}: the ${what} is ${show(have[0][field])} according to ${have[0].from}, ` +
+              `but ${show(other[field])} according to ${other.from}`);
           }
         }
       });
@@ -6333,15 +6361,15 @@
       return Array.from(document.getElementById('network').options).find(o => o.value === value).text;
     }
 
-    // [text, yes, no] for askAll(). `node`: the network that this page's own server was
-    // found late to be on; the text then says why it asks and what staying means.
-    function networkQuestion(node = '') {
+    // [text, yes, no] for askAll(), about a switch to `to`. `late`: this page's own server was
+    // found late to be on it; the text then says why it asks and what staying means.
+    function networkQuestion(to, late = false) {
       // Never from the dropdown, which may show the other network by now.
       const kept = networkName(previousNetwork);
-      const why = node ? `This page's own server has answered: your node is on ${node}. ` : '';
-      const stay = node && !getBackendOverride(previousNetwork) ? `If you stay on ${kept}, it uses mempool.space. ` : '';
+      const why = late ? `This page's own server has answered: your node is on ${networkName(to)}. ` : '';
+      const stay = late && !getBackendOverride(previousNetwork) ? `If you stay on ${kept}, it uses mempool.space. ` : '';
       return [`${why}Switching networks will clear all inputs, outputs, and PSBTs. ${stay}Continue?`,
-        'Switch and clear', `Stay on ${kept}`];
+        `Switch to ${networkName(to)} and clear`, `Stay on ${kept}`];
     }
 
     // The network detectServer() found: does the page switch to it? Asked again when the
@@ -6356,7 +6384,7 @@
             continue;
           }
           const before = pageState('clear');
-          const answer = await ask(...networkQuestion(late ? networkName(to) : ''));
+          const answer = await ask(...networkQuestion(to, late));
           if (!answer && pageSession === before.session) return { agreed: false, asked: true };
           if (!pageChanged(before)) return { agreed: answer, asked: true };
         }
@@ -6373,7 +6401,7 @@
       e.target.value = previousNetwork;
       if (asking) return;
       const before = pageState('clear'), nothing = 'The network was not changed';
-      if (await askAll([networkQuestion()], before, nothing) && !stopIfChanged(before, nothing)) applyNetwork(to, true);
+      if (await askAll([networkQuestion(to)], before, nothing) && !stopIfChanged(before, nothing)) applyNetwork(to, true);
     });
 
     // detectServer() always applies its network after load, also when it is the one

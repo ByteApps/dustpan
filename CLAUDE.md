@@ -521,8 +521,11 @@ origin is left out entirely.
 - **Never use `confirm()` or `alert()`**: `tell(text)` and `ask(text, yes, no)` show the page's own `<dialog>` (text only,
   never HTML). They do not stop the page. Dialogs wait their turn. Buttons name the act ("Sign anyway" / "Go back"). Escape, the
   back gesture and the end of the page session (`endPageSession()`) mean no; messages survive a reset. The safe button has the
-  focus. No button answers before the dialog was visible for 700 ms (`lookFirst()`, `madeTooEarly()`, as for Broadcast), and
-  closing one holds the Broadcast button back again.
+  focus. Neither a button nor Escape answers before the dialog was visible for 700 ms (`lookFirst()`, `madeTooEarly()`, as for Broadcast), and
+  closing one holds the Broadcast button back again. Chrome lets a page prevent only one Escape per click or key: a dialog that it closes too
+  early all the same is shown again and waits again.
+- **A dialog that the browser cannot show or close** answers no and lets the next one go on; it never stops `endPageSession()`, after which the keys
+  are dropped. Only the error's name is logged. Amounts in questions and messages have thousands separators.
 - **A question is a wait.** Take `pageState()` when the form is read, ask with `askAll()`, and after the last wait check with
   `stopIfChanged()`: coins, keys, outputs, tip, fee, lock time, network, backend, PSBTs, final transaction, `pageSession`. Then act
   at once, only with the values that were read before the question. If something changed, nothing happens and the page says so, naming the

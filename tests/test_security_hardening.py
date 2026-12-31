@@ -1239,15 +1239,15 @@ def signing_sections(browser, base):
     for i, key in ((0, "K"), (1, "K2")):
         ready = foreign(f"p.data.inputs[{i}].witnessUtxo.value = 195000n;")
         refused(f"input {i}: the PSBT's amount disagrees with the page's: refused, nothing signed", ready,
-                f"Input #{i + 1} ({outpoint(key)})", "100000 sats", "195000 sats")
+                f"Input #{i + 1} ({outpoint(key)})", "100,000 sats", "195,000 sats")
         ready = foreign(f"p.data.inputs[{i}].nonWitnessUtxo = [k, k2][{i}].prev.toBuffer();"
                         f" p.data.inputs[{i}].witnessUtxo.value = 195000n;")
         refused(f"input {i}: a previous transaction agreeing with the page does not excuse the claim", ready,
-                f"Input #{i + 1} ({outpoint(key)})", "100000 sats", "195000 sats")
+                f"Input #{i + 1} ({outpoint(key)})", "100,000 sats", "195,000 sats")
     ready = foreign("p.data.inputs[0].nonWitnessUtxo = k.prev.toBuffer(); delete p.data.inputs[0].witnessUtxo;"
                     " document.querySelectorAll('#utxoContainer [data-utxo] input')[2].value = '195000';")
     refused("a previous transaction disagrees with the page's amount: refused", ready,
-            f"Input #1 ({outpoint('K')})", "100000 sats", "195000 sats")
+            f"Input #1 ({outpoint('K')})", "100,000 sats", "195,000 sats")
     ready = foreign("p.data.inputs[0].witnessUtxo.script = T.key('p2wpkh').pay.output;")
     refused("the PSBT's script disagrees with the page's: refused", ready, f"Input #1 ({outpoint('K')})", "script",
             page.evaluate("() => K.spk"))
@@ -1258,7 +1258,7 @@ def signing_sections(browser, base):
     ready = foreign()
     page.evaluate("() => { const F = window._fn; T.stopCounting(); " + second + " T.countSigning(); }")
     ready = ready and page.evaluate("() => window._fn.psbtAccumulator.length") == 2
-    refused("only the second upload disagrees with the page: refused", ready, "100000 sats", "195000 sats")
+    refused("only the second upload disagrees with the page: refused", ready, "100,000 sats", "195,000 sats")
     drop_k2 = "document.querySelectorAll('#utxoContainer .remove')[1].click(); T.addRow(T.key('p2wpkh'), false);"
     for name, change in (("witnessUtxo", "q.data.inputs[1].witnessUtxo.value = 195000n;"),
                          ("previous transaction", "q.data.inputs[1].nonWitnessUtxo = K2.prev.toBuffer();"
@@ -1268,7 +1268,7 @@ def signing_sections(browser, base):
         page.evaluate("() => { const q = Q; " + change + " T.upload(q); }")
         ready = ready and page.evaluate("() => window._fn.psbtAccumulator.length") == 2
         refused(f"no row, two uploads disagree ({name}): refused", ready, f"Input #2 ({outpoint('K2')})",
-                "100000 sats", "195000 sats")
+                "100,000 sats", "195,000 sats")
 
     # The same after a real Create, on the input the page's key would sign
     def after_create(change):
@@ -1282,7 +1282,7 @@ def signing_sections(browser, base):
 
     ready = after_create("p.data.inputs[0].witnessUtxo.value = 195000n;")
     refused("after Create: a returned PSBT with another amount is refused", ready,
-            f"Input #1 ({outpoint('K')})", "100000 sats", "195000 sats")
+            f"Input #1 ({outpoint('K')})", "100,000 sats", "195,000 sats")
 
     # Agreeing or missing amounts are no disagreement
     both = "p.data.inputs[0].nonWitnessUtxo = K.prev.toBuffer();"
@@ -1306,7 +1306,7 @@ def signing_sections(browser, base):
     create()
     calls = page.evaluate("() => { T.stopCounting(); return T.signCalls; }")
     test("Create: the row's amount disagrees with the previous transaction: refused, not signed",
-         calls == 0 and final_hex() is None and "100000 sats" in text() and "195000 sats" in text(), f"{calls} {dialogs}")
+         calls == 0 and final_hex() is None and "100,000 sats" in text() and "195,000 sats" in text(), f"{calls} {dialogs}")
 
     # K2's row goes; an unrelated keyless row keeps the page in Combine mode
     drop_row = "document.querySelectorAll('#utxoContainer .remove')[1].click(); T.addRow(T.key('p2wpkh'), false);"
@@ -1320,7 +1320,7 @@ def signing_sections(browser, base):
     test("a previous transaction in the PSBT gives the amount, not its claim",
          "Fee: 10,000 sats" in totals and "only what" not in totals, totals)
     refused("no row: a claim that contradicts the previous transaction is refused", ready,
-            f"Input #2 ({outpoint('K2')})", "100000 sats", " 1 sats")
+            f"Input #2 ({outpoint('K2')})", "100,000 sats", " 1 sats")
     foreign(drop_row + "p.data.inputs[1].nonWitnessUtxo = k2.prev.toBuffer(); delete p.data.inputs[1].witnessUtxo;")
     calls = combine(False)
     test("a previous transaction alone gives the amount in the question",
@@ -1766,9 +1766,9 @@ def signing_sections(browser, base):
     for kind in ("p2wpkh", "p2tr", "p2sh-p2wpkh", "p2pkh"):
         for wif in (True, False):
             for what, edit, says in (
-                    ("a higher amount", [2, "195000"], ("the amount is 195000 sats according to this page",
-                                                        "100000 sats according to the previous transaction")),
-                    ("a lower amount", [2, "95000"], ("the amount is 95000 sats according to this page",)),
+                    ("a higher amount", [2, "195000"], ("the amount is 195,000 sats according to this page",
+                                                        "100,000 sats according to the previous transaction")),
+                    ("a lower amount", [2, "95000"], ("the amount is 95,000 sats according to this page",)),
                     ("another script", [3, "other script"], ("the script is", "according to the previous transaction")),
                     ("an output index that does not exist", [1, "1"], ("the previous transaction has no output 1",))):
                 txid, calls, built = edited(kind, wif, edit)
@@ -1804,7 +1804,7 @@ def signing_sections(browser, base):
              and state["tx_asked"] == [txid], f"{calls} {built} {dialogs}")
         txid, calls, built = edited("p2wpkh", True, edit + ["195000"])
         test(f"{what}: still compared with the previous transaction", calls == 0 and built == 0
-             and "the amount is 195000 sats according to this page" in text(), f"{calls} {built} {dialogs}")
+             and "the amount is 195,000 sats according to this page" in text(), f"{calls} {built} {dialogs}")
     # Signing these needs the previous transaction, which is stored under the lower-case txid
     for kind in ("p2pkh", "p2sh-p2wpkh"):
         txid, calls, built = edited(kind, True, [0, "uppercase"])
@@ -1875,7 +1875,7 @@ def signing_sections(browser, base):
     for i, k in ((0, "k"), (1, "k2")):
         ready = foreign(same_lie.format(i) + cached.format(k))
         refused(f"Combine, input {i}: page and PSBT contradict the fetched transaction: refused", ready,
-                f"Input #{i + 1} ({outpoint(k.upper())})", "195000 sats", "100000 sats according to the previous transaction")
+                f"Input #{i + 1} ({outpoint(k.upper())})", "195,000 sats", "100,000 sats according to the previous transaction")
     ready = foreign(cached.format("k") + cached.format("k2"))
     calls = combine(True)
     test("control: Combine, everything agrees with the fetched transactions: signed", ready and calls == 1
@@ -2556,7 +2556,7 @@ def large_sections(browser, base):
     sweep(LIE, True)
     create()
     test("the server lied about one amount: refused, nothing signed", made() == NOTHING and "Input #2" in text()
-         and "900000 sats" in text() and "Nothing was signed" in text(), f"{made()} {dialogs}")
+         and "900,000 sats" in text() and "Nothing was signed" in text(), f"{made()} {dialogs}")
     for ok in (False, True):
         sweep("[...T.coins('p2wpkh', 1), ...T.coins('p2sh-p2wpkh', 1)]", True)
         srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
@@ -2579,7 +2579,7 @@ def large_sections(browser, base):
         sweep(LIE, True)
         create()
         test(f"{where}: no question when they are missing, still refused when they contradict",
-             first == [2, [2, False, True], []] and made() == NOTHING and "900000 sats" in text(), f"{first} {made()} {dialogs}")
+             first == [2, [2, False, True], []] and made() == NOTHING and "900,000 sats" in text(), f"{first} {made()} {dialogs}")
         page.evaluate("() => { const F = window._fn; F.resetAll(); F.setBackendOverride('testnet', null); F.serverMode = false; }")
     page.select_option("#network", "testnet")
     page.wait_for_timeout(200)
@@ -5666,7 +5666,7 @@ def backend_sections(browser, base):
         page.wait_for_timeout(400)
         third = page.evaluate(OPEN)
         test(f"late answer behind an open question, {'declined' if stay else 'accepted'}: one after the other, none is lost, and nobody is asked anything meanwhile",
-             bool(first) and one == [True, 1, []] and two == [True, [], 0] and buttons == ["Switch and clear", "Stay on Mainnet"]
+             bool(first) and one == [True, 1, []] and two == [True, [], 0] and buttons == ["Switch to Testnet4 and clear", "Stay on Mainnet"]
              and "Combine cancelled" in str(third), f"{first} {one} {second} {two} {buttons} {third} {v.dialogs}")
         page.click("#dialogNo")
         page.wait_for_timeout(300)
@@ -6158,10 +6158,30 @@ def dialog_sections(browser, base):
     test("no button can be used at first, and nothing is signed", s["held"] == [True, "true"] and unsigned(s), f"{s}")
     spots = {b: page.evaluate("(b) => { const r = document.getElementById(b).getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }", b)
              for b in ("dialogYes", "dialogNo")}
+    page.evaluate("""() => { window.seen = []; const d = document.getElementById('pageDialog');
+      d.addEventListener('cancel', e => seen.push(e.cancelable)); }""")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(100)
+    s = page.evaluate(STATE)
+    test("Escape at once does nothing: the same dialog stays, it is not even closed and shown again",
+         s["open"] and s["text"].startswith(RATE) and s["held"] == [True, "true"] and unsigned(s) and len(dialogs) == 1
+         and page.evaluate("() => seen") == [True], f"{s} {dialogs} {page.evaluate('() => seen')}")
+    # Chrome asks only once per click or key: the next Escape closes the dialog whatever the page
+    # says. (page.evaluate() counts as a click, so there is none between the two.)
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(50)
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(100)
+    s = page.evaluate(STATE)
+    test("a second one, which Chrome lets nobody prevent: the question is shown again and still waits",
+         s["open"] and s["text"].startswith(RATE) and s["held"] == [True, "true"] and s["focus"] == "dialogNo" and unsigned(s)
+         and page.is_disabled("#createPsbt") and len(dialogs) == 2, f"{s} {dialogs}")
+    dialogs.clear()
+    usable()
     page.keyboard.press("Escape")
     page.wait_for_timeout(200)
     s = page.evaluate(STATE)
-    test("Escape means no: nothing is created, signed or said", not s["open"] and unsigned(s) and len(dialogs) == 1, f"{s} {dialogs}")
+    test("Escape means no: nothing is created, signed or said", not s["open"] and unsigned(s) and dialogs == [], f"{s} {dialogs}")
     test("no address stays in the closed dialog", s["text"] == "", s["text"])
     test("Create can be used again", page.is_enabled("#createPsbt"))
 
@@ -6204,6 +6224,7 @@ def dialog_sections(browser, base):
     page.evaluate("""() => { Object.defineProperty(document, 'hidden', { value: false, configurable: true });
       document.dispatchEvent(new Event('visibilitychange')); }""")
     test("a tab that was hidden: the time starts again when it is shown", page.evaluate(STATE)["held"] == [True, "true"])
+    usable()
     page.keyboard.press("Escape")
     page.wait_for_function("() => !document.getElementById('pageDialog').open && !document.getElementById('createPsbt').disabled")
     ask(page)
@@ -6260,6 +6281,81 @@ def dialog_sections(browser, base):
          s["text"] == "a message" and page.evaluate("() => got") == [False, False], f"{s} {page.evaluate('() => got')}")
     page.click("#dialogNo")
     test("then nothing is open", not page.evaluate(STATE)["open"])
+
+    page.evaluate("""() => { window.got = []; const F = window._fn;
+      F.ask('first', 'Yes', 'No').then(a => got.push(a)); F.tell('second').then(() => got.push('second')); }""")
+    usable()
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(100)
+    s = [page.evaluate(STATE), page.evaluate("() => got")]
+    test("two waiting: one Escape answers the first only", s[0]["open"] and s[0]["text"] == "second" and s[1] == [False], f"{s}")
+    for _ in range(2):
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(50)
+    s = [page.evaluate(STATE), page.evaluate("() => got")]
+    test("more of them at once: the message stays until it could be read", s[0]["open"] and s[0]["text"] == "second" and s[1] == [False], f"{s}")
+    usable()
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(100)
+    test("then Escape closes it", not page.evaluate(STATE)["open"] and page.evaluate("() => got") == [False, "second"])
+
+    # ----------------------------------------------------------
+    section("Dialogs B2. The browser fails to show or close a dialog")
+    # ----------------------------------------------------------
+    # The next call of `name` throws.
+    BREAK = """(name) => { const P = HTMLDialogElement.prototype, real = P[name]; window.broke = 0;
+      P[name] = function () { P[name] = real; window.broke++; throw new DOMException('secret text', 'InvalidStateError'); }; }"""
+    ROWS = """() => ({ rows: document.querySelectorAll('#utxoContainer [data-utxo]').length, keys: held.map(r => window._fn.getRowWif(r) !== ''),
+      broke: window.broke, got: window.got, threw: window.threw })"""
+    RESET = """() => { window.threw = null; try { window._fn.resetAll(); } catch (e) { window.threw = e.name; } }"""
+    logged = []
+    for name, broken in (("close it", "close"), ("show the next one", "showModal")):
+        page = open_page()
+        page.on("console", lambda m: logged.append(m.text) if m.type == "error" and "Failed to load" not in m.text else None)
+        ask(page)
+        page.evaluate("""() => { window.got = []; window.threw = null; window._fn.tell('a message').then(() => got.push('message'));
+          window.held = [...document.querySelectorAll('#utxoContainer [data-utxo]')]; }""")
+        before = page.evaluate(ROWS)
+        logged.clear()
+        page.evaluate(BREAK, broken)
+        page.evaluate(RESET)
+        page.wait_for_timeout(100)
+        after = page.evaluate(ROWS)
+        s = page.evaluate(STATE)
+        test(f"Reset with an open question, and the browser fails to {name}: no row and no key is left, nothing is signed",
+             before["rows"] == 1 and before["keys"] == [True] and after["rows"] == 0 and after["keys"] == [False]
+             and after["broke"] == 1 and after["threw"] is None and unsigned(s), f"{before} {after} {s}")
+        test("only the name of the error is logged", len(logged) == 1 and logged[0].endswith("InvalidStateError"), f"{logged}")
+        if broken == "close":
+            test("the message that waited is still shown", s["open"] and s["text"] == "a message", f"{s}")
+            page.click("#dialogNo")
+            page.wait_for_timeout(50)
+            s = page.evaluate(STATE)
+        test("and then Create says why it stopped", s["open"] and s["text"] == NOTHING + GONE, f"{s}")
+        page.click("#dialogNo")
+        test("nothing is left open", not page.evaluate(STATE)["open"] and page.evaluate("() => got") == ["message"], f"{page.evaluate(STATE)}")
+        page.evaluate("() => T.form([[T.key('p2wpkh'), true]])")
+        page.click("#createPsbt")
+        page.wait_for_function("() => window._fn.finalTxHex", timeout=5000)
+        test("the new page works", page.evaluate("() => T.signCalls") == 1)
+
+    page = open_page()
+    page.on("console", lambda m: logged.append(m.text) if m.type == "error" and "Failed to load" not in m.text else None)
+    page.evaluate(KEYS)
+    logged.clear()
+    page.evaluate(BREAK, "showModal")
+    page.click("#createPsbt")
+    page.wait_for_timeout(300)
+    s = page.evaluate(STATE)
+    test("a question that could not be shown is a no: nothing is created or signed",
+         not s["open"] and s["text"] == "" and unsigned(s) and page.evaluate("() => window.broke") == 1 and page.is_enabled("#createPsbt"), f"{s}")
+    test("the log has the error's name, not the question", len(logged) == 1 and logged[0].endswith("InvalidStateError"), f"{logged}")
+    dialogs.clear()
+    page.click("#createPsbt")
+    page.wait_for_function("() => document.getElementById('pageDialog').open", timeout=5000)
+    page.click("#dialogYes")
+    page.wait_for_function("() => window._fn.finalTxHex", timeout=5000)
+    test("the next question works, and its yes signs", page.evaluate("() => T.signCalls") == 1 and len(dialogs) == 1, f"{dialogs}")
     page = open_page()
     page.evaluate(KEYS)
     page.evaluate("""() => { document.querySelector('.locktime-preset[data-mode="block"]').click();
@@ -6415,7 +6511,7 @@ def dialog_sections(browser, base):
     COUNT = "() => [document.getElementById('network').value, document.querySelectorAll('#utxoContainer [data-utxo]').length]"
     for what, button, buttons, nothing, after in (
         ("step circle", '#stepIndicator .step[data-step="1"]', ["Clear and go back", "Stay here"], "Nothing was cleared: ", ["testnet", 0]),
-        ("network", None, ["Switch and clear", "Stay on Testnet4"], "The network was not changed: ", ["mainnet", 0])):
+        ("network", None, ["Switch to Mainnet and clear", "Stay on Testnet4"], "The network was not changed: ", ["mainnet", 0])):
         for change, want in ((None, after), ("no", ["testnet", 1]), ("() => T.addRow(T.key('p2wpkh'), true)", ["testnet", 2]),
                              ("() => { document.getElementById('broadcastResult').textContent = 'Broadcasted TXID'; }", ["testnet", 1])):
             page = open_page()

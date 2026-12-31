@@ -14,8 +14,6 @@ from __future__ import annotations
 
 import sys
 
-from _dialogs import native_dialogs
-
 
 def missing_prerequisite(message: str, code: int = 2) -> None:
     print(f"FAIL: prerequisite missing — {message}", file=sys.stderr)
@@ -23,8 +21,10 @@ def missing_prerequisite(message: str, code: int = 2) -> None:
 
 
 def finish(pass_count: int, fail_count: int, failures=None, label: str = "RESULTS") -> None:
-    failures = list(failures or []) + native_dialogs()
-    fail_count += len(native_dialogs())
+    # Only suites with a browser load it: the others run where Playwright is not installed.
+    dialogs = sys.modules["_dialogs"].native_dialogs() if "_dialogs" in sys.modules else []
+    failures = list(failures or []) + dialogs
+    fail_count += len(dialogs)
     print(f"\n{'=' * 60}")
     print(f"  {label}: {pass_count} passed, {fail_count} failed")
     print(f"{'=' * 60}")
