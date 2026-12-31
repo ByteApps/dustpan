@@ -789,6 +789,6 @@ When the Coldcard Q receives a PSBT via QR code where all inputs have `partial_s
 - Python 3 + Playwright (`pip install playwright && playwright install chromium`)
 - [embit](https://github.com/nicolo-ribaudo/embit) (`pip install embit`) for `tools/sign-psbt.py` and Coldcard tests
 - [ckcc-protocol](https://github.com/Coldcard/ckcc-protocol) (`pip install ckcc-protocol`) for real Coldcard MK4 tests
-- Bitcoin Core v30+ (bitcoind + bitcoin-cli) for E2E tests
+- Bitcoin Core v28.1 or newer (bitcoind + bitcoin-cli) for E2E tests
 - No npm/node required at runtime — all JS dependencies are pre-built into `vendor/deps.js`/`vendor/jsqr.js` and loaded locally; node/npx is only needed to re-vendor (`tools/vendor-deps.py`)
 - `psbt-decoder/` git submodule for the Transaction Preview (`git submodule update --init`)

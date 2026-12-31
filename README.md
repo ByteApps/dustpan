@@ -321,7 +321,7 @@ unset DUSTPAN_WIF
 - [Playwright](https://playwright.dev/python/): `pip install playwright && playwright install chromium`
 - [embit](https://github.com/diybitcoin/embit): `pip install embit` (for `tools/sign-psbt.py` and Coldcard tests)
 - [ckcc-protocol](https://github.com/Coldcard/ckcc-protocol): `pip install ckcc-protocol` (for real Coldcard MK4 tests only)
-- Bitcoin Core v30+ (for regtest E2E tests only)
+- Bitcoin Core v28.1 or newer (for regtest E2E tests only)
 
 ## Continuous Integration
 
