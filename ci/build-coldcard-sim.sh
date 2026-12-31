@@ -14,6 +14,14 @@ rev="${2:-$(cat "$here/coldcard-firmware.pin")}"
 src="$(mktemp -d)"
 trap 'rm -rf "$src"' EXIT
 
+# The firmware's "make setup" fetches lwIP from git.savannah.gnu.org, which a Claude
+# cloud session cannot reach. This is lwIP's own copy on GitHub; the commit hash is
+# pinned by the firmware's submodule, so the source is the same.
+n="${GIT_CONFIG_COUNT:-0}"
+export GIT_CONFIG_COUNT=$((n + 1))
+export "GIT_CONFIG_KEY_$n=url.https://github.com/lwip-tcpip/lwip.git.insteadOf"
+export "GIT_CONFIG_VALUE_$n=https://git.savannah.gnu.org/r/lwip.git"
+
 git -C "$src" init -q
 git -C "$src" remote add origin https://github.com/Coldcard/firmware.git
 git -C "$src" fetch -q --depth 1 origin "$rev"

@@ -4,7 +4,8 @@
 # Usage: ci/cloud-setup.sh [--simulator]   (also builds the Coldcard simulator, minutes)
 #
 # Hosts it needs: pypi.org, files.pythonhosted.org, github.com, the Ubuntu archive,
-# bitcoincore.org, and Playwright's download host (cdn.playwright.dev).
+# bitcoincore.org, and Playwright's download hosts (cdn.playwright.dev,
+# playwright.download.prss.microsoft.com). In a Claude cloud environment, add the last three.
 # The tests themselves mock mempool.space; only the testnet4 suites reach it.
 # It never reads or stores a key.
 set -euo pipefail
@@ -19,7 +20,8 @@ version="$(sed -n 's/^ *BITCOIN_VERSION: *"\{0,1\}\([0-9.]*\)"\{0,1\}.*/\1/p' .g
 
 python_packages() {
   # Ubuntu's own Python refuses packages outside a venv; a CI runner's does not know the option's need.
-  PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install -q playwright==1.66.1 embit==0.8.0 \
+  # Its setuptools also fails to build pyaes (for ckcc-protocol); PEP 517 builds with a fresh one.
+  PIP_BREAK_SYSTEM_PACKAGES=1 PIP_USE_PEP517=1 python3 -m pip install -q playwright==1.66.1 embit==0.8.0 \
     "ckcc-protocol[cli]==1.5.0" PySDL2==0.9.17 pysdl2-dll==2.32.10 pillow==12.1.1
   python3 -m playwright install --with-deps chromium
 }
