@@ -46,7 +46,9 @@
     // What holds the Broadcast button back, see updateBroadcastButton().
     let finalShown = { from: 0 };  // when it may first be used; Infinity: not yet
     const sends = new Set();       // transactions (hex) whose POST is not answered yet
-    const sentTxids = new Set();   // TXIDs this page has sent to a server, whatever it answered
+    // TXID -> how many POSTs of it a node may have got: every one but those the server
+    // refused itself. Kept across a reset on purpose: a coin can be entered again.
+    const sentTxids = new Map();
     let latestLookup = 0;
     const outputVsizes = new Map();  // "network|address" -> vB, see outputVsize()
     // Call before the first await. stale(): the page was reset or the network
@@ -542,12 +544,20 @@
     // (server/server.py --connect) rather than a spawned regtest node --
     // scantxoutset there can take minutes, so fetches need a longer timeout.
     let serverConnectMode = false;
+    // The network whose node that server stands for, or null: its requests go to /api.
+    let serverNetwork = null;
     let networkDetected = false;  // true once detectServer() has set #network
     const isLocalhost = ['localhost', '127.0.0.1'].includes(location.hostname);
+    // False while this page may turn out to belong to the user's own node: until then
+    // nothing is asked of any backend. server.py answers only to localhost and IP
+    // addresses, so a page under any other name (dustpan.byteapps.com) never waits.
+    let serverKnown = !!window.__OFFLINE_BUILD__ ||
+      !(isLocalhost || /^(\d+(\.\d+){3}|\[.*\])$/.test(location.hostname));
     // /api/health's 'chain' (server/server.py --connect mode) -> this page's
     // network dropdown values.
     const CONNECT_CHAIN_TO_NETWORK = { mainnet: 'mainnet', testnet4: 'testnet', regtest: 'regtest' };
-    (async function detectServer() {
+    // Await it when serverKnown is false; it takes 2 seconds at most.
+    const serverDetection = (async function detectServer() {
       // Offline build: no server can ever answer, and the file:// origin
       // can't make the request anyway -- skip it outright rather than
       // letting it fail, so a Tails/Tor Browser session never fires a single
@@ -579,12 +589,12 @@
       } catch { mode = null; }
       serverMode = mode === 'regtest' || mode === 'connect';
       serverConnectMode = mode === 'connect';
+      if (serverMode) serverNetwork = (serverConnectMode && CONNECT_CHAIN_TO_NETWORK[chain]) || 'regtest';
+      serverKnown = true;
 
       const networkEl = document.getElementById('network');
-      if (serverConnectMode && CONNECT_CHAIN_TO_NETWORK[chain]) {
-        networkEl.value = CONNECT_CHAIN_TO_NETWORK[chain];
-      } else if (serverMode) {
-        networkEl.value = 'regtest';
+      if (serverNetwork) {
+        networkEl.value = serverNetwork;
       } else if (isLocalhost) {
         networkEl.value = 'testnet';
       } else if (!window.__TEST_MODE__) {
@@ -593,20 +603,37 @@
         if (opt) opt.remove();
         networkEl.value = 'mainnet';
       }
+      const detected = networkEl.value;
       networkEl.dispatchEvent(new Event('change'));
+      if (networkEl.value !== detected) {  // the user declined the switch; nothing was loaded yet
+        updateBackendSummary();
+        fetchFeeRates();
+        fetchTipHeight();
+      }
       // Update broadcast button label now that serverMode is known
       if (typeof updateBroadcastButton === 'function') updateBroadcastButton();
       networkDetected = true;
-    })();
+    })().catch(e => console.error('[detectServer]', e && e.name));
+
+    // Whether `base` is this page's own server.py, also when typed as a Backend.
+    // It counts localhost and 127.0.0.1 as one host, so this does too.
+    function isPageServer(base) {
+      if (!serverMode) return false;
+      const own = new URL('/api', location.href), u = new URL(base, location.href);
+      return u.protocol === own.protocol && u.port === own.port && u.pathname.replace(/\/+$/, '') === own.pathname &&
+        (u.hostname === own.hostname || (isLocalhost && /^(localhost|127\.0\.0\.1)$/.test(u.hostname)));
+    }
 
     // scantxoutset (server/server.py --connect) is synchronous and can take
     // MINUTES against a mainnet node's full UTXO set; the regular ~15s
-    // address-fetch timeout only applies otherwise.
-    function utxoFetchTimeoutMs() {
-      return serverConnectMode ? 600000 : 15000;
+    // address-fetch timeout applies to every other backend.
+    function scansSlowly(base) { return serverConnectMode && isPageServer(base); }
+    function utxoFetchTimeoutMs(base = getMempoolBaseUrl()) {
+      return scansSlowly(base) ? 600000 : 15000;
     }
-    const CONNECT_SCAN_STATUS_HINT =
-      ' (scanning the node’s UTXO set — first lookup can take minutes on mainnet)';
+    function scanStatusHint(base) {
+      return scansSlowly(base) ? ' (scanning the node’s UTXO set — first lookup can take minutes on mainnet)' : '';
+    }
 
     // Cache of txid → full raw transaction hex (for nonWitnessUtxo)
     const rawTxCache = new Map();
@@ -663,12 +690,16 @@
       if (!/^[0-9a-f]{64}$/.test(want)) throw new Error('Invalid txid');
       if (rawTxCache.has(want)) return rawTxCache.get(want);
       if (window.__OFFLINE_BUILD__) throw new Error('Offline build: no network lookups');
+      const stop = sessionStop.signal;
+      if (!serverKnown) await serverDetection;
+      // The network changed meanwhile: this transaction is not the new backend's business.
+      if (stop.aborted) throw new Error('Cancelled');
       const base = getMempoolBaseUrl();
       const wrongAnswer = (why) => Object.assign(new Error(why), { final: true });
       // Bounded: this is awaited inside the Create click; a stalled
       // mempool.space response used to hang creation with no feedback.
       const timeout = AbortSignal.timeout(10000);
-      const signal = AbortSignal.any ? AbortSignal.any([timeout, sessionStop.signal]) : timeout;
+      const signal = AbortSignal.any ? AbortSignal.any([timeout, stop]) : timeout;
       const resp = await fetch(`${base}/tx/${want}/hex`, { signal });
       if (!resp.ok) {
         throw Object.assign(new Error(`Failed to fetch tx ${want}: ${resp.status}`), {
@@ -782,7 +813,7 @@
     // not help).
     async function fetchAddressUtxos(base, address) {
       const bad = (why) => Object.assign(new Error(`Malformed response: ${why}`), { malformed: true });
-      const resp = await fetch(`${base}/address/${address}/utxo`, { signal: AbortSignal.timeout(utxoFetchTimeoutMs()) });
+      const resp = await fetch(`${base}/address/${address}/utxo`, { signal: AbortSignal.timeout(utxoFetchTimeoutMs(base)) });
       if (!resp.ok) {
         // mempool.space: 400 "Too many unspent transaction outputs (>500)..."
         const answer = resp.status === 400 ? await resp.text().catch(() => '') : '';
@@ -1096,11 +1127,18 @@
       }
     }
 
+    // What the selected network uses without a saved override.
+    function defaultBackendName() {
+      return document.getElementById('network').value === serverNetwork
+        ? 'your node, through server.py (default)' : 'mempool.space (default)';
+    }
+
     function updateBackendSummary() {
       const net = document.getElementById('network').value;
       const override = getBackendOverride(net);
       const summaryEl = document.getElementById('backendSummary');
-      if (!override) { summaryEl.textContent = 'mempool.space (default)'; return; }
+      updateBroadcastButton();  // it names the backend too
+      if (!override) { summaryEl.textContent = serverKnown ? defaultBackendName() : 'looking for your node…'; return; }
       try { summaryEl.textContent = new URL(override).host; }
       catch { summaryEl.textContent = override; }
     }
@@ -1127,9 +1165,7 @@
       const raw = input.value.trim();
 
       if (!raw) {
-        setBackendOverride(net, null);
-        statusEl.textContent = 'Reset to mempool.space (default).';
-        updateBackendSummary();
+        resetBackendOverride();
         return;
       }
 
@@ -1160,18 +1196,17 @@
       const net = document.getElementById('network').value;
       setBackendOverride(net, null);
       document.getElementById('backendUrl').value = '';
-      document.getElementById('backendStatus').textContent = 'Reset to mempool.space (default).';
+      document.getElementById('backendStatus').textContent = `Reset to ${defaultBackendName()}.`;
       updateBackendSummary();
       fetchFeeRates();
     }
 
     function getMempoolBaseUrl() {
       const net = document.getElementById('network').value;
-      // An explicit override always wins -- including for regtest+serverMode,
-      // whose '/api' path otherwise takes precedence below.
+      // An explicit override always wins, also over the node behind server.py.
       const override = getBackendOverride(net);
       if (override) return override;
-      if (net === 'regtest' && serverMode) return '/api';
+      if (net === serverNetwork) return '/api';
       if (net === 'testnet') return 'https://mempool.space/testnet4/api';
       if (net === 'regtest') return 'https://mempool.space/signet/api';
       return 'https://mempool.space/api';
@@ -1211,6 +1246,7 @@
       // the offline-init block below, which hides the preset buttons and
       // defaults the field to 1 sat/vB).
       if (window.__OFFLINE_BUILD__) return;
+      if (!serverKnown) return;  // detectServer() loads them
       const buttons = document.querySelectorAll('.fee-preset');
       const base = getMempoolBaseUrl();
       const key = currentFeeKey(), seq = ++feeSeq;
@@ -1317,12 +1353,17 @@
 
       if (!validateBitcoinAddress(address, net)) { statusEl.textContent = 'Invalid address for selected network.'; return; }
 
-      statusEl.textContent = 'Fetching UTXOs...' + (serverConnectMode ? CONNECT_SCAN_STATUS_HINT : '');
+      statusEl.textContent = 'Fetching UTXOs...';
 
       const lookup = beginLookup();
       let added = false;
       try {
+        if (!serverKnown) {
+          await serverDetection;
+          if (lookup.stale()) return lookup.cancelled(LOOKUP_CANCELLED);
+        }
         const base = getMempoolBaseUrl();
+        statusEl.textContent = 'Fetching UTXOs...' + scanStatusHint(base);
         const fetched = await fetchAddressUtxos(base, address);
         if (lookup.stale()) return lookup.cancelled(LOOKUP_CANCELLED);
 
@@ -1566,7 +1607,7 @@
           return await fetchAddressUtxos(base, address);
         } catch (err) {
           // A timed-out node scan already took minutes; do not repeat it unasked.
-          const slowScan = serverConnectMode && err.name === 'TimeoutError';
+          const slowScan = scansSlowly(base) && err.name === 'TimeoutError';
           if (err.malformed || err.tooMany || slowScan || attempt >= HD_RETRIES) throw err;
           await new Promise(r => setTimeout(r, HD_RETRY_DELAY));
         }
@@ -1646,12 +1687,11 @@
     }
 
     // Fetches UTXOs for EXACTLY the selected addresses -- nothing else ever
-    // touches mempool.space. Small batches with a delay for rate limiting.
+    // is asked of the backend. Small batches with a delay for rate limiting.
     async function importHdAddresses() {
       if (hd.busy || hd.selected.size === 0) return;
       const statusEl = document.getElementById('fetchStatus');
       const net = getSelectedNetwork();
-      const base = getMempoolBaseUrl();
       const go = document.getElementById('hdImportGo');
       hd.busy = true; go.disabled = true;
       hdShowStatus('');
@@ -1665,14 +1705,16 @@
         .map(k => { const [c, i] = k.split('/').map(Number); return hdDerive(hd.type, c, i); })
         .sort((a, b) => a.chain - b.chain || a.index - b.index);
       try {
-        // The local bridge looks UTXOs up with bitcoind's scantxoutset, which
+        if (!serverKnown) await serverDetection;  // the loop below does not start if stopped()
+        const base = getMempoolBaseUrl();
+        // server.py looks UTXOs up with bitcoind's scantxoutset, which
         // allows only one scan at a time.
-        const BATCH = (serverMode || serverConnectMode) ? 1 : 5, DELAY = 200;
+        const BATCH = isPageServer(base) ? 1 : 5, DELAY = 200;
         const found = [], empty = [], failed = [];
         const seen = new Set();
         for (let i = 0; i < entries.length && !stopped(); i += BATCH) {
           go.textContent = `Checking ${Math.min(i + BATCH, entries.length)}/${entries.length}…`
-            + (serverConnectMode ? CONNECT_SCAN_STATUS_HINT : '');
+            + scanStatusHint(base);
           const batch = entries.slice(i, i + BATCH);
           const responses = await Promise.allSettled(batch.map(e => lookupWithRetry(base, e.address)));
           responses.forEach((r, j) => {
@@ -1812,7 +1854,6 @@
     async function fetchUtxosFromWif(wif) {
       const statusEl = document.getElementById('fetchStatus');
       const net = getSelectedNetwork();
-      const base = getMempoolBaseUrl();
 
       let keyPair;
       try {
@@ -1839,11 +1880,16 @@
 
       const lookup = beginLookup();
       try {
+        if (!serverKnown) {
+          await serverDetection;
+          if (lookup.stale()) return lookup.cancelled(LOOKUP_CANCELLED);
+        }
+        const base = getMempoolBaseUrl();
         // Look up and validate BOTH address types before adding anything.
         const results = [];
         const seen = new Set();
         for (const { addr, type } of addresses) {
-          statusEl.textContent = `Fetching ${type} UTXOs...` + (serverConnectMode ? CONNECT_SCAN_STATUS_HINT : '');
+          statusEl.textContent = `Fetching ${type} UTXOs...` + scanStatusHint(base);
           try {
             const utxos = await fetchAddressUtxos(base, addr);
             if (lookup.stale()) return lookup.cancelled(LOOKUP_CANCELLED);
@@ -2305,14 +2351,14 @@
     function updateBroadcastButton() {
       const button = document.getElementById('broadcastTx');
       const sending = sends.has(finalTxHex);
-      button.disabled = sending || performance.now() < finalShown.from;
+      button.disabled = sending || !serverKnown || performance.now() < finalShown.from;
       button.textContent = sending ? 'Broadcasting…' : broadcastLabel();
     }
 
     // Behind the disabled button: an event can still be delivered late.
     function clickedTooEarly(event) {
       const now = performance.now();
-      if (now < finalShown.from) return true;
+      if (!serverKnown || now < finalShown.from) return true;
       // Queued clicks arrive at once when the page is free again. A minute later an
       // early time can only be a wrong clock, which must not block the button for good.
       const made = event ? event.timeStamp : 0;
@@ -4611,6 +4657,11 @@
         // Offline build: no network to fetch from. missingPrevTxProblem() below
         // refuses the coins that cannot do without.
         if (!window.__OFFLINE_BUILD__) {
+          if (!serverKnown) {
+            showProgress('Looking for your node…');
+            await serverDetection;
+            if (pageSession !== session) return;
+          }
           await fetchAllNonWitnessUtxos((checked, total, stalled) => showProgress(
             stalled ? `${serverName()}: no answer, retrying…` : `Checking coins: ${checked.toLocaleString('en-US')} of ${total.toLocaleString('en-US')}`)).catch(() => {});
           if (pageSession !== session) return;
@@ -5126,10 +5177,9 @@
 
       // One POST at a time for a transaction: the node rejects a second one, and
       // that answer would replace the TXID. Released before the outcome is told.
-      const triedBefore = sentTxids.has(sentTxid);
       const post = async () => {
         sends.add(sentHex);
-        sentTxids.add(sentTxid);
+        sentTxids.set(sentTxid, (sentTxids.get(sentTxid) || 0) + 1);
         pageWork(updateBroadcastButton);
         try {
           const response = await fetch(broadcastUrl, {
@@ -5149,6 +5199,9 @@
       };
 
       const { error, status, ok, body } = await post();
+      // Another POST of the same TXID may have reached a node: an earlier one, or one
+      // sent while this one waited (the same coins, signed again).
+      const triedBefore = sentTxids.get(sentTxid) > 1;
       const sentText = "Broadcasted TXID:\n" + sentTxid;
       let confirmed = false;  // the node answered with our TXID
       try {
@@ -5164,13 +5217,14 @@
         const isTxid = /^[0-9a-fA-F]{64}$/.test(body);
         // Both ends of a long answer: the reason can be at the end, after what was sent.
         const said = body.length > 300 ? `${body.slice(0, 150)} … ${body.slice(-150)}` : body;
-        // Bitcoin Core's words for a transaction in its mempool or in a block. Not a
+        // Bitcoin Core's words for a transaction in its mempool or in a block, or for one
+        // with the same TXID and another signature (same-nonwitness-data). Not a
         // conflict or a missing input: then another transaction may have spent the coins.
         const known = !isTxid &&
-          /txn-already-known|txn-already-in-mempool|already in block ?chain|outputs already in utxo set/i.test(body);
+          /txn-already-known|txn-already-in-mempool|txn-same-nonwitness-data-in-mempool|already in block ?chain|outputs already in utxo set/i.test(body);
         // A server or gateway that did not take the request: no node has judged the transaction.
         const refused = status === 429 || status === 413;
-        if (refused && !triedBefore) sentTxids.delete(sentTxid);
+        if (refused) sentTxids.set(sentTxid, sentTxids.get(sentTxid) - 1);
         const mayBeOut = 'An earlier attempt may have gone through. Look up this TXID before you try again.';
         // Not accepted, but after an unknown outcome it can mean that the first
         // attempt worked and was mined. The node cannot tell the two apart.
@@ -5524,6 +5578,7 @@
       // local regtest one used to stamp a mainnet height onto a regtest tx,
       // which the node rejected as non-final.
       const seq = ++tipFetchSeq;
+      if (!serverKnown) await serverDetection;  // it asks too, then this one is superseded
       let h = null;
       // Two attempts with a generous per-attempt timeout: mempool.space
       // normally answers in ~1s but can stall well past 5s when rate-limited,
@@ -5619,7 +5674,9 @@
     function broadcastLabel() {
       if (window.__OFFLINE_BUILD__) return 'Copy / download & broadcast from an online device';
       const net = document.getElementById('network').value;
-      if (net === 'regtest' && serverMode) return 'Broadcast via regtest';
+      if (!serverKnown) return 'Looking for your node…';
+      if (net === serverNetwork && !serverConnectMode && !getBackendOverride(net)) return 'Broadcast via regtest';
+      if (serverName() !== 'mempool.space') return 'Broadcast via your node';
       if (net === 'testnet') return 'Broadcast via mempool.space (testnet4)';
       if (net === 'regtest') return 'Broadcast via mempool.space (signet)';
       return 'Broadcast via mempool.space';
@@ -5873,7 +5930,8 @@
         get psbtAccumulator() { return psbtAccumulator; },
         get finalTxHex() { return finalTxHex; },
         get serverMode() { return serverMode; },
-        set serverMode(v) { serverMode = v; },
+        // As if server.py had answered for the selected network.
+        set serverMode(v) { serverMode = v; serverNetwork = v ? document.getElementById('network').value : null; },
         get serverConnectMode() { return serverConnectMode; },
         set serverConnectMode(v) { serverConnectMode = v; },
         utxoFetchTimeoutMs,

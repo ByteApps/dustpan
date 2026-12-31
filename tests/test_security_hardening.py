@@ -1554,8 +1554,9 @@ def signing_sections(browser, base):
     OTHER = "cd" * 32  # some other transaction's id
     LONG = "x" * 5000
 
-    def start_broadcast():
-        """Create, sign and broadcast a WIF sweep; stop at the POST. Returns (ready, txid)."""
+    def start_broadcast(tried=False):
+        """Create, sign and broadcast a WIF sweep; stop at the POST. Returns (ready, txid).
+        `tried`: an earlier POST of the same transaction got a gateway error."""
         page.select_option("#network", "testnet")
         page.evaluate("() => T.form([[T.key('p2wpkh'), true]])")
         click("#createPsbt")
@@ -1565,6 +1566,11 @@ def signing_sections(browser, base):
         state["posts"].clear()
         state["held_post"].clear()
         state["hold_post"] = True
+        if tried:
+            click("#broadcastTx")
+            answer_post((502, "Bad Gateway"))
+            page.evaluate("() => { document.getElementById('broadcastResult').textContent = ''; }")
+            state["posts"].clear()
         click("#broadcastTx")
         ok = waiting("post", 1) and state["posts"] == [sent] and bool(sent)
         state["hold_post"] = False
@@ -1621,11 +1627,16 @@ def signing_sections(browser, base):
          ("was broadcast", "outcome", "REJECTED", "An earlier attempt")),
         ("HTTP 429", (429, "slow down"), ("was not sent: the server refused the request (HTTP 429)", "slow down"),
          ("was broadcast", "REJECTED", "unknown", "the node", "An earlier attempt")),
+        ("HTTP 413", (413, "too big"), ("was not sent: the server refused the request (HTTP 413)", "too big"),
+         ("was broadcast", "REJECTED", "unknown", "the node", "An earlier attempt")),
         ("HTTP 408", (408, "Request Timeout"), ("outcome is unknown", "HTTP 408"), ("was broadcast", "REJECTED")),
+        ("HTTP 429 after an earlier attempt", (429, "slow down"), ("was not sent: the server refused the request (HTTP 429)", "slow down",
+         "An earlier attempt may have gone through. Look up this TXID"), ("was broadcast", "REJECTED", "unknown", "the node")),
     )
+    ON_SWITCH = 7  # a network switch takes the same path as a reset, so it gets only the first few
     for name, leave in (("reset", reset), ("network switch", switch)):
-        for what, how, says, never in ANSWERS if leave is reset else ANSWERS[:-5]:
-            ready, txid = start_broadcast()
+        for what, how, says, never in ANSWERS if leave is reset else ANSWERS[:ON_SWITCH]:
+            ready, txid = start_broadcast(tried="earlier attempt" in what)
             test(f"setup {what}, {name}: signed transaction sent, answer pending", ready, f"{dialogs} {result()}")
             leave()
             left = rows()
@@ -1966,15 +1977,18 @@ def signing_sections(browser, base):
         load.evaluate(SIGNING_HELPERS_JS)
         load.fill("#fetchAddress", load.evaluate("() => T.key('p2wpkh').address"))
         load.click("#fetchUtxosBtn")
-        for _ in range(100):
-            if health and lookups:
-                break
-            load.wait_for_timeout(100)
-        ready = len(health) == 1 and len(lookups) == 1 and not load.evaluate("() => window._fn.networkDetected")
+        load.wait_for_timeout(500)
+        ready = len(health) == 1 and lookups == [] and not load.evaluate("() => window._fn.networkDetected")
         health[0].fulfill(status=404, body="")
         load.wait_for_function("() => window._fn.networkDetected")
-        lookups[0].fulfill(status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"},
-                           body=json.dumps([{"txid": "e2" * 32, "vout": 0, "value": 100000}]))
+        for _ in range(100 if early else 5):
+            if lookups:
+                break
+            load.wait_for_timeout(100)
+        ready = ready and len(lookups) == (1 if early else 0)
+        for rt in lookups:
+            rt.fulfill(status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"},
+                       body=json.dumps([{"txid": "e2" * 32, "vout": 0, "value": 100000}]))
         try:  # the lookup has ended, one way or the other
             load.wait_for_function("() => !/^(Fetching|$)/.test(document.getElementById('fetchStatus').textContent)", timeout=10000)
         except PlaywrightTimeoutError:
@@ -2543,10 +2557,11 @@ def large_sections(browser, base):
                          "their transactions: Input #1, Input #2.\n\n" + COSTLY + "Press Cancel and try again in a moment (safer), or OK to continue anyway.")]
              and made() == ([2, False, True] if ok else NOTHING), f"{made()} {dialogs}")
     for where in ("custom backend", "server.py"):
-        page.evaluate("""(own) => { const F = window._fn; F.resetAll();
-          if (own) F.setBackendOverride('testnet', 'http://127.0.0.1:9/api'); else F.serverMode = true; }""", where == "custom backend")
+        page.evaluate("() => window._fn.resetAll()")
         if where == "server.py":
-            page.select_option("#network", "regtest")
+            page.select_option("#network", "regtest")  # serverMode stands for the selected network
+        page.evaluate("""(own) => { const F = window._fn;
+          if (own) F.setBackendOverride('testnet', 'http://127.0.0.1:9/api'); else F.serverMode = true; }""", where == "custom backend")
         sweep("T.coins('p2wpkh', 2)", True)
         srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
         create()
@@ -3334,7 +3349,9 @@ def large_sections(browser, base):
              older.startswith("Broadcast REJECTED") and said.startswith(f"TXID:\n{txid_of(tx())}")
              and "unknown" in said and (f"HTTP {status}" if status else "Failed to fetch") in said and len(dialogs) == 1
              and "reject" not in (said + text()).lower() and holds() == ([True], True) and not leaked(), f"{older} {said} {dialogs} {holds()}")
-    KNOWN = ("txn-already-known", 'sendrawtransaction RPC error: {"code":-27,"message":"Transaction already in block chain"}',
+    KNOWN = ("txn-already-known", "txn-same-nonwitness-data-in-mempool",
+             "bitcoin-cli sendrawtransaction failed (rc=27): error code: -27\nerror message:\nTransaction outputs already in utxo set",
+             'sendrawtransaction RPC error: {"code":-27,"message":"Transaction already in block chain"}',
              "Transaction outputs already in utxo set", "TXN-ALREADY-IN-MEMPOOL")
     for words in KNOWN:
         said = attempt(400, words)
@@ -3367,6 +3384,30 @@ def large_sections(browser, base):
                 f"\n\nTXID:\n{txid_of(tx())}\n\nThe server said: sorry")
         test(f"HTTP {status} after earlier attempts: not sent, not called a rejection; the earlier attempt is not forgotten; keys and intent stay",
              said == more and dialogs == [("alert", more)] and holds() == ([True], True), f"{said} {dialogs} {holds()}")
+    # Two POSTs of one TXID at once: the same coins signed again, so another signature. The
+    # server refuses one of them; the other may be out, whichever is answered first.
+    for status, _ in LIMITS:
+        for order in ("refusal first", "refusal last"):
+            one_click()
+            hexes = page.evaluate("""() => { const F = window._fn, tx = window._bitcoin.Transaction.fromHex(F.finalTxHex);
+              const sig = window._Buffer.from(tx.ins[0].witness[0]); sig[20] ^= 1; tx.ins[0].witness[0] = sig;
+              return [F.finalTxHex, tx.toHex()]; }""")
+            srv["hold_post"] = True
+            for h in hexes:
+                page.evaluate("(h) => { window._fn.finalTxHex = h; window._fn.showCard('cardBroadcast'); }", h)
+                page.click(BROADCAST)
+                page.wait_for_timeout(200)
+            both = [h for h, _ in srv["posts"]] == hexes and txid_of(hexes[0]) == txid_of(hexes[1])
+            answers = [(srv["posts"][0][1], status, "sorry"), (srv["posts"][1][1], 504, "timed out")]
+            dialogs.clear()
+            for rt, code, body in answers if order == "refusal first" else answers[::-1]:
+                rt.fulfill(status=code, content_type="text/plain", headers={"Access-Control-Allow-Origin": "*"}, body=body)
+                page.wait_for_timeout(300)
+            refusal = [m for _, m in dialogs if f"HTTP {status}" in m]
+            said = attempt(400, MISSING[0])
+            test(f"HTTP {status} for one of two POSTs of a TXID ({order}): the other attempt is not forgotten",
+                 both and len(refusal) == 1 and EARLIER in refusal[0] and said.startswith(SPENT + EARLIER), f"{both} {refusal} {said}")
+    one_click()
     said = attempt(200, "queued")
     told = f"TXID:\n{txid_of(tx())}\n\nThis transaction may or may not have been broadcast: its outcome is unknown."
     test("a 200 without a TXID while the transaction is shown: an unknown outcome, with the TXID; keys and intent stay",
@@ -3622,6 +3663,336 @@ def large_sections(browser, base):
       return [keys.some(k => k.includes(wif)), keys.some(k => k.includes(address)), sizes]; }""")
     test("the size of a valid address is remembered, a private key in that field is not", kept[:2] == [False, True] and kept[2][0] == kept[2][1], f"{kept}")
     page.context.close()
+
+
+def backend_sections(browser, base):
+    """Whose server the page talks to: server.py --connect, a saved Backend, mempool.space."""
+    site = base.rsplit("/", 1)[0]
+    BRIDGE = {"mainnet": "mainnet", "testnet4": "testnet", "regtest": "regtest"}  # chain -> #network
+    PUBLIC = {"mainnet": "https://mempool.space/api", "testnet": "https://mempool.space/testnet4/api",
+              "regtest": "https://mempool.space/signet/api"}
+    OWN = "http://127.0.0.1:9/api"
+    ZPUB = ("zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs")
+
+    class Visit:
+        """One page. `health` is /api/health's answer: a dict, None (404) or "hold".
+        `asked` has every request that is not a static file of the page, /api/health apart."""
+
+        def __init__(self, health, saved=None, url=base):
+            self.origin = url.rsplit("/", 1)[0]
+            self.health, self.held, self.asked = health, [], []
+            self.utxos, self.txs, self.dialogs = {}, {}, []
+            self.ctx = browser.new_context()
+            page = self.page = self.ctx.new_page()
+            page.add_init_script("window.__TEST_MODE__ = true;")
+            for net, backend in (saved or {}).items():
+                page.add_init_script(f"localStorage.setItem('dustpan.backend.{net}', '{backend}');")
+            # The page gives /api/health two seconds; these tests answer it when they are ready.
+            page.add_init_script("""{ const limit = AbortSignal.timeout.bind(AbortSignal);
+              AbortSignal.timeout = ms => limit(ms === 2000 ? 60000 : ms); }""")
+            page.on("dialog", lambda d: (self.dialogs.append((d.type, d.message)), d.accept()))
+            page.route("**/*", self.route)
+            page.goto(url)
+            page.wait_for_function("() => window._fn")
+            page.evaluate("() => { window._fn.txRetryUnit = 1; }")
+            if health != "hold":
+                self.detected()
+
+        def detected(self):
+            self.page.wait_for_function("() => window._fn.networkDetected", timeout=20000)
+            self.page.evaluate(SIGNING_HELPERS_JS)
+            self.page.wait_for_timeout(300)  # the fees and the height
+
+        def answer_health(self, health):
+            rt, self.health = self.held.pop(), health
+            self.fulfil_health(rt)
+            self.page.wait_for_function("() => window._fn.networkDetected", timeout=20000)
+
+        def fulfil_health(self, rt):
+            if self.health is None:
+                return rt.fulfill(status=404, body="")
+            return rt.fulfill(status=200, content_type="application/json", body=json.dumps(self.health))
+
+        def route(self, rt, req):
+            url = req.url
+            if url == self.origin + "/api/health":
+                if self.health == "hold":
+                    self.held.append(rt)
+                    return None
+                return self.fulfil_health(rt)
+            if url.startswith(("data:", "blob:")):
+                return rt.continue_()
+            if url.startswith(self.origin + "/") and not url.startswith(self.origin + "/api/"):
+                if self.origin == site:
+                    return rt.continue_()
+                # The page under another host name, from the local server
+                return rt.fulfill(response=rt.fetch(url=site + url[len(self.origin):]))
+            self.asked.append(f"{req.method} {url}")
+            cors = {"Access-Control-Allow-Origin": "*"}
+            if req.method == "POST":
+                return rt.fulfill(status=200, content_type="text/plain", headers=cors, body=txid_of(req.post_data))
+            if url.endswith("/utxo"):
+                address = url.split("/address/")[1].split("/")[0]
+                return rt.fulfill(status=200, content_type="application/json", headers=cors, body=json.dumps(self.utxos.get(address, [])))
+            if url.endswith("/hex"):
+                hexed = self.txs.get(url.split("/tx/")[1].split("/")[0])
+                return rt.abort() if hexed == "down" else rt.fulfill(
+                    status=200 if hexed else 404, content_type="text/plain", headers=cors, body=hexed or "Transaction not found")
+            if url.endswith("/blocks/tip/height"):
+                return rt.fulfill(status=200, content_type="text/plain", headers=cors, body="900000")
+            if url.endswith("/v1/fees/recommended"):
+                return rt.fulfill(status=200, content_type="application/json", headers=cors, body='{"fastestFee":3,"halfHourFee":2,"hourFee":1}')
+            return rt.abort()
+
+        def new_key(self, kind):
+            """A throwaway key with one coin that every backend here knows."""
+            k = self.page.evaluate("""(kind) => { const k = window.K = T.key(kind);
+              return { address: k.address, wif: k.kp.toWIF(), txid: k.txid, prev: k.prev.toHex(), spk: k.spk }; }""", kind)
+            self.utxos[k["address"]] = [{"txid": k["txid"], "vout": 0, "value": 100000}]
+            self.txs[k["txid"]] = k["prev"]
+            return k
+
+        def fetch(self, what):
+            self.page.fill("#fetchAddress", what)
+            self.page.click("#fetchUtxosBtn")
+            try:
+                self.page.wait_for_function("() => /^(Added|No |Error|Could|Fetch c)/.test(document.getElementById('fetchStatus').textContent)", timeout=10000)
+            except PlaywrightTimeoutError:
+                pass  # the checks report it
+            return self.page.text_content("#fetchStatus")
+
+        def form(self):
+            """The outputs for whatever inputs there are."""
+            self.page.evaluate("""() => { document.getElementById('outputContainer').innerHTML = '';
+              document.querySelector('.tip-preset[data-pct="0"]').click();
+              window._fn.addOutput(null, T.key('p2wpkh').address, 90000);
+              document.getElementById('feeRate').value = '90';
+              window._fn.updateOutputPercentages(); }""")
+
+        def sweep(self):
+            """Fetch, Create with a legacy coin, and a broadcast. What came of each."""
+            page = self.page
+            legacy = self.new_key("p2pkh")
+            self.txs[legacy["txid"]], prev = None, legacy["prev"]  # so that Create has to ask again
+            said = [self.fetch(legacy["address"])[:7]]
+            self.txs[legacy["txid"]] = prev
+            self.form()
+            page.click("#createPsbt")
+            page.wait_for_timeout(500)
+            psbt = page.evaluate("() => window._fn.lastPsbt ? window._fn.lastPsbt.data.inputs.map(i => !!i.nonWitnessUtxo) : []")
+            page.evaluate("() => window._fn.resetAll()")
+            said.append(self.fetch(self.new_key("p2wpkh")["wif"])[:7])
+            self.form()
+            page.click("#createPsbt")
+            page.wait_for_function("() => window._fn.finalTxHex", timeout=10000)
+            page.click("#broadcastTx")
+            page.wait_for_timeout(400)
+            sent = page.text_content("#broadcastResult").startswith("Broadcasted TXID:")
+            links = page.locator("#broadcastResult a").count()
+            page.evaluate("() => window._fn.resetAll()")
+            return [said, psbt, sent, links]
+
+        def kinds(self):
+            return {re.sub(r"[0-9a-zA-Z]{26,}", "*", a.split(" ")[0] + " " + re.sub(r"^.*?/api/", "", a)) for a in self.asked}
+
+        def elsewhere(self, backend):
+            """The requests that did not go to this backend."""
+            return [a for a in self.asked if not a.split(" ")[1].startswith(backend + "/")]
+
+        def shows(self):
+            return self.page.evaluate("""() => [document.getElementById('backendSummary').textContent,
+              document.getElementById('broadcastTx').textContent, window._fn.utxoFetchTimeoutMs()]""")
+
+        def close(self):
+            self.ctx.close()
+
+    def bridge(chain):
+        return {"status": "ok", "mode": "connect", "regtest": False, "chain": chain, "rpc_host": "127.0.0.1", "rpc_port": 1}
+
+    ALL = {"GET v1/fees/recommended", "GET blocks/tip/height", "GET address/*/utxo", "GET tx/*/hex", "POST tx"}
+    SWEPT = [["Added 1", "Added 1"], [True], True]
+    OURS = "your node, through server.py (default)"
+
+    # ----------------------------------------------------------
+    section("Backend A. server.py --connect: everything goes to the user's node")
+    # ----------------------------------------------------------
+    for chain, net in BRIDGE.items():
+        v = Visit(bridge(chain))
+        did = v.sweep()
+        test(f"{chain}: a fetch, Create with a legacy coin and a broadcast work, without a link to mempool.space", did == SWEPT + [0], f"{did} {v.dialogs}")
+        test(f"{chain}: every kind of request reaches the bridge, none goes anywhere else",
+             v.page.input_value("#network") == net and v.kinds() == ALL and v.elsewhere(site + "/api") == [], f"{v.kinds()} {v.elsewhere(site + '/api')[:5]}")
+        test(f"{chain}: the page names the user's node, and waits as long as its scan takes",
+             v.shows() == [OURS, "Broadcast via your node", 600000], f"{v.shows()}")
+        v.page.click("#backendResetBtn")
+        by_reset = v.page.text_content("#backendStatus")
+        v.page.evaluate("() => window._fn.applyBackendOverride()")  # with an empty field
+        test(f"{chain}: Backend Reset says where the requests go", by_reset == v.page.text_content("#backendStatus") == f"Reset to {OURS}.", by_reset)
+        # Two keys' coins whose previous transactions the node does not have (no txindex)
+        v.dialogs.clear()
+        v.page.evaluate("""() => { document.getElementById('utxoContainer').innerHTML = '';
+          for (let i = 0; i < 2; i++) T.addRow(T.key('p2wpkh'), true); }""")
+        v.form()
+        v.page.evaluate("() => { document.querySelector('#outputContainer .output-wipe').click(); }")
+        v.page.click("#createPsbt")
+        v.page.wait_for_timeout(500)
+        test(f"{chain}: no question about amounts that mempool.space did not confirm",
+             bool(v.page.evaluate("() => window._fn.finalTxHex")) and not any("mempool.space" in m or "double-checked" in m for _, m in v.dialogs), f"{v.dialogs}")
+        v.page.evaluate("() => window._fn.resetAll()")
+        coin = v.new_key("p2pkh")
+        v.txs[coin["txid"]] = "down"
+        v.page.evaluate("() => { window._fn.txRetryUnit = 400; T.addRow(K, true); }")
+        v.form()
+        v.page.click("#createPsbt")
+        try:
+            v.page.wait_for_function("() => document.getElementById('createPsbt').textContent === 'Your node: no answer, retrying…'", timeout=5000)
+            named = True
+        except PlaywrightTimeoutError:
+            named = False
+        test(f"{chain}: a node that does not answer is called your node", named, v.page.text_content("#createPsbt"))
+        v.close()
+
+        # A saved Backend wins over the bridge, and Reset gives the bridge back
+        v = Visit(bridge(chain), {net: OWN})
+        did = v.sweep()
+        test(f"{chain}: a saved Backend wins over the bridge, for everything", did == SWEPT + [0] and v.kinds() == ALL
+             and v.elsewhere(OWN) == [] and v.shows() == ["127.0.0.1:9", "Broadcast via your node", 15000], f"{did} {v.elsewhere(OWN)[:5]} {v.shows()}")
+        v.asked.clear()
+        v.page.click("#backendResetBtn")
+        v.page.wait_for_timeout(300)
+        test(f"{chain}: Reset goes back to the bridge", v.kinds() == {"GET v1/fees/recommended"} and v.elsewhere(site + "/api") == []
+             and v.shows() == [OURS, "Broadcast via your node", 600000], f"{v.asked} {v.shows()}")
+        v.close()
+
+        # Another network picked by hand is not the bridged chain: its own default, never the bridge
+        v = Visit(bridge(chain))
+        for other in (n for n in PUBLIC if n != net):
+            v.page.select_option("#network", other)
+            v.page.wait_for_timeout(300)
+            v.asked.clear()
+            v.page.evaluate("() => window._fn.fetchTipHeight()")
+            v.fetch(v.new_key("p2wpkh")["address"])
+            name = {"mainnet": "", "testnet": " (testnet4)", "regtest": " (signet)"}[other]
+            test(f"{chain} bridged, {other} picked by hand: mempool.space as without a bridge, and it says so",
+                 v.kinds() == {"GET blocks/tip/height", "GET address/*/utxo"} and v.elsewhere(PUBLIC[other]) == []
+                 and v.shows() == ["mempool.space (default)", f"Broadcast via mempool.space{name}", 15000], f"{v.asked} {v.shows()}")
+            v.page.evaluate("() => window._fn.resetAll()")
+        v.close()
+
+    v = Visit(bridge("mainnet"), {"mainnet": site.replace("127.0.0.1", "localhost") + "/api/"})
+    test("the bridge typed as a Backend, under its other local name: still given a scan's time", v.shows()[2] == 600000, f"{v.shows()}")
+    v.close()
+    v = Visit({"status": "ok", "mode": "regtest", "regtest": True, "rpc_port": 1})
+    did = v.sweep()
+    test("control: server.py --regtest is as before", did == SWEPT + [0] and v.kinds() == ALL and v.elsewhere(site + "/api") == []
+         and v.shows()[1:] == ["Broadcast via regtest", 15000], f"{did} {v.elsewhere(site + '/api')[:5]} {v.shows()}")
+    v.close()
+    v = Visit(None)
+    did = v.sweep()
+    test("control: a plain local web server uses mempool.space", did == SWEPT + [1] and v.kinds() == ALL and v.elsewhere(PUBLIC["testnet"]) == []
+         and v.shows() == ["mempool.space (default)", "Broadcast via mempool.space (testnet4)", 15000], f"{did} {v.elsewhere(PUBLIC['testnet'])[:5]} {v.shows()}")
+    v.close()
+
+    # ----------------------------------------------------------
+    section("Backend B. Nothing is asked before the page knows whose server it is on")
+    # ----------------------------------------------------------
+    COUNT = "() => document.querySelectorAll('#utxoContainer [data-utxo]').length"
+    for what in ("address", "WIF", "zpub", "typed coin", "Create", "Broadcast"):
+        v = Visit("hold")
+        page = v.page
+        page.evaluate(SIGNING_HELPERS_JS)
+        k = v.new_key("p2pkh" if what in ("address", "typed coin", "Create") else "p2wpkh")
+        early = True
+        if what in ("address", "WIF"):
+            page.fill("#fetchAddress", k["address" if what == "address" else "wif"])
+            page.click("#fetchUtxosBtn")
+        elif what == "zpub":
+            first = page.evaluate("""(z) => { const F = window._fn; F.openHdImport(z); F.hdState.selected.add('0/0'); F.hdRenderList();
+              return F.hdDerive('p2wpkh', 0, 0).address; }""", ZPUB)
+            v.utxos[first] = v.utxos[k["address"]]
+            page.click("#hdImportGo")
+        elif what == "typed coin":  # looked up when the field loses the focus
+            page.click("#addInputButton")
+            field = page.locator("#utxoContainer [data-utxo] input").first
+            field.fill(k["txid"])
+            field.blur()
+        elif what == "Create":
+            page.evaluate("() => T.addRow(K, true)")
+            v.form()
+            page.click("#createPsbt")
+        else:
+            page.evaluate("() => { T.upload(T.sign(T.psbt(K), 0, K, 1)); window._fn.showCard('cardBroadcast'); }")
+            page.click("#combinePsbt")
+            page.wait_for_timeout(1000)  # the button is held back for 700 ms anyway
+            early = page.evaluate("""() => { const b = document.getElementById('broadcastTx');
+              b.onclick(new MouseEvent('click')); return !!window._fn.finalTxHex && b.disabled && b.textContent === 'Looking for your node…'; }""")
+        page.click("#refreshFees", force=True) if page.is_visible("#refreshFees") and what != "zpub" else None
+        page.wait_for_timeout(500)
+        waited = list(v.asked)
+        test(f"{what}: while /api/health is unanswered no request leaves the page", len(v.held) == 1 and early and waited == []
+             and not page.evaluate("() => window._fn.networkDetected"), f"{len(v.held)} {early} {waited}")
+        v.answer_health(bridge("mainnet"))
+        page.wait_for_timeout(500)
+        if what == "Broadcast":
+            page.click("#broadcastTx")
+            page.wait_for_timeout(400)
+        done, want = {
+            "address": (page.evaluate(COUNT) == 1, "GET address/*/utxo"), "WIF": (page.evaluate(COUNT) == 1, "GET address/*/utxo"),
+            "zpub": (page.evaluate(COUNT) == 1, "GET address/*/utxo"), "typed coin": (True, "GET tx/*/hex"),
+            "Create": (bool(page.evaluate("() => window._fn.finalTxHex")), "GET tx/*/hex"),
+            "Broadcast": (page.text_content("#broadcastResult").startswith("Broadcasted TXID:"), "POST tx")}[what]
+        test(f"{what}: then it goes on, with the bridge alone", done and want in v.kinds() and "GET v1/fees/recommended" in v.kinds()
+             and v.elsewhere(site + "/api") == [], f"{done} {v.kinds()} {v.elsewhere(site + '/api')[:5]} {v.dialogs}")
+        v.close()
+
+    # The bridge turns out to be for another network: what was started belongs to neither
+    for what in ("address", "WIF", "typed coin"):
+        v = Visit("hold")
+        v.page.evaluate(SIGNING_HELPERS_JS)
+        k = v.new_key("p2pkh" if what == "typed coin" else "p2wpkh")
+        if what == "typed coin":
+            v.page.evaluate("(txid) => { window._fn.fetchRawTx(txid).catch(() => {}); }", k["txid"])
+        else:
+            v.page.fill("#fetchAddress", k["address" if what == "address" else "wif"])
+            v.page.click("#fetchUtxosBtn")
+        v.page.wait_for_timeout(200)
+        v.answer_health(bridge("testnet4"))
+        v.page.wait_for_timeout(500)
+        said = v.page.text_content("#fetchStatus")
+        test(f"{what}, then the bridge is for testnet4: no backend is asked about it, nothing is added",
+             v.kinds() == {"GET v1/fees/recommended", "GET blocks/tip/height"} and v.elsewhere(site + "/api") == [] and v.page.evaluate(COUNT) == 0
+             and (what == "typed coin" or said.startswith("Fetch cancelled")), f"{v.asked} {said}")
+        v.close()
+
+    # The user keeps the network and the coins on the page: the fees still arrive
+    v = Visit("hold")
+    v.page.evaluate(SIGNING_HELPERS_JS)
+    v.page.evaluate("() => T.addRow(T.key('p2wpkh'), true)")
+    v.page.evaluate("() => { window.confirm = () => false; }")
+    v.answer_health(bridge("testnet4"))
+    v.page.wait_for_timeout(500)
+    test("the switch to the bridged network is declined: the fees and the height are loaded for the network that stays",
+         v.page.input_value("#network") == "mainnet" and v.page.evaluate(COUNT) == 1 and v.elsewhere(PUBLIC["mainnet"]) == []
+         and v.kinds() == {"GET v1/fees/recommended", "GET blocks/tip/height"} and v.shows()[0] == "mempool.space (default)", f"{v.asked} {v.shows()}")
+    v.close()
+
+    # server.py --lan is opened by IP address. Any other name is a public site, which must not wait.
+    v = Visit("hold", url="http://192.168.77.5:8000/index.html")
+    v.page.wait_for_timeout(500)
+    waited = list(v.asked)
+    v.answer_health(bridge("mainnet"))
+    v.page.wait_for_timeout(500)
+    test("opened by IP address (--lan): waits too, then uses the bridge", waited == [] and v.asked != []
+         and v.elsewhere("http://192.168.77.5:8000/api") == [], f"{waited} {v.asked}")
+    v.close()
+    v = Visit("hold", url="https://dustpan.byteapps.com/index.html")
+    v.page.evaluate(SIGNING_HELPERS_JS)
+    said = v.fetch(v.new_key("p2wpkh")["address"])
+    test("dustpan.byteapps.com does not wait for /api/health: fees and a lookup go out at once", len(v.held) == 1 and said.startswith("Added 1")
+         and {"GET v1/fees/recommended", "GET address/*/utxo"} <= v.kinds() and v.elsewhere(PUBLIC["mainnet"]) == []
+         and v.shows() == ["mempool.space (default)", "Broadcast via mempool.space", 15000], f"{said} {v.asked} {v.shows()}")
+    v.held.pop().fulfill(status=404, body="")
+    v.close()
 
 
 def click_sections(browser, base):
@@ -4515,6 +4886,7 @@ def main():
             signing_sections(browser, base)
             large_sections(browser, base)
             click_sections(browser, base)
+            backend_sections(browser, base)
 
             # ----------------------------------------------------------
             section("Donation / tip address: ByteApps mainnet destination")
