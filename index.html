@@ -123,8 +123,7 @@
     }
     .btn-secondary:hover { background: rgba(255,255,255,0.15); }
     .btn-success { background: #1b8148; color: #fff; font-weight: 600; }
-    .btn-success:hover { transform: translateY(-1px); }
-    @media (hover: hover) { .btn-success:hover { box-shadow: 0 0 0 2px rgba(255,255,255,0.35); } }
+    @media (hover: hover) { .btn-success:hover { transform: translateY(-1px); box-shadow: 0 0 0 2px rgba(255,255,255,0.35); } }
     /* The offset leaves a gap, so the ring shows around the orange buttons too. */
     button:focus-visible { outline: 2px solid var(--btc-orange); outline-offset: 2px; }
     button.remove {
@@ -193,7 +192,7 @@
     #psbtPreview { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid rgba(255,255,255,0.1); }
     .tx-preview-toggle { display: flex; align-items: center; gap: 0.5rem; cursor: pointer; flex-wrap: wrap; }
     .tx-preview-toggle h3 { margin: 0; font-size: 1rem; }
-    .tx-preview-chevron { font-size: 0.7rem; color: var(--text-secondary); transition: transform 0.2s; }
+    .tx-preview-toggle .tx-preview-chevron { width: auto; flex: none; margin: 0; padding: 0.2rem; background: none; font-size: 0.7rem; color: var(--text-secondary); transition: transform 0.2s; }
     .tx-preview-summary, .tx-preview-show { color: var(--text-secondary); font-size: 0.85rem; }
     .tx-preview-link { margin-left: auto; font-size: 0.85rem; white-space: nowrap; }
     .tx-preview-frame { display: block; width: 100%; height: 320px; border: 1px solid rgba(255,255,255,0.12); border-radius: 8px; background: #0d1117; margin-top: 0.5rem; }
@@ -241,7 +240,7 @@
       .psbt-list-item .psbt-label { flex: 1 1 calc(100% - 7rem); }
       .psbt-list-item .remove { order: 1; }
       .psbt-list-item .psbt-label ~ span, .psbt-list-item .psbt-inspect { order: 2; }
-      .psbt-list-item .remove { width: 44px; flex-basis: 44px; min-height: 36px; }
+      .psbt-list-item .remove { width: 44px; flex-basis: 44px; min-height: 44px; }
       .psbt-list-item .psbt-inspect { padding: 0.5rem 0; margin-left: auto; }
       .tx-preview-link { margin-left: 0; }
       #psbtActions button { min-height: 44px; }

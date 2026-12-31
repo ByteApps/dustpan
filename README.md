@@ -194,7 +194,7 @@ python3 tests/run_all.py             # everything that runs locally
 python3 tests/run_all.py --testnet4  # + the two real-testnet4 Coldcard suites
 python3 tests/run_all.py --list      # show the plan / skip reasons
 
-# Unit tests -- index.html, 804 tests, no bitcoind needed (~2-3 min)
+# Unit tests -- index.html, 806 tests, no bitcoind needed (~2-3 min)
 # Includes building and driving the offline (Tails) single-file build via file://
 python3 tests/test_psbt_builder.py
 

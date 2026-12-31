@@ -4439,7 +4439,7 @@
       box.innerHTML = `
         <div class="tx-preview-toggle">
           <h3>Transaction Preview</h3>
-          <span class="tx-preview-chevron">&#9660;</span>
+          <button type="button" class="tx-preview-chevron" aria-label="Transaction Preview" aria-expanded="true">&#9660;</button>
           <span><span class="tx-preview-summary"></span><span class="tx-preview-show" hidden> \u00b7 show</span></span>
           ${offline ? '' : '<a class="tx-preview-link" target="_blank" rel="noopener noreferrer">Full details in PSBT Decoder &#8599;</a>'}
         </div>
@@ -4471,6 +4471,7 @@
       const setOpen = (open) => {
         body.style.display = open ? '' : 'none';
         chevron.style.transform = open ? '' : 'rotate(-90deg)';
+        chevron.setAttribute('aria-expanded', open);
         box.querySelector('.tx-preview-show').hidden = open;
       };
       if (info.nIn > PREVIEW_OPEN_MAX_INPUTS) setOpen(false);
@@ -5094,6 +5095,7 @@
         document.getElementById('broadcastResult').textContent.toLowerCase().includes(sentTxid);
       // Where it was sent, and where the page points now: a link only if both are public.
       const explorer = explorerTxUrl(sentTxid);
+      const ownServer = serverName() !== 'mempool.space';
       const putResult = (message) => {
         const line = document.getElementById('broadcastResult');
         line.innerText = message;
@@ -5178,7 +5180,7 @@
           ? 'the node says that these coins are already spent, or it does not know them. ' + (triedBefore ? mayBeOut
             : 'Another transaction may have spent them, or this one was already sent. Look up this TXID before you try again.') : '';
         const refusal = `the server refused the request (HTTP ${status}). ` + (status === 429
-          ? 'It gets too many requests: wait a few minutes before you try again.' : 'The transaction is too large for it. Use your own node under Backend, or sweep fewer coins at once.');
+          ? 'It gets too many requests: wait a few minutes before you try again.' : `The transaction is too large for it. ${ownServer ? 'Raise the upload limit of your server' : 'Use your own node under Backend'}, or sweep fewer coins at once.`);
         // Answers that leave open whether our transaction was sent. A 5xx or a 408 can
         // come from a gateway after the node got it. The TXID is fixed by what was sent,
         // so with another one the answer is not about our transaction.

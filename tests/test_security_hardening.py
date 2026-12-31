@@ -3422,6 +3422,10 @@ def large_sections(browser, base):
             links, said, content = link_line()
             test(f"{who}, {what}: the TXID is not a link", links == [] and f"TXID:\n{txid}" in said
                  and content == said.replace("\n", ""), f"{links} {said}")
+        if who == "a custom backend":
+            said = attempt(413, "sorry")
+            test("HTTP 413 from the user's own server: not told to use their own node", "Raise the upload limit of your server, or" in said
+                 and "under Backend" not in said, said)
         page.evaluate(undo)
     page.select_option("#network", "testnet")
     for what, first, then in (("private when it was sent", PRIVATE[0][2], undo), ("private when it is answered", "() => {}", PRIVATE[0][2]),

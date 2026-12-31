@@ -2488,6 +2488,16 @@ def run_tests(page, base_url):
     hint = "() => getComputedStyle(document.querySelector('#psbtPreview .tx-preview-show')).display"
     collapsed = page.evaluate(hint)
     page.click("#psbtPreview .tx-preview-toggle h3")
+    title, arrow = (page.locator(f"#psbtPreview {s}").bounding_box() for s in ("h3", ".tx-preview-chevron"))
+    test("preview: the arrow stands beside the heading", arrow["width"] < 40 and arrow["x"] > title["x"] + title["width"]
+         and title["y"] - 5 < arrow["y"] < title["y"] + title["height"], f"{title} {arrow}")
+    keyed = []
+    page.focus("#psbtPreview .tx-preview-chevron")
+    for key in ("Enter", "Space"):
+        page.keyboard.press(key)
+        keyed.append(page.evaluate("""() => [document.querySelector('#psbtPreview .tx-preview-body').style.display === '',
+          document.querySelector('#psbtPreview .tx-preview-chevron').getAttribute('aria-expanded')]"""))
+    test("preview: Enter and Space close and open it", keyed == [[False, "false"], [True, "true"]], f"{keyed}")
     test("preview: ' \u00b7 show' only while collapsed", collapsed != "none" and page.evaluate(hint) == "none", collapsed)
 
     # Broadcast preview prefers the finalized PSBT over the raw tx
