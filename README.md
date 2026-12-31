@@ -334,20 +334,20 @@ Every pull request and push to `main` runs GitHub Actions (`.github/workflows/ci
 | Server hardening + sign-psbt CLI | Localhost bind/CORS/allowlist; WIF via env/`--wif-file` |
 | Playwright (unit + security + pages) | Browser unit suite, security hardening, domain-root static hosting (`dustpan.byteapps.com`) with mocked APIs, decoder embed/signature integration |
 | Offline build | `tools/build-offline.py` + CSP/`__OFFLINE_BUILD__` checks |
-| Regtest E2E + connect + Coldcard sim | Bitcoin Core (sha256-verified download), `server.py --regtest` / `--connect`, bitcoin-cli Coldcard simulation |
+| Regtest E2E + connect + Coldcard sim | Bitcoin Core (sha256-verified download), byte-for-byte comparison with its transactions, `server.py --regtest` / `--connect`, bitcoin-cli Coldcard simulation |
 | Coldcard firmware simulator (Mk4 + Q) | `cc-regtest` + `cc-mixed`: Coldcard's own firmware, built from the commit in `ci/coldcard-firmware.pin`, signs Dustpan's PSBTs on regtest |
 
 The merge gate job is named exactly **`All checks passed`**. It fails if any required job failed, was cancelled, or was skipped. No path filters; fork PRs get a read-only `GITHUB_TOKEN` and no secrets.
 
-**Excluded from CI (need secrets, private infra, hardware, or real funds):**
+**Real testnet4 transactions** (`testnet4`, `cc-testnet4`, `cc-website`) run in a workflow of their own, [`testnet4.yml`](.github/workflows/testnet4.yml), started by hand and before each release, never on a pull request. Its key is for testnet4 only and is kept in a GitHub environment that only branches of this repository can use:
 
-| Suite | Why excluded |
-|-------|----------------|
-| `cc-testnet4` / `cc-website` | Need a funded `TESTNET4_WIF`, and the Coldcard simulator or a physical MK4 |
-| `test_testnet4_e2e.py` | Needs a funded `TESTNET4_WIF` (real testnet4 coins) |
-| Interactive Coldcard volume tests | Need a mounted COLDCARD disk / human interaction |
+```bash
+gh api -X POST repos/ByteApps/dustpan/actions/workflows/testnet4.yml/dispatches -f ref=main
+```
 
-Run the full local plan with `python3 tests/run_all.py` (add `--testnet4` only when you intend to spend testnet4 funds that return to the same WIF).
+Not automated: interactive tests with a mounted Coldcard disk, and a real Coldcard.
+
+**On a fresh Linux machine** (Ubuntu 24.04, x86_64; a Claude cloud session, for example), `ci/cloud-setup.sh --simulator` installs what every suite needs. Then run `python3 tests/run_all.py` (add `--testnet4` only when you intend to spend testnet4 funds that return to the same WIF).
 
 ### Backend / explorer trust
 

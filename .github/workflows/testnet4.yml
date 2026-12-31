@@ -1,0 +1,53 @@
+# The suites that send real testnet4 transactions. Started by hand, or with
+#   gh api -X POST repos/ByteApps/dustpan/actions/workflows/testnet4.yml/dispatches -f ref=main
+# Never on pull requests. The key is for testnet4 only and lives in the "testnet4"
+# environment, which only main, agent/* and claude/* branches of this repo can use.
+name: testnet4
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:  # two runs would spend the same coins
+  group: testnet4
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  testnet4:
+    name: Real testnet4 transactions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: testnet4
+    env:
+      COLDCARD_FIRMWARE: ${{ github.workspace }}/.coldcard-sim
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Restore the simulator
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .coldcard-sim
+          key: coldcard-sim-${{ runner.os }}-24.04-${{ hashFiles('ci/coldcard-firmware.pin', 'ci/build-coldcard-sim.sh') }}
+      - name: Install everything the suites need
+        run: ci/cloud-setup.sh --simulator
+      # Only this step can see the key.
+      - name: Send real testnet4 transactions
+        env:
+          TESTNET4_WIF: ${{ secrets.TESTNET4_WIF }}
+          TESTNET4_ADDRESS: ${{ secrets.TESTNET4_ADDRESS }}
+        run: python3 tests/run_all.py --testnet4 --only cc-testnet4,testnet4,cc-website --require
+      - name: After a failure, return the coins of the temporary wallets
+        if: failure()
+        run: |
+          python3 tests/test_testnet4_e2e.py --recover || true
+          tail -n 60 tests/_logs/*testnet4.log tests/_logs/cc-website.log

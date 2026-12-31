@@ -650,6 +650,10 @@ physical device, via `tests/coldcard_sim.py`:
 
 ## Running Tests
 
+**Everything runs without the owner's Mac.** Every pull request runs 15 of the 18 suites; `testnet4.yml` runs the three
+that send real testnet4 transactions (`workflow_dispatch`, never on a pull request; required before a release). A fresh
+Linux machine or Claude cloud session is set up by `ci/cloud-setup.sh --simulator`.
+
 **Preferred: the orchestrating runner.** It encodes the ordering and collision rules
 (unit ∥ comparison ∥ decoder tests, then the local-bitcoind suites — never concurrent with
 the comparison, which may use the Pi — then the Coldcard-simulator suites strictly sequentially), detects

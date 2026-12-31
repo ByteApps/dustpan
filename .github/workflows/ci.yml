@@ -191,32 +191,9 @@ jobs:
         with:
           path: .coldcard-sim
           key: coldcard-sim-${{ runner.os }}-24.04-${{ hashFiles('ci/coldcard-firmware.pin', 'ci/build-coldcard-sim.sh') }}
-      - name: Build the simulator from the pinned firmware
-        if: steps.sim.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -yq build-essential autoconf automake libtool libffi-dev pkg-config
-          ci/build-coldcard-sim.sh "$COLDCARD_FIRMWARE"
-      - name: Install Playwright + Chromium + Coldcard client
-        run: |
-          pip install playwright==1.66.1 embit==0.8.0 "ckcc-protocol[cli]==1.5.0" PySDL2==0.9.17 pysdl2-dll==2.32.10 pillow==12.1.1
-          python3 -m playwright install --with-deps chromium
-      - name: Download Bitcoin Core (sha256 pinned in-repo)
-        run: |
-          set -euo pipefail
-          VER="${BITCOIN_VERSION}"
-          ARCH="x86_64-linux-gnu"
-          TARBALL="bitcoin-${VER}-${ARCH}.tar.gz"
-          BASE="https://bitcoincore.org/bin/bitcoin-core-${VER}"
-          PIN="ci/bitcoin-core-${VER}-${ARCH}.sha256"
-          test -f "${PIN}"
-          curl -fsSL -o "${TARBALL}" "${BASE}/${TARBALL}"
-          # Verify against the in-repo pin only — never trust a checksum from
-          # the same host that served the tarball.
-          sha256sum -c "${PIN}"
-          tar -xzf "${TARBALL}"
-          sudo cp "bitcoin-${VER}/bin/bitcoind" "bitcoin-${VER}/bin/bitcoin-cli" /usr/local/bin/
-          bitcoind --version | head -1
+      # The same script sets up a Claude cloud session, so every pull request tests it.
+      - name: Install everything the suites need; build the simulator unless it was restored
+        run: ci/cloud-setup.sh --simulator
       - name: Real firmware signs Dustpan's PSBTs
         run: python3 tests/run_all.py --only cc-regtest,cc-mixed --require
       - name: Show the logs of a failed run
