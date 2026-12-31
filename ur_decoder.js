@@ -403,7 +403,7 @@ const URDecoder = (function () {
             return result;
           } catch (err) {
             if (!(err instanceof Refused)) throw err;
-            reason = err.message === 'too-large' ? 'too-large' : 'other-content';
+            reason = 'other-content';  // never 'too-large': parseFrame() has checked the length
           }
         }
         failed = { id: frame.message, seqNum: frame.seqNum, reason };

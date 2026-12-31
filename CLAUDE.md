@@ -692,6 +692,7 @@ After creating a PSBT, results are shown in a collapsible area with PSBT hex, Do
 
 - **BBQr**: `bbqr` (vendored) with `splitQRs(data, 'P', { encoding: 'Z', maxVersion: 20 })`; multi-part codes cycle every 250ms.
 - **UR**: `URDecoder.createEncoder(bytes)`; each frame is made when it is due, every 250ms, endlessly when `total > 1`. A `RangeError` (over 2 MB) shows "Too large for a UR code. Use Download PSBT." in place of the code.
+- **Too large for BBQr** (over 1,295 parts, about 1 MB that does not compress): `splitQRs()` throws, and the page says so. The canvas is blanked before every drawing and on hiding, so an older PSBT's code never stays.
 - The final transaction's QR (`#showFinalTxQr`, offline page) is BBQr only.
 - `renderQrToCanvas(matrix, canvas, fixedPixels)` uses fixed pixel margins so the pattern boundary stays identical across frames with different module counts.
 - `lastPsbt` stores the created PSBT; `hidePsbtResult()` clears stale results when inputs change.

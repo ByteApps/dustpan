@@ -1441,7 +1441,7 @@ def run_tests(page, base_url):
     qr.goto(base_url)
     qr.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
 
-    def qr_psbt(coins):
+    def qr_psbt(coins, amount=90000):
         qr.select_option("#network", "mainnet")
         qr.evaluate(f"""n => {{
             document.getElementById('utxoContainer').innerHTML = '';
@@ -1449,7 +1449,7 @@ def run_tests(page, base_url):
             // Scripts that do not compress, so that BBQr needs several parts too
             const script = i => '0014' + window._Buffer.from(window._bitcoin.crypto.sha256(window._Buffer.from('coin ' + i))).toString('hex').slice(0, 40);
             for (let i = 0; i < n; i++) window._fn.addInput(null, "{FAKE_TXID}", i, 100000, script(i));
-            window._fn.addOutput(null, "{MAINNET_P2WPKH}", 90000);
+            window._fn.addOutput(null, "{MAINNET_P2WPKH}", {amount});
         }}""", coins)
         qr.fill("#feeRate", "1")
         qr.click("#createPsbt")
@@ -1467,7 +1467,8 @@ def run_tests(page, base_url):
             info: document.getElementById('qrPartInfo').textContent })""")
 
     # Reads the canvas as a camera would, until `until` UR parts have completed
-    read_qr = """async () => {
+    # (BBQr: only the first frame, or all of them with `whole`)
+    read_qr = """async whole => {
         const canvas = document.getElementById('psbtQrCanvas'), decoder = window.URDecoder.create(), seen = [];
         const end = Date.now() + 30000;
         while (Date.now() < end) {
@@ -1475,9 +1476,15 @@ def run_tests(page, base_url):
             const code = window.__vendor.jsQR(image.data, image.width, image.height);
             if (code && code.data !== seen.at(-1)) {
                 seen.push(code.data);
-                if (code.data.startsWith('B$')) return { first: code.data };
+                if (code.data.startsWith('B$')) {
+                    if (!whole) return { first: code.data };
+                    const parts = [...new Set(seen)];
+                    if (parts.length < parseInt(code.data.slice(4, 6), 36)) continue;
+                    return { first: seen[0], texts: parts.join(' '),
+                        bytes: window._Buffer.from(window.__vendor.joinQRs(parts).raw).toString('hex') };
+                }
                 const r = decoder.receive(code.data);
-                if (r.state === 'complete') return { first: seen[0], frames: seen.length,
+                if (r.state === 'complete') return { first: seen[0], frames: seen.length, texts: seen.join(' '),
                     bytes: window._Buffer.from(r.bytes).toString('hex'),
                     psbt: window._Buffer.from(window._fn.lastPsbt.toBuffer()).toString('hex') };
             }
@@ -1519,15 +1526,26 @@ def run_tests(page, base_url):
             r"UR code, \d+ parts\. Keep scanning until the device has them all\.", info) is not None, info)
         qr.click("#showQrPsbt")
         test(f"PSBT QR ({kind}): hiding stops the timer", qr_timers() == 0 and not qr_state()["shown"], f"{qr_timers()}")
+        test(f"PSBT QR ({kind}): hiding blanks the code", qr_state()["width"] == 0, f"{qr_state()}")
+
+    # Create again, with nothing edited, hides the open code itself
+    qr.click("#showQrPsbt")
+    drawn = qr_state()["width"], qr_timers()
+    qr.click("#createPsbt")
+    qr.wait_for_function("() => document.getElementById('qrDisplay').style.display === 'none'")
+    test("PSBT QR: a new Create stops the timer and blanks the code", drawn == (350, 1) and qr_timers() == 0
+         and qr_state()["width"] == 0 and "Show QR Code" in qr.text_content("#showQrPsbt"), f"{drawn} {qr_timers()} {qr_state()}")
 
     # A form edit hides and blanks; the next PSBT keeps the choice
     qr.click("#showQrPsbt")
     qr.fill("#feeRate", "2")
     test("PSBT QR: a form edit stops the timer and blanks the code",
          qr_timers() == 0 and not qr_state()["shown"] and qr_state()["width"] == 0, f"{qr_timers()} {qr_state()}")
-    qr_psbt(40)
+    earlier = qr.evaluate("() => window._Buffer.from(window._fn.lastPsbt.toBuffer()).toString('hex')")
+    qr_psbt(40, 80000)
     qr.click("#showQrPsbt")
     got = qr.evaluate(read_qr)
+    test("PSBT QR: the next PSBT is another one", got.get("psbt") not in (None, earlier))
     test("PSBT QR: UR is kept for the next PSBT", got.get("bytes") is not None and got.get("bytes") == got.get("psbt")
          and qr_state()["pressed"] == "ur")
 
@@ -1546,6 +1564,97 @@ def run_tests(page, base_url):
     test("PSBT QR: BBQr works again after too large", (qr.evaluate(read_qr)["first"] or "").startswith("B$")
          and qr.is_visible("#psbtQrCanvas") and qr.text_content("#qrTooLarge") == "" and qr_timers() == 1)
 
+    # Too large for BBQr: more than 1,295 parts, of bytes that do not compress. UR still takes it.
+    noise = """window._noise = n => { const b = window._Buffer.alloc(n);
+        for (let i = 0; i < n; i += 65536) crypto.getRandomValues(b.subarray(i, i + 65536)); return b; };"""
+    qr.evaluate("() => { " + noise + """ const big = window._noise(1200000), p = window._fn.lastPsbt;
+        p._real = p.toBuffer; p.toBuffer = () => big; }""")
+    before = qr_layout()
+    qr.click('.qr-format[data-format="ur"]')
+    drawn = qr_state()["width"], qr_timers(), qr.text_content("#qrTooLarge")
+    qr.click('.qr-format[data-format="bbqr"]')
+    said = qr.text_content("#qrTooLarge")
+    test("PSBT QR: too large for BBQr says so and leaves no older code", drawn == (350, 1, "")
+         and said == "Too large for BBQr. Use Download PSBT." and qr.is_visible("#qrTooLarge")
+         and qr_state()["width"] == 0 and qr_state()["info"] == "" and qr_timers() == 0, f"{drawn} {said!r} {qr_state()} {qr_timers()}")
+    test("PSBT QR: too large for BBQr moves nothing", qr_layout() == before, f"{before} -> {qr_layout()}")
+
+    # Any other error, in either format: no older code, no empty box
+    for fmt, other in (("ur", "bbqr"), ("bbqr", "ur")):
+        qr.evaluate("() => { const p = window._fn.lastPsbt; p.toBuffer = p._real; }")
+        for each in (other, fmt):  # a click on the pressed one draws nothing
+            qr.click(f'.qr-format[data-format="{each}"]')
+        drawn = qr_state()["width"], qr_timers()
+        qr.evaluate("() => { window._fn.lastPsbt.toBuffer = () => { throw new Error('unexpected, by the test'); }; }")
+        qr.click(f'.qr-format[data-format="{other}"]')
+        said = qr.text_content("#qrTooLarge")
+        test(f"PSBT QR: an unexpected error in {other} leaves no older code", drawn == (350, 1) and qr_state()["width"] == 0
+             and qr_timers() == 0 and said == "The QR code could not be made. Use Download PSBT.", f"{drawn} {said!r} {qr_state()}")
+    qr.evaluate("() => { const p = window._fn.lastPsbt; p.toBuffer = p._real; }")
+
+    # One coin with its key and one of a hardware wallet: the code is the file, without signature or key
+    qr.evaluate("() => window._fn.resetAll()")
+    key = qr.evaluate(f"""() => {{
+        const net = window._fn.getSelectedNetwork(), B = window._Buffer;
+        const coin = () => {{ const kp = window._ECPair.makeRandom({{ network: net }});
+            const pay = window._bitcoin.payments.p2wpkh({{ pubkey: B.from(kp.publicKey), network: net }});
+            return {{ kp, script: B.from(pay.output).toString('hex'), address: pay.address }}; }};
+        const own = coin(), hw = coin();
+        document.getElementById('utxoContainer').innerHTML = '';
+        document.getElementById('outputContainer').innerHTML = '';
+        window._fn.addFetchedInput('a1'.repeat(32), 0, 100000, own.script, own.address, null, own.kp.toWIF());
+        window._fn.addFetchedInput('a2'.repeat(32), 1, 100000, hw.script, hw.address,
+            {{ xpub: '', path: "m/84'/0'/0'/0/0", pubkey: B.from(hw.kp.publicKey).toString('hex') }});
+        document.querySelector('#utxoContainer .hw-xfp').value = '34c2083e';
+        window._fn.addOutput(null, "{MAINNET_P2WPKH}", 190000);
+        window._fn.updateStepLayout();
+        return {{ wif: own.kp.toWIF(), raw: B.from(own.kp.privateKey).toString('hex') }}; }}""")
+    qr.fill("#feeRate", "1")
+    qr.click("#createPsbt")
+    psbt_shown(qr)
+    with qr.expect_download() as download_info:
+        qr.click("#downloadPsbt")
+    with open(download_info.value.path(), "rb") as f:
+        saved = f.read().hex()
+    made = qr.evaluate("() => window._Buffer.from(window._fn.lastPsbt.toBuffer()).toString('hex')")
+    qr.click("#showQrPsbt")
+    for fmt in ("bbqr", "ur"):
+        qr.click(f'.qr-format[data-format="{fmt}"]')
+        got = qr.evaluate(read_qr, True)
+        shown = got.get("bytes") or ""
+        test(f"PSBT QR ({fmt}), key and hardware coin: the code is the downloaded PSBT", shown != "" and shown == saved == made
+             and qr_state()["pressed"] == fmt, f"{len(shown)} {len(saved)} {len(made)}")
+        fields = qr.evaluate("""hex => hex ? window._bitcoin.Psbt.fromHex(hex).data.inputs.map(i => Object.keys(i).filter(
+            k => /sig|^final/i.test(k)).join()) : null""", shown)
+        test(f"PSBT QR ({fmt}), key and hardware coin: no signature", fields == ["", ""], f"{fields}")
+        # Never print the key, not even in a failure
+        test(f"PSBT QR ({fmt}), key and hardware coin: no private key", shown != "" and key["raw"] not in shown
+             and key["wif"].encode().hex() not in shown and key["wif"].upper() not in got["texts"].upper())
+
+    # The final transaction's code (offline page): the same limit, and nothing older stays
+    qr.evaluate("() => window._fn.resetAll()")
+    qr.evaluate("""() => { window._fn.finalTxHex = window._noise(5000).toString('hex'); window._fn.showCard('cardBroadcast');
+        document.getElementById('broadcastSection').style.display = '';
+        document.getElementById('showFinalTxQr').style.display = ''; }""")
+    final_state = """() => ({ shown: document.getElementById('finalTxQrDisplay').style.display !== 'none',
+        width: document.getElementById('finalTxQrCanvas').width, info: document.getElementById('finalTxQrPartInfo').textContent,
+        button: document.getElementById('showFinalTxQr').textContent, timers: window._live.size })"""
+    qr.click("#showFinalTxQr")
+    drawn = qr.evaluate(final_state)
+    qr.click("#showFinalTxQr")
+    hidden = qr.evaluate(final_state)
+    test("final transaction QR: hiding stops the timer and blanks the code", drawn["shown"] and drawn["width"] == 350
+         and drawn["timers"] == 1 and not hidden["shown"] and hidden["width"] == 0 and hidden["timers"] == 0, f"{drawn} {hidden}")
+    qr.evaluate("() => { window._fn.finalTxHex = window._noise(1200000).toString('hex'); }")
+    qr.click("#showFinalTxQr")
+    got = qr.evaluate(final_state)
+    test("final transaction QR: too large for BBQr says so and leaves no older code", got == {"shown": True, "width": 0,
+         "info": "Too large for BBQr. Use Download Transaction.", "button": "Hide QR Code", "timers": 0}
+         and qr.is_visible("#finalTxQrPartInfo"), f"{got}")
+    qr.evaluate("() => window._fn.resetAll()")
+
+    qr_psbt(40)
+    qr.click("#showQrPsbt")
     qr.click('.qr-format[data-format="ur"]')
     qr.evaluate("() => window._fn.resetAll()")
     test("PSBT QR: reset stops the timer, blanks the code and goes back to BBQr",
@@ -1855,6 +1964,19 @@ def run_tests(page, base_url):
         test(f"UR: {name} in 10 parts has its own reason, also when the last part is seen again; then a good scan succeeds",
              run["results"][9:11] == [{"state": "refused", "reason": "other-content"}] * 2 and run["used"] == 21
              and run["last"].get("bytes") == ten["hex"], f"{run['used']} {str(run['results'][9:11])[:120]}")
+
+    # An error that is no refusal must not be told as "holds something else". The copy of the bytes
+    # is what can fail (memory), so that copy fails here, once.
+    failed = page.evaluate("""([frames, length]) => { const d = window.URDecoder.create(), real = Uint8Array.prototype.slice;
+        let thrown = 0, first, last;
+        Uint8Array.prototype.slice = function (...a) {
+            if (!thrown && this.length === length) { thrown++; throw new RangeError('no memory, by the test'); }
+            return real.apply(this, a); };
+        try { for (const f of frames) first = d.receive(f); } finally { Uint8Array.prototype.slice = real; }
+        for (const f of frames) last = d.receive(f);
+        return { thrown, first, last: last.state }; }""", [frames[:10], len(ten["hex"]) // 2])
+    test("UR: an unexpected error is not told as other content; then a good scan succeeds", failed == {"thrown": 1,
+         "first": {"state": "refused", "reason": "unreadable"}, "last": "complete"}, f"{str(failed)[:200]}")
 
     # A repeated text that is remembered gives the very same object. What is no part of a PSBT must
     # not be remembered: it can be a seed. (That no other variable keeps it can only be read.)
