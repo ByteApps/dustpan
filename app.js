@@ -1879,7 +1879,7 @@
       document.querySelectorAll('.hd-chain').forEach(b => {
         const active = parseInt(b.dataset.chain) === hd.chain;
         b.style.background = active ? 'var(--btc-orange)' : '';
-        b.style.color = active ? '#fff' : '';
+        b.style.color = active ? 'var(--on-orange)' : '';
       });
       const list = document.getElementById('hdAddrList');
       list.innerHTML = '';
