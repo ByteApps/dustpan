@@ -3347,7 +3347,7 @@ def large_sections(browser, base):
              and dialogs == [("alert", f"Broadcast rejected by the node (HTTP {status}):\n\n{words}")], f"{said} {dialogs}")
     SPENT = "Not accepted: the node says that these coins are already spent, or it does not know them. "
     EARLIER = "An earlier attempt may have gone through."
-    LIMITS = ((429, "It gets too many requests: wait a few minutes before you try again."), (413, "The transaction is too large for it."))
+    LIMITS = ((429, "It gets too many requests: wait a few minutes before you try again."), (413, "The transaction is too large for it. Use your own node under Backend, or sweep fewer coins at once."))
     # Missing or spent inputs: the first attempt may have worked and been mined since
     MISSING = ("bad-txns-inputs-missingorspent", "missing-inputs", "Inputs missing or spent",
                'sendrawtransaction RPC error: {"code":-25,"message":"Missing inputs"}')

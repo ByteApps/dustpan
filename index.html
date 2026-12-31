@@ -123,7 +123,10 @@
     }
     .btn-secondary:hover { background: rgba(255,255,255,0.15); }
     .btn-success { background: #1b8148; color: #fff; font-weight: 600; }
-    .btn-success:hover { transform: translateY(-1px); box-shadow: 0 0 0 2px rgba(255,255,255,0.25); }
+    .btn-success:hover { transform: translateY(-1px); }
+    @media (hover: hover) { .btn-success:hover { box-shadow: 0 0 0 2px rgba(255,255,255,0.35); } }
+    /* The offset leaves a gap, so the ring shows around the orange buttons too. */
+    button:focus-visible { outline: 2px solid var(--btc-orange); outline-offset: 2px; }
     button.remove {
       width: 50px; flex: 0 0 50px;
       background: transparent; border: 1px solid rgba(231,76,60,0.5); color: var(--danger);
@@ -187,10 +190,11 @@
     .fee-presets { display: flex; gap: 0.4rem; margin-top: 0.4rem; margin-bottom: 0.3rem; }
     .fee-presets button { width: auto; padding: 0.3rem 0.7rem; font-size: 0.9rem; }
     .tx-preview { display: none; margin: 0.8rem 0; }
+    #psbtPreview { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid rgba(255,255,255,0.1); }
     .tx-preview-toggle { display: flex; align-items: center; gap: 0.5rem; cursor: pointer; flex-wrap: wrap; }
     .tx-preview-toggle h3 { margin: 0; font-size: 1rem; }
     .tx-preview-chevron { font-size: 0.7rem; color: var(--text-secondary); transition: transform 0.2s; }
-    .tx-preview-summary { color: var(--text-secondary); font-size: 0.85rem; }
+    .tx-preview-summary, .tx-preview-show { color: var(--text-secondary); font-size: 0.85rem; }
     .tx-preview-link { margin-left: auto; font-size: 0.85rem; white-space: nowrap; }
     .tx-preview-frame { display: block; width: 100%; height: 320px; border: 1px solid rgba(255,255,255,0.12); border-radius: 8px; background: #0d1117; margin-top: 0.5rem; }
     .tx-preview-note { font-size: 0.75rem; color: var(--text-secondary); margin: 0.3rem 0 0; }
@@ -237,6 +241,10 @@
       .psbt-list-item .psbt-label { flex: 1 1 calc(100% - 7rem); }
       .psbt-list-item .remove { order: 1; }
       .psbt-list-item .psbt-label ~ span, .psbt-list-item .psbt-inspect { order: 2; }
+      .psbt-list-item .remove { width: 44px; flex-basis: 44px; min-height: 36px; }
+      .psbt-list-item .psbt-inspect { padding: 0.5rem 0; margin-left: auto; }
+      .tx-preview-link { margin-left: 0; }
+      #psbtActions button { min-height: 44px; }
     }
     .subtitle { text-align: center; color: var(--text-secondary); margin-top: -0.3rem; margin-bottom: 1.5rem; font-size: 1rem; }
     .network-bar { display: flex; align-items: center; gap: 0.8rem; margin-bottom: 1rem; justify-content: center; }
@@ -445,7 +453,7 @@
         <summary style="cursor:pointer; color:var(--text-secondary); font-size:0.85rem;">PSBT Hex</summary>
         <pre id="psbtHex" style="font-size:0.7rem; word-break:break-all; max-height:200px; overflow-y:auto; background:rgba(0,0,0,0.2); padding:0.5rem; border-radius:4px; user-select:all;"></pre>
       </details>
-      <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0.5rem;margin-bottom:0.5rem;">Sign this PSBT separately with each wallet (hardware wallet, Bitcoin Core, etc.), then click <strong>Next: Broadcast</strong> to upload and combine the signed copies.</p>
+      <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0.5rem;margin-bottom:0.5rem;">Check the <strong>Transaction Preview</strong> below, then sign this PSBT separately with each wallet (hardware wallet, Bitcoin Core, etc.) and click <strong>Next: Broadcast</strong> to upload and combine the signed copies.</p>
       <div id="psbtActions" style="display:flex; gap:0.5rem; flex-wrap:wrap;">
         <button id="downloadPsbt" class="btn-secondary">Download PSBT</button>
         <button id="showQrPsbt" class="btn-secondary">Show QR Code (Air-gap signing)</button>

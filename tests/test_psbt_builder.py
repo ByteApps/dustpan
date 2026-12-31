@@ -1913,7 +1913,7 @@ def run_tests(page, base_url):
     # Signing hint text exists in psbtResult
     hint_exists = page.evaluate("""() => {
         const result = document.getElementById('psbtResult');
-        return result.textContent.includes('Sign this PSBT separately');
+        return result.textContent.includes('sign this PSBT separately');
     }""")
     test("signing hint: text present in psbtResult", hint_exists)
 
@@ -2485,6 +2485,10 @@ def run_tests(page, base_url):
          page.evaluate("() => document.querySelector('#psbtPreview .tx-preview-body').style.display") == "none")
     test("preview: collapsed summary still shows counts",
          page.evaluate("() => document.querySelector('#psbtPreview .tx-preview-summary').textContent") == "11 inputs \u2192 1 output")
+    hint = "() => getComputedStyle(document.querySelector('#psbtPreview .tx-preview-show')).display"
+    collapsed = page.evaluate(hint)
+    page.click("#psbtPreview .tx-preview-toggle h3")
+    test("preview: ' \u00b7 show' only while collapsed", collapsed != "none" and page.evaluate(hint) == "none", collapsed)
 
     # Broadcast preview prefers the finalized PSBT over the raw tx
     page.evaluate("([raw, fin]) => { window._fn.finalTxHex = raw; window._fn.finalPsbt = null; window._fn.renderFinalPreview(); }", [fx["raw"], fx["finalized"]])
