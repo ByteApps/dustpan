@@ -319,6 +319,21 @@ def run_tests(page, base_url, server_url, node):
     test("mined + confirmed after a direct-cli mine",
          decoded.get("confirmations", 0) >= 1, decoded)
 
+    # What server.py makes of a refusal hangs on bitcoin-cli's format ("error code: "),
+    # and the page on the node's words, so both are checked with the real programs.
+    # The same transaction again: it is in a block, and its output is unspent.
+    status, body = api_post_raw_expect_status(server_url, "/api/tx", signed["hex"])
+    test("the real node refuses a transaction that is already in a block: 400 with its error code",
+         status == 400 and "error code: -27" in body and "already in utxo set" in body.lower(), f"status={status} body={body}")
+    # The spent coin again, to another output: its input is gone.
+    again = json.loads(node._cli("signrawtransactionwithwallet", node._cli(
+        "createrawtransaction", json.dumps([{"txid": txid, "vout": fund_vout}]), json.dumps([{recipient: 0.249}]),
+        wallet=node.wallet_name), json.dumps([{"txid": txid, "vout": fund_vout, "amount": FUND_AMOUNT,
+        "scriptPubKey": node._cli_json("getaddressinfo", addr, wallet=node.wallet_name)["scriptPubKey"]}]), wallet=node.wallet_name))
+    status, body = api_post_raw_expect_status(server_url, "/api/tx", again["hex"])
+    test("the real node refuses a spent coin: 400 with its error code",
+         again.get("complete") is True and status == 400 and "error code: -25" in body and "missingorspent" in body, f"status={status} body={body}")
+
     # ========================================================
     section("7. Fees Endpoint Shape")
     # ========================================================
@@ -350,6 +365,8 @@ def run_tests(page, base_url, server_url, node):
     section("9. Browser: page against the bridge -- auto-select + UI fetch")
     # ========================================================
 
+    asked = []
+    page.on("request", lambda req: asked.append(req.url))
     page.goto(base_url)
     page.wait_for_function("() => window._fn !== undefined", timeout=15000)
     page.wait_for_function("() => window._fn.networkDetected === true", timeout=15000)
@@ -378,6 +395,35 @@ def run_tests(page, base_url, server_url, node):
 
     utxo_rows = page.query_selector_all("[data-utxo]")
     test("browser: 1 input row appears after the fetch", len(utxo_rows) == 1, len(utxo_rows))
+    wait_for = time.time() + 10
+    while time.time() < wait_for and not any("/fees/" in url for url in asked):
+        page.wait_for_timeout(100)
+
+    # A key's coin, signed in the page and sent through the bridge.
+    page.on("dialog", lambda d: d.accept())
+    page.evaluate("() => window._fn.resetAll()")
+    key = page.evaluate("""() => { const net = window._fn.getSelectedNetwork(), k = window._ECPair.makeRandom({ network: net });
+      return [k.toWIF(), window._bitcoin.payments.p2wpkh({ pubkey: window._Buffer.from(k.publicKey), network: net }).address]; }""")
+    node.fund_address(key[1], "0.1")
+    page.fill("#fetchAddress", key[0])
+    page.click("#fetchUtxosBtn")
+    page.wait_for_function("() => document.querySelectorAll('[data-utxo]').length === 1", timeout=30000)
+    page.fill("#outputContainer [data-output] input", node._cli("getnewaddress", "", "bech32", wallet=node.wallet_name))
+    page.evaluate("""() => { document.querySelector('.tip-preset[data-pct="0"]').click();
+      const w = document.querySelector('#outputContainer .output-wipe'); if (!w.checked) w.click(); window._fn.updateOutputPercentages(); }""")
+    page.click("#createPsbt")
+    page.wait_for_function("() => window._fn.finalTxHex", timeout=15000)
+    page.click("#broadcastTx")
+    page.wait_for_function("() => document.getElementById('broadcastResult').textContent", timeout=15000)
+    said = page.text_content("#broadcastResult")
+    in_mempool = json.loads(node._cli("getrawmempool"))
+    test("browser: a sweep broadcast in the page is in the bridged node's mempool",
+         said.startswith("Broadcasted TXID:") and said[-64:] in in_mempool, f"{said} {in_mempool}")
+
+    api = [url for url in asked if "/api/" in url and not url.endswith("/api/health")]
+    away = [url for url in asked if not url.startswith((server_url + "/", "data:", "blob:"))]
+    test("browser: fees, height, lookups and the broadcast all went to the bridge, and no request anywhere else",
+         away == [] and all(any(part in url for url in api) for part in ("/fees/", "/tip/height", "/utxo", "/api/tx")), f"{away} {api}")
 
 
 # ============================================================

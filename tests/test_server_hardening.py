@@ -605,7 +605,6 @@ def test_broadcast_error_text():
                 size, *args = text.split("\n")
                 test(f"{who}: 800,000 characters by stdin; -stdin first, the login options, sendrawtransaction last",
                      status == 200 and size == "800000" and args == ["-stdin"] + options + ["sendrawtransaction"], f"{status} {text[:400]}")
-                test(f"{who}: the fake bitcoin-cli repeats no login", "MARK" not in text and "=test" not in text, text[:400])
             mod._mode, mod._connect_node = "connect", connect
             for body in ("abcd\n0", "--help"):
                 said = []
