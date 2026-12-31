@@ -484,7 +484,20 @@ origin is left out entirely.
 
 ### Size Limits
 - **100,000 vB** (`tooLargeProblem()`): nodes relay nothing larger, so Create refuses, before any lookup, and says
-  how many coins to remove. The fee line then has a second line, "⚠ Too large to send: about … vB, the limit is 100,000 vB. Remove some coins." (or "outputs", when the outputs alone are too many; `overRelaySize()`), and the collapsed summary ends in "⚠ too large to send" (`.too-large`). No override.
+  how many coins to remove. The fee line then has a second line, "⚠ Too large to send: about … vB, the limit is 100,000 vB. Remove some coins." (or "outputs", when the outputs alone are too many; `overRelaySize()`), and the collapsed summary ends in "⚠ too large to send" (`.too-large`), with ": open to fix" when the button below is offered; Create's refusal names that button then. No override.
+- **"Remove the N smallest coins"** (`#removeSmallest`, `smallestCoinsToRemove()`), under that line and a grey one with their sum
+  (`.smallest-coins`): by amount, of equal amounts the larger input first, then page order, and the fewest that make `estimateVsize()` fit,
+  a percentage tip that falls below dust included. Incomplete or invalid rows are never picked; if the rest is not enough there is no
+  button, and the line counts them. The click works it out again and removes nothing if the number is no longer the button's.
+- **Undo** (`undoRemoval()`) puts the same row and label elements back. Until then the removed rows' keys stay in `wifByRow`, nowhere else.
+  Both buttons are hidden, in their place, and do nothing while Create or Combine runs, and ignore a click made within 500 ms of their
+  swap, so tests wait. The fee section keeps its height after a removal (`min-height`), so that Tip does not rise under the finger.
+- **`endRemovalUndo()`** ends the offer and drops those keys. The note ("They are untouched") goes too when a row is added or removed, at
+  Combine, a confirmed broadcast and `endPageSession()` (Reset, network change). It stays (`keepNote`) after typing in a row or source
+  label, "Clear key", the start of a fetch, and a Create that built something; a refused Create leaves the offer. Outputs, tip and fee
+  rate do not end it, because they are recalculated. **New code that changes the input rows must call it.**
+- **A confirmed broadcast** also drops the keys of the coins that Undo could still put back when Broadcast was pressed (`sentRows`), so
+  Undo during the POST brings back no key of a spent coin. An answer from before a reset or network change leaves the new page's offer alone.
 - **2 MB PSBT** (`COLDCARD_MAX_PSBT`, the firmware's `MAX_TXN_LEN_MK4`): Create asks before it shows a larger one.
   Legacy and nested coins each carry their whole previous transaction.
 
@@ -713,7 +726,12 @@ python3 tests/run_all.py             # everything that runs locally
 python3 tests/run_all.py --testnet4  # + the two real-testnet4 Coldcard suites
 python3 tests/run_all.py --list      # show the plan / skip reasons
 python3 tests/run_all.py --only unit,e2e
+python3 tests/run_all.py --only security         # all its parts side by side
+python3 tests/run_all.py --only security-large   # one part: base, signing, large, clicks, backend
 ```
+
+The security suite runs in parts (`PARTS` at the end of `test_security_hardening.py`, `SECURITY_PARTS` in `run_all.py`, the matrix in
+`ci.yml`); a new part must be added to all three, which the suite checks. A click-timing test that fails on a busy computer is rerun alone.
 
 Individual suites:
 

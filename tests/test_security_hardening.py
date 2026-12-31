@@ -2009,7 +2009,7 @@ def large_sections(browser, base):
     # tx(txid, n) answers the n-th request for one previous transaction with
     # (status, headers, body), or None to leave it waiting in `held`.
     srv = {"tx": lambda txid, n: (404, {}, "Transaction not found"), "txs": {}, "asked": [], "held": [], "utxo": {},
-           "hold_post": False, "posts": [], "hold_tip": False, "held_tip": []}
+           "hold_post": False, "posts": [], "hold_tip": False, "held_tip": [], "hold_utxo": False, "held_utxo": []}
     dialogs: list[tuple[str, str]] = []
     accept = [True]
 
@@ -2038,14 +2038,17 @@ def large_sections(browser, base):
         if "/address/" in url and url.endswith("/utxo"):
             address = url.split("/address/")[1].split("/")[0]
             srv["asked"].append((address, time.monotonic()))
+            if srv["hold_utxo"]:
+                srv["held_utxo"].append(rt)
+                return None
             status, body = srv["utxo"].get(address, (200, "[]"))
             return rt.fulfill(status=status, content_type="application/json", headers=cors, body=body)
         if url.startswith(base.rsplit("/", 1)[0]) or url.startswith(("data:", "blob:")):
             return rt.continue_()
         return rt.abort()
 
-    def open_page(offline=False):
-        page = browser.new_context().new_page()
+    def open_page(offline=False, **device):
+        page = browser.new_context(**device).new_page()
         page.add_init_script("window.__TEST_MODE__ = true;" + ("window.__OFFLINE_BUILD__ = true;" if offline else ""))
 
         def on_dialog(d):
@@ -2061,7 +2064,7 @@ def large_sections(browser, base):
           window._fn.txRetryUnit = 1;  // no effect on code without it
           const F = window._fn, B = window._Buffer, btc = window._bitcoin;
           // `count` coins of one key, each from its own transaction; index `vout` pays the key.
-          T.coins = (kind, count, vout = 0) => {
+          T.coins = (kind, count, vout = 0, value = 100000) => {
             const k = T.key(kind), out = [];
             for (let i = 0; i < count; i++) {
               const prev = new btc.Transaction();
@@ -2070,8 +2073,8 @@ def large_sections(browser, base):
               id.writeUInt32LE(i + 1, 0);
               prev.addInput(id, T.salt = (T.salt || 0) + 1);
               for (let v = 0; v < vout; v++) prev.addOutput(k.pay.output, 55555n);
-              prev.addOutput(k.pay.output, 100000n);
-              out.push({ ...k, prev, txid: prev.getId(), vout });
+              prev.addOutput(k.pay.output, BigInt(value));
+              out.push({ ...k, prev, txid: prev.getId(), vout, value });
             }
             return out;
           };
@@ -2182,7 +2185,7 @@ def large_sections(browser, base):
     srv["tx"] = lambda txid, n: (200, {}, srv["txs"][txid])
     for txid, rt in srv["held"]:
         rt.fulfill(status=200, headers={"Access-Control-Allow-Origin": "*"}, body=srv["txs"][txid])
-    page.wait_for_function("() => window._fn.lastPsbt", timeout=20000)
+    page.wait_for_function("() => window._fn.lastPsbt", timeout=60000)  # 600 answers from this process
     page.wait_for_timeout(200)
     test("each is asked for once, then the PSBT is there and the button is back",
          sorted(asked()) == sorted(ids) and made() == UNSIGNED and not dialogs
@@ -2399,23 +2402,24 @@ def large_sections(browser, base):
     vsize = page.evaluate("() => window._fn.estimateVsize()")
     line = page.text_content("#feeCalc")
     create()
-    said = re.search(r"Remove about ([\d,]+) of the 1,500 coins", text())
+    said = re.search(r'use "Remove the ([\d,]+) smallest coins"', text())
     n = int(said.group(1).replace(",", "")) if said else 0
     test("1,500 P2WPKH coins: refused before anything is asked or signed", vsize == 102044 and made() == NOTHING and not asked()
          and [t for t, _ in dialogs] == ["alert"] and "102,044 vB" in text() and "100,000 vB" in text() and n > 0, f"{vsize} {dialogs}")
     TOO_LARGE = "\u26a0 Too large to send: about 102,044 vB, the limit is 100,000 vB. Remove some coins."
     block = page.evaluate("""() => { const w = document.querySelector('#feeCalc .too-large'); return w && [w.textContent, getComputedStyle(w).display]; }""")
     test("the fee line says so beforehand, on a line of its own", line.startswith("Estimated fee: ") and "(102,044 vB, " in line
-         and line.endswith(TOO_LARGE) and block == [TOO_LARGE, "block"], f"{line} {block}")
-    test("the alert starts with what to do", text().startswith("Remove about "), text())
+         and line.endswith(TOO_LARGE + "The 31 coins with the lowest amounts hold 3,100,000 sats together.") and block == [TOO_LARGE, "block"], f"{line} {block}")
+    test("the alert starts with what to do", text() == 'Too large for one transaction. Open Fee Rate and use "Remove the 31 smallest coins", or remove coins yourself, '
+         "and sweep those in a second transaction.\n\nThe transaction would be about 102,044 vB. Nodes do not relay more than 100,000 vB.", text())
     shown = page.evaluate("""() => ['feeCalc', 'feeRateSummary'].map(id => { const el = document.getElementById(id),
       warning = el.querySelector('.too-large'), probe = document.body.appendChild(document.createElement('i'));
       probe.style.color = '#ff8a80';
       const red = !!warning && getComputedStyle(warning).color === getComputedStyle(probe).color; probe.remove();
       return [el.textContent, warning && warning.textContent, red]; })""")
     test("collapsed summary: the warning alone is marked, after a space and without a dash",
-         shown[1][0].endswith("% \u26a0 too large to send") and "\u2014" not in shown[1][0]
-         and shown[1][1] == "\u26a0 too large to send", f"{shown}")
+         shown[1][0].endswith("% \u26a0 too large to send: open\u00a0to\u00a0fix") and "\u2014" not in shown[1][0]
+         and shown[1][1] == "\u26a0 too large to send: open\u00a0to\u00a0fix", f"{shown}")
     in_summary = "#feeRateSummary .too-large"
     opened = [page.is_visible("#feeRateBody"), page.is_visible(in_summary), page.is_visible("#feeCalc .too-large")]
     page.click("#feeRateToggle")
@@ -2432,10 +2436,15 @@ def large_sections(browser, base):
     test("removing that many is exactly enough", left == [False, True, None, False], f"{n} {left}")
     sweep("[...T.coins('p2wpkh', 300), ...T.coins('p2pkh', 640)]")
     create()
-    said = re.search(r"Remove about ([\d,]+) of the 940 coins", text())
+    offered = text().startswith('Too large for one transaction. Open Fee Rate and use "Remove the ')
+    # Without a button to offer, the text gives a count that is enough whichever coins are removed.
+    text_ = page.evaluate("""() => { const F = window._fn;
+      document.querySelectorAll('#utxoContainer [data-utxo]').forEach(r => { r.querySelectorAll('input')[0].value = ''; });
+      F.updateOutputPercentages(); return F.tooLargeProblem(); }""")
+    said = re.match(r"Remove about ([\d,]+) of the 940 coins, and sweep those in a second transaction\.\n\nThe transaction would be", text_)
     n = int(said.group(1)) if said else 0
     over = page.evaluate("() => window._fn.estimateVsize()") - 100000
-    test("mixed types: the count is enough whichever coins are removed", n == -(-over // 68) and made() == NOTHING, f"{over} {n} {dialogs}")
+    test("mixed types: the count is enough whichever coins are removed", n == -(-over // 68) and offered and made() == NOTHING, f"{over} {n} {dialogs} {text_}")
     sweep("T.coins('p2wpkh', 2)", True)
     page.evaluate("""() => { const row = document.querySelector('#outputContainer [data-output]');
       for (let i = 0; i < 3300; i++) row.parentNode.appendChild(row.cloneNode(true)); }""")
@@ -3668,6 +3677,528 @@ def large_sections(browser, base):
     test("the size of a valid address is remembered, a private key in that field is not", kept[:2] == [False, True] and kept[2][0] == kept[2][1], f"{kept}")
     page.context.close()
 
+    # ----------------------------------------------------------
+    section("Large P. Remove the smallest coins, and Undo")
+    # ----------------------------------------------------------
+    page = open_page()
+    page.evaluate("""() => {
+      const F = window._fn, el = id => document.getElementById(id);
+      const R = window.R = {
+        rows: () => [...document.querySelectorAll('#utxoContainer [data-utxo]')],
+        field: (row, i) => row.querySelectorAll('input')[i],
+        // [kind, value] pairs -> rows. Transactions are not needed to choose coins.
+        fill: (list, tip = '0') => {
+          F.resetAll();
+          document.querySelector(`.tip-preset[data-pct="${tip}"]`).click();
+          list.forEach(([kind, value], i) => { const k = T.key(kind);
+            F.addFetchedInput((i + 1).toString(16).padStart(64, 'a'), 0, value, k.spk, k.address); });
+          R.finish();
+        },
+        finish: () => {
+          document.querySelector('#outputContainer .output-address').value = T.key('p2wpkh').address;
+          el('feeRate').value = '1';
+          F.updateOutputPercentages();
+          F.updateStepLayout();
+        },
+        // Extra outputs, so that a few coins are already too many. They leave with .extra.
+        outputs: count => {
+          const row = document.querySelector('#outputContainer [data-output]'), all = document.createDocumentFragment();
+          const address = T.key('p2wpkh').address;
+          for (let i = 0; i < count; i++) {
+            const copy = row.cloneNode(true);
+            copy.classList.add('extra');
+            copy.querySelector('.output-address').value = address;
+            copy.querySelector('.output-wipe').checked = false;
+            copy.querySelector('.output-value').value = '';
+            all.append(copy);
+          }
+          el('outputContainer').append(all);
+          F.updateOutputPercentages();
+        },
+        // The promised order, worked out apart from the page's code.
+        order: () => { const size = { 76: 148, a9: 91, '00': 68, 51: 58 };
+          return R.rows().map((row, i) => ({ row, i, value: +R.field(row, 2).value, size: size[R.field(row, 3).value.slice(0, 2)] }))
+            .sort((a, b) => a.value - b.value || b.size - a.size || a.i - b.i).map(c => c.row); },
+        label: () => { const b = el('removeSmallest'); return b.checkVisibility({ visibilityProperty: true }) ? b.textContent : null; },
+        offered: () => el('undoRemove').checkVisibility({ visibilityProperty: true }),
+        note: () => el('removedNote').textContent,
+        // Everything a row or label shows or holds, keys included.
+        state: () => [...el('utxoContainer').children].map(e => [e.outerHTML, F.getRowWif(e),
+          ...[...e.querySelectorAll('input')].map(i => `${i.value}|${i.readOnly}`)]),
+      };
+    }""")
+    REMOVE, UNDO = "#removeSmallest", "#undoRemove"
+    for left_over in ("asked", "held", "posts", "utxo"):
+        srv[left_over].clear()
+    srv["hold_post"] = srv["hold_tip"] = False
+
+    def number(label):
+        """The number on the button."""
+        if label == "Remove the smallest coin":
+            return 1
+        found = re.fullmatch(r"Remove the ([\d,]+) smallest coins", label or "")
+        return int(found.group(1).replace(",", "")) if found else 0
+
+    def swap(sel):
+        """Click it as a second, separate click: the page ignores one right after the swap."""
+        page.wait_for_timeout(550)
+        page.click(sel)
+
+    def minimal(name, coins_js, tip, expected=None):
+        """The button's number is what it removes, in the promised order, and one fewer is too few."""
+        page.evaluate(f"() => {{ R.fill({coins_js}, '{tip}'); R.want = R.order(); R.all = R.rows(); }}")
+        label = page.evaluate("() => R.label()")
+        n = number(label)
+        about = page.evaluate("() => { const e = document.querySelector('.smallest-coins'); return e && e.textContent; }")
+        page.click(REMOVE, timeout=3000) if n else None
+        got = page.evaluate("""([n, about]) => { const F = window._fn, here = new Set(R.rows()), want = new Set(R.want.slice(0, n));
+          const gone = R.all.filter(r => !here.has(r));
+          const sats = gone.reduce((s, r) => s + +R.field(r, 2).value, 0);
+          return { gone: gone.length, right: gone.every(r => want.has(r)), size: F.estimateVsize(), left: R.label(), note: R.note(), sats,
+            about, warning: !!document.querySelector('#feeCalc .too-large'), tip: document.getElementById('tipSats').value,
+            unclaimed: F.getAvailableSats() - (+document.getElementById('tipSats').value || 0) - +document.querySelector('.output-value').value }; }""", [n, about])
+        swap(UNDO)
+        fewer = page.evaluate("""n => { R.want.slice(0, n - 1).forEach(r => r.remove()); window._fn.updateOutputPercentages();
+          return window._fn.estimateVsize(); }""", max(n, 1))
+        test(f"{name}: removes the number it says, the smallest first, and one fewer would not fit",
+             n > 0 and got["gone"] == n and got["right"] and got["size"] <= 100000 < fewer and expected in (None, n), f"{label} {got} {fewer}")
+        test(f"{name}: tip and Wipe follow, the warning goes, the line says what was removed",
+             got["left"] is None and not got["warning"] and got["unclaimed"] == 0
+             and got["note"].startswith(f"Removed {n:,} coin{'' if n == 1 else 's'} worth {got['sats']:,} sats."), f"{got}")
+        test(f"{name}: the line above the button gives their sum", got["about"] == (
+             f"The coin with the lowest amount holds {got['sats']:,} sats." if n == 1
+             else f"The {n:,} coins with the lowest amounts hold {got['sats']:,} sats together."), f"{got}")
+        return got
+
+    KINDS = "['p2wpkh', 'p2tr', 'p2pkh', 'p2sh-p2wpkh']"
+    MIXED = f"Array.from({{ length: 1200 }}, (_, i) => [{KINDS}[i * 7 % 4], 5000 + i * 7919 % 9000])"
+    minimal("mixed types and amounts, no tip", MIXED, "0")
+    got = minimal("mixed types and amounts, 0.99% tip", MIXED, "0.99")
+    test("the percentage tip is that of the coins that are left", int(got["tip"] or 0) > 294, f"{got}")
+    # 100,083 vB. One P2WPKH less is 100,015, but the tip then falls below dust: 99,984.
+    got = minimal("a tip that disappears with the removed coin", "[...Array.from({ length: 1469 }, () => ['p2wpkh', 20]), ['p2tr', 20], ['p2tr', 300]]", "0.99", 1)
+    test("that tip is gone", got["tip"] == "", f"{got}")
+    # Without a SegWit coin beside them, 675 P2PKH coins are 169 vB smaller.
+    minimal("the only SegWit coin beside legacy coins", "[['p2wpkh', 600], ...Array.from({ length: 675 }, (_, i) => ['p2pkh', 1000 + i])]", "0", 1)
+    page.evaluate("() => { R.fill([...Array.from({ length: 1466 }, (_, i) => ['p2wpkh', i < 700 ? 900 : 100]), ['p2tr', 100], ['p2pkh', 100], ['p2pkh', 100], ['p2wpkh', 100]]); R.all = R.rows(); }")
+    n = number(page.evaluate("() => R.label()"))
+    page.click(REMOVE)
+    gone = page.evaluate("() => { const here = new Set(R.rows()); return R.all.flatMap((r, i) => here.has(r) ? [] : [i]); }")
+    test("equal amounts: the ones that take more room first, then the upper one", n == 2 and gone == [1467, 1468], f"{n} {gone}")
+    page.evaluate("() => { R.fill([...Array.from({ length: 1470 }, () => ['p2wpkh', 100])]); R.all = R.rows(); }")
+    page.click(REMOVE)
+    gone = page.evaluate("() => { const here = new Set(R.rows()); return R.all.flatMap((r, i) => here.has(r) ? [] : [i]); }")
+    note = page.evaluate("() => [R.note(), document.getElementById('removedNote').getAttribute('role')]")
+    test("equal in all: from the top; one coin is told in the singular", gone == [0]
+         and note == ["Removed 1 coin worth 100 sats. It is untouched: add it again to sweep it in a second transaction.", "status"], f"{gone} {note}")
+
+    # Coins and rows of every sort, already too many beside 3,215 outputs. Two coins must go.
+    def few(kinds="['p2wpkh', 'p2wpkh', 'p2wpkh', 'p2wpkh', 'p2wpkh', 'p2wpkh']"):
+        page.evaluate(f"""() => {{ const F = window._fn;
+          window.COINS = {kinds}.flatMap((t, i) => T.coins(t, 1, 0, 100000 + (i - 2) ** 2));
+          F.resetAll();
+          document.querySelector('.tip-preset[data-pct="0"]').click();
+          COINS.forEach(k => F.addFetchedInput(k.txid, k.vout, k.value, k.spk, k.address, null, k.kp.toWIF()));
+          R.finish(); R.outputs(3214); }}""")
+        srv["txs"] = dict(page.evaluate("() => COINS.map(k => [k.txid, k.prev.toHex()])"))
+        srv["tx"] = lambda txid, n: (200, {}, srv["txs"].get(txid, ""))
+        dialogs.clear()
+        accept[0] = True
+
+    def take():
+        """Press Remove; the removed rows stay reachable for the test as GONE."""
+        page.evaluate("() => { R.all = R.rows(); }")
+        page.click(REMOVE)
+        return page.evaluate("""() => { const here = new Set(R.rows()); window.GONE = R.all.filter(r => !here.has(r));
+          return [GONE.length, GONE.filter(r => window._fn.getRowWif(r)).length, R.offered()]; }""")
+
+    # [rows whose key can still be read, rows marked as having one, text left in a key field, Undo offered]
+    HELD = """() => [GONE.filter(r => window._fn.getRowWif(r)).length, GONE.filter(r => r.hasAttribute('data-has-wif')).length,
+      GONE.filter(r => r.querySelector('.wif-key').value).length, R.offered()]"""
+
+    # --- exact restoration
+    few()
+    before = page.evaluate("""() => { const F = window._fn, box = document.getElementById('utxoContainer'), rows = R.rows();
+      const label = text => { const l = document.createElement('div'); l.className = 'utxo-source-label';
+        l.append(text, document.createElement('span')); return l; };
+      // Every row under a label of its own but the first, so removing one empties its label.
+      rows.forEach((r, i) => { if (i) box.insertBefore(label(`From: ${i} `), r); });
+      const k = T.key('p2wpkh'), origin = { xpub: 'vpubTEST', path: "m/84'/1'/0'/0/3", pubkey: '02'.padEnd(66, '1'), xfp: '0f056943' };
+      F.addFetchedInput('c'.repeat(64), 7, 3, k.spk, k.address, origin);
+      const imported = R.rows().pop();
+      imported.querySelector('.hw-toggle').click();
+      imported.querySelector('.wif-toggle').click();
+      imported.querySelector('.wif-key').value = 'cUnfinished';
+      F.addInput(null, 'd'.repeat(64), '1', '4', k.spk);
+      box.querySelectorAll('.utxo-source-label span').forEach((s, i) => { s.textContent = `as fetched ${i}`; });
+      F.updateOutputPercentages();
+      window.EL = [...box.children];
+      return R.state(); }""")
+    took = take()
+    away_rows = page.evaluate("() => [GONE.map(r => R.field(r, 2).value), EL.length - document.getElementById('utxoContainer').children.length, document.querySelectorAll('.utxo-source-label').length]")
+    totals = page.evaluate("() => [...document.querySelectorAll('.utxo-source-label span')].map(s => s.textContent)")
+    typed = page.evaluate("() => GONE.some(r => r.querySelector('.wif-key').value === 'cUnfinished')")
+    swap(UNDO)
+    after = page.evaluate("() => R.state()")
+    same = page.evaluate("() => { const now = [...document.getElementById('utxoContainer').children]; return now.length === EL.length && now.every((e, i) => e === EL[i]); }")
+    test("removal: an emptied source label goes, the others are counted again",
+         took[0] >= 3 and "3" in away_rows[0] and "4" in away_rows[0] and "100000" in away_rows[0]
+         and away_rows[1:] == [6, 3] and len(totals) == 3 and all("BTC (" in t for t in totals) and typed, f"{took} {away_rows} {totals}")
+    test("Undo: the same rows and labels at their places, with fields, keys, origin, open parts and totals", same and after == before,
+         f"{same} {[(a[0][:200], b[0][:200]) for a, b in zip(before, after) if a != b][:2]}")
+    test("Undo: the warning and the button are back, the line is gone",
+         page.evaluate("() => [R.note(), R.offered()]") == ["", False] and page.is_visible(REMOVE))
+
+    few()
+    ids = page.evaluate("() => COINS.map(k => k.txid)")
+    took = take()
+    swap(UNDO)
+    page.evaluate("() => { document.querySelectorAll('.extra').forEach(e => e.remove()); window._fn.updateOutputPercentages(); }")
+    create()
+    signed = page.evaluate("() => { const t = window._fn.finalTxHex; return t && window._bitcoin.Transaction.fromHex(t).ins.map(i => window._Buffer.from(i.hash).reverse().toString('hex')); }")
+    test("after Undo every coin is signed with its own key", took == [2, 2, True] and signed == ids, f"{took} {signed} {dialogs}")
+
+    # --- the offer's end, and the keys
+    few()
+    took = take()
+    page.evaluate("""() => { const o = document.querySelector('#outputContainer .output-value'); o.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('.tip-preset[data-pct="0.5"]').click(); document.querySelector('.tip-preset[data-pct="0"]').click(); }""")
+    page.fill("#feeRate", "2")
+    held = page.evaluate(HELD)
+    swap(UNDO)
+    test("a change of outputs, tip or fee rate leaves the offer, and Undo works everything out again", took == [2, 2, True]
+         and held == [2, 2, 0, True] and page.evaluate("() => R.rows().length") == 6 and page.evaluate("() => window._fn.getAvailableSats() === +document.querySelector('.output-value').value"), f"{took} {held}")
+
+    def fetch():
+        srv["utxo"].clear()
+        page.fill("#fetchAddress", page.evaluate("() => T.key('p2tr').address"))
+        page.click("#fetchUtxosBtn")
+
+    def combine():
+        page.evaluate("() => window._fn.showCard('cardBroadcast')")
+        page.evaluate("() => { document.getElementById('combineSection').style.display = ''; }")
+        page.click("#combinePsbt")
+
+    def second_removal():
+        page.evaluate("() => { R.old = GONE; R.outputs(5); }")
+        page.wait_for_timeout(550)
+        page.click(REMOVE)
+
+    def fits():
+        page.evaluate("() => { document.querySelectorAll('.extra').forEach(e => e.remove()); window._fn.updateOutputPercentages(); }")
+
+    # The last column: the note stays. It says that the removed coins are untouched.
+    ENDS = [("+ Add Input", lambda: page.click("#addInputButton"), False),
+            ("a removed row", lambda: page.locator("#utxoContainer .remove").first.click(), False),
+            ("an edited row", lambda: (page.locator("#utxoContainer .wif-toggle").first.click(), page.locator("#utxoContainer .wif-key").first.type("c")), True),
+            ("Clear key", lambda: (page.locator("#utxoContainer .wif-toggle").first.click(), page.locator("#utxoContainer .wif-clear").first.click()), True),
+            ("a fetch", fetch, True), ("Create", lambda: (fits(), create()), True), ("Combine", combine, False),
+            ("Reset", lambda: page.locator(".step").first.click(), False),
+            ("a network change", lambda: page.select_option("#network", "mainnet"), False)]
+    for name, end, stays in ENDS:
+        few()
+        took = take()
+        page.evaluate("() => { GONE[0].querySelector('.wif-key').value = 'cHalf'; }")
+        end()
+        held = page.evaluate(HELD)
+        note = page.evaluate("() => R.note()")
+        rows_left = page.evaluate("() => R.rows().length")
+        page.wait_for_timeout(550)
+        page.evaluate("() => document.getElementById('undoRemove').click()")
+        test(f"{name} ends the offer: no key is left in the removed rows, and Undo does nothing", took == [2, 2, True]
+             and held == [0, 0, 0, False] and page.evaluate("() => R.rows().length") == rows_left and bool(note) == stays, f"{took} {held} {note!r}")
+        if name == "a network change":
+            page.select_option("#network", "testnet")
+    few()
+    took = take()
+    second_removal()
+    old = page.evaluate("() => [R.old.filter(r => window._fn.getRowWif(r)).length, R.offered(), R.rows().length]")
+    swap(UNDO)
+    test("a second removal: Undo is for that one, and the first rows' keys are gone", took[0] == 2 and old == [0, True, 2]
+         and page.evaluate("() => R.rows().length") == 4, f"{took} {old}")
+
+    # A broadcast answered while newer coins are on the page.
+    for name, late in (("a confirmed broadcast", ""), ("one that is answered after its transaction left the page", "window._fn.finalTxHex = null;")):
+        few()
+        fits()
+        create()
+        srv["hold_post"] = True
+        srv["posts"].clear()
+        page.click("#broadcastTx")
+        page.wait_for_timeout(200)
+        page.evaluate("() => { window._fn.showCard('cardCreate'); R.outputs(3214); LATE }".replace("LATE", late))
+        took = take()
+        held = page.evaluate(HELD)
+        body, rt = srv["posts"][0]
+        rt.fulfill(status=200, content_type="text/plain", headers={"Access-Control-Allow-Origin": "*"}, body=txid_of(body))
+        page.wait_for_timeout(600)
+        srv["hold_post"] = False
+        test(f"{name} ends the offer too, and the note goes", took == [2, 2, True] and held == [2, 2, 0, True]
+             and page.evaluate(HELD) == [0, 0, 0, False] and page.evaluate("() => R.note()") == "", f"{took} {held} {page.evaluate(HELD)}")
+
+    def answer_post():
+        body, rt = srv["posts"].pop()
+        rt.fulfill(status=200, content_type="text/plain", headers={"Access-Control-Allow-Origin": "*"}, body=txid_of(body))
+        page.wait_for_timeout(600)
+        srv["hold_post"] = False
+
+    def broadcast_held():
+        srv["hold_post"] = True
+        srv["posts"].clear()
+        page.evaluate("() => window._fn.showCard('cardBroadcast')")
+        page.click("#broadcastTx")
+        page.wait_for_timeout(200)
+        page.evaluate("() => window._fn.showCard('cardCreate')")
+
+    few()
+    fits()
+    create()
+    page.evaluate("() => { window._fn.showCard('cardCreate'); R.outputs(3214); }")
+    took = take()
+    broadcast_held()
+    swap(UNDO)
+    held = page.evaluate("() => [R.rows().length, R.rows().filter(r => window._fn.getRowWif(r)).length]")
+    answer_post()
+    left = page.evaluate("() => [R.rows().length, R.rows().filter(r => window._fn.getRowWif(r) || r.hasAttribute('data-has-wif')).length]")
+    test("removed, sent, then Undo before the answer: a confirmed broadcast leaves no key of a sent coin", took == [2, 2, True]
+         and held == [6, 6] and left == [6, 0] and "Broadcasted TXID" in page.text_content("#broadcastResult"), f"{took} {held} {left} {dialogs}")
+
+    few()
+    fits()
+    create()
+    broadcast_held()
+    few()  # starts with a reset
+    took = take()
+    answer_post()
+    held = page.evaluate(HELD)
+    note = page.evaluate("() => R.note()")
+    if page.evaluate("() => R.offered()"):
+        swap(UNDO)
+    test("an answer from before a reset does not touch the offer on the new page", took == [2, 2, True] and held == [2, 2, 0, True] and note.startswith("Removed 2 coins")
+         and "was broadcast" in text() and page.evaluate("() => R.rows().filter(r => window._fn.getRowWif(r)).length") == 6, f"{took} {held} {note!r} {dialogs}")
+
+    # A lookup that was already waiting when the coins were removed
+    few()
+    srv["hold_utxo"] = True
+    srv["held_utxo"].clear()
+    fetch()
+    page.wait_for_timeout(200)
+    took = take()
+    held = page.evaluate(HELD)
+    ready = len(srv["held_utxo"])
+    srv["held_utxo"].pop().fulfill(status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"},
+                                   body=json.dumps([{"txid": "f" * 64, "vout": 0, "value": 5000, "status": {"confirmed": True}}]))
+    srv["hold_utxo"] = False
+    page.wait_for_function("() => R.rows().length === 5")
+    test("a fetch begun before the removal adds its coins and ends the offer; the note goes", ready == 1 and took == [2, 2, True] and held == [2, 2, 0, True]
+         and page.evaluate(HELD) == [0, 0, 0, False] and page.evaluate("() => R.note()") == "", f"{ready} {took} {held} {page.evaluate(HELD)}")
+
+    few()
+    took = take()
+    page.evaluate("() => { GONE[0].querySelector('.wif-key').remove(); }")
+    page.click("#addInputButton")
+    test("a removed row without a key field does not keep the others' keys", took == [2, 2, True] and page.evaluate(HELD.replace("r.querySelector('.wif-key').value", "false")) == [0, 0, 0, False],
+         f"{took}")
+
+    # A Create that is refused before anything is built costs nothing.
+    REFUSED = [("at once, for a mistyped row", "() => { R.field(R.rows()[0], 1).value = '0zz'; }", "output index"),
+               ("after its waits, for the outputs", "() => {}", "Output")]
+    for name, spoil, why in REFUSED:
+        few()
+        took = take()
+        page.evaluate(spoil)
+        create()
+        held = page.evaluate(HELD)
+        nothing = made()
+        swap(UNDO)
+        test(f"a Create refused {name}: Undo is still there and works", took == [2, 2, True] and held == [2, 2, 0, True] and nothing == NOTHING
+             and len(dialogs) == 1 and why.lower() in text().lower() and page.evaluate("() => R.rows().filter(r => window._fn.getRowWif(r)).length") == 6, f"{took} {held} {nothing} {dialogs}")
+
+    few("['p2wpkh', 'p2wpkh', 'p2wpkh', 'p2wpkh', 'p2wpkh', 'p2pkh']")
+    took = take()
+    fits()
+    srv["held"].clear()
+    srv["tx"] = lambda txid, n: None
+    page.click("#createPsbt")
+    page.wait_for_function("() => document.getElementById('createPsbt').disabled")
+    page.wait_for_timeout(600)
+    during = page.evaluate("""() => { const u = document.getElementById('undoRemove'), all = R.rows().length, h = u.offsetHeight; u.click();
+      return [R.offered(), h > 0, R.rows().length === all, GONE.filter(r => window._fn.getRowWif(r)).length === GONE.length]; }""")
+    srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+    for _, rt in srv["held"]:
+        rt.fulfill(status=404, content_type="text/plain", headers={"Access-Control-Allow-Origin": "*"}, body="Transaction not found")
+    srv["held"].clear()
+    page.wait_for_function("() => !document.getElementById('createPsbt').disabled")
+    after = [page.evaluate("() => R.offered()"), made()[1:]]
+    if page.evaluate("() => R.offered()"):
+        swap(UNDO)
+    test("while Create runs Undo is hidden and does nothing, and is back when that Create is refused", took[2] and during == [False, True, True, True]
+         and after == [True, [False, False]] and page.evaluate("() => R.rows().filter(r => window._fn.getRowWif(r)).length") == 6, f"{took} {during} {after} {dialogs}")
+
+    # Combine waits for its button to be painted above 50 coins.
+    sweep("T.coins('p2wpkh', 51)", True)
+    page.evaluate("() => { window._fn.clearRowWif(R.rows()[0]); window._fn.updateStepLayout(); }")
+    create()
+    page.evaluate("() => { document.getElementById('softwareSignerOverride').checked = true; }")
+    psbt = page.evaluate("() => window._fn.lastPsbt && window._fn.lastPsbt.toHex()")
+    page.evaluate("() => { window._fn.showCard('cardBroadcast'); }")
+    page.set_input_files("#psbtFiles", files=[{"name": "a.psbt", "mimeType": "application/octet-stream", "buffer": bytes.fromhex(psbt or "")}])
+    page.wait_for_timeout(300)
+    page.evaluate("""() => { R.outputs(2200); while (!R.label2()) R.outputs(100); }""".replace("R.label2()", "document.querySelector('#feeCalc .too-large')"))
+    page.evaluate("""() => { R.frame = window.requestAnimationFrame; R.timer = window.setTimeout; R.late = [];
+      window.requestAnimationFrame = f => { R.late.push(f); return 0; };
+      window.setTimeout = (f, ms, ...a) => ms === 200 ? (R.late.push(f), 0) : R.timer.call(window, f, ms, ...a); }""")
+    page.click("#combinePsbt")
+    during = page.evaluate("""() => { window._fn.showCard('cardCreate'); const b = document.getElementById('removeSmallest'), all = R.rows().length; b.click();
+      return [document.getElementById('combinePsbt').disabled, R.label(), b.offsetHeight > 0, R.rows().length === all]; }""")
+    page.evaluate("() => { window.requestAnimationFrame = R.frame; window.setTimeout = R.timer; R.late.forEach(f => f(0)); }")
+    page.wait_for_function("() => !document.getElementById('combinePsbt').disabled")
+    page.evaluate("() => window._fn.showCard('cardCreate')")
+    after = page.evaluate("() => R.label()")
+    test("while a Combine of 51 coins runs the button is hidden, does nothing and keeps its place", during == [True, None, True, True] and after is not None, f"{during} {after}")
+
+    # --- when there is no button
+    few()
+    page.evaluate("() => R.outputs(100)")
+    test("the outputs alone are too many: no button", page.evaluate("() => [R.label(), document.querySelector('#feeCalc .too-large').textContent.endsWith('Remove some outputs.')]") == [None, True])
+    few()
+    label = page.evaluate("() => R.label()")
+    page.evaluate("() => { document.getElementById('feeRate').value = ''; window._fn.updateFeeCalc(); }")
+    test("no button without the warning", label == "Remove the 2 smallest coins" and page.evaluate("() => R.label()") is None, f"{label}")
+    few("['p2wpkh', 'p2wpkh', 'p2wpkh', 'p2pkh', 'p2wpkh', 'p2wpkh']")
+    page.evaluate("() => { for (const e of [...document.querySelectorAll('.extra')].slice(0, 2)) e.remove(); window._fn.updateOutputPercentages(); }")
+    before = page.evaluate("() => R.label()")
+    srv["tx"] = lambda txid, n: None
+    page.evaluate("""() => { const first = document.querySelector('.extra').parentNode; R.cut = [...document.querySelectorAll('.extra')].slice(0, 40);
+      R.cut.forEach(e => e.remove()); window._fn.updateOutputPercentages(); }""")
+    page.click("#createPsbt")
+    page.wait_for_function("() => document.getElementById('createPsbt').disabled")
+    page.evaluate("() => { document.getElementById('outputContainer').append(...R.cut); window._fn.updateOutputPercentages(); }")
+    during = page.evaluate("() => { const b = document.getElementById('removeSmallest'), all = R.rows().length; b.click(); return [R.label(), b.offsetHeight > 0, R.rows().length === all]; }")
+    srv["tx"] = lambda txid, n: (404, {}, "Transaction not found")
+    for _, rt in srv["held"]:
+        rt.fulfill(status=404, content_type="text/plain", headers={"Access-Control-Allow-Origin": "*"}, body="Transaction not found")
+    srv["held"].clear()
+    page.wait_for_function("() => !document.getElementById('createPsbt').disabled")
+    after = page.evaluate("() => R.label()")
+    test("while Create runs it is hidden and does nothing, but keeps its place", before and during == [None, True, True] and after == before, f"{before} {during} {after}")
+    test("Create still refuses, and names the button", dialogs and dialogs[-1][1].startswith(f'Too large for one transaction. Open Fee Rate and use "{after}", or remove coins yourself')
+         and page.evaluate("() => !window._fn.lastPsbt && !window._fn.finalTxHex"), f"{dialogs[-1:]}")
+
+    # --- rows that are not complete
+    BAD = {"value": (2, ("", "abc", "1e2", "-5", "1.5")), "txid": (0, ("", "ab", "g" * 64)), "output index": (1, ("", "0zz", "4294967296")), "script": (3, ("", "zz", "0014ab"))}
+    for name, (field, texts) in BAD.items():
+        wrong = []
+        for text_ in texts:
+            few()
+            got = page.evaluate("""([field, text]) => { const F = window._fn, k = T.key('p2wpkh'); F.addInput(null, 'd'.repeat(64), '1', '1', k.spk);
+              const row = R.BAD = R.rows().pop(); R.field(row, field).value = text; F.updateOutputPercentages(); return R.label(); }""", [field, text_])
+            took = take()
+            if not (number(got) == took[0] > 1 and page.evaluate("() => R.BAD.isConnected && window._fn.estimateVsize() <= 100000")):
+                wrong.append((text_, got, took))
+        test(f"a coin with a missing or invalid {name} is not picked, though it would be the smallest", not wrong, f"{wrong}")
+    few()
+    got = page.evaluate("""() => { const F = window._fn; R.rows().slice(1).forEach(r => { R.field(r, 0).value = ''; }); F.updateOutputPercentages();
+      return [R.label(), document.querySelector('#feeCalc .too-large').textContent]; }""")
+    test("too few complete coins to choose from: no button, and it says why", got[0] is None
+         and got[1].endswith("Remove some coins. 5 incomplete coins: complete or remove them first."), f"{got}")
+    old_words = page.evaluate("() => [window._fn.tooLargeProblem(), document.querySelector('#feeRateSummary .too-large').textContent, document.querySelector('.smallest-coins')]")
+    test("without a button nothing points to one", old_words[0].startswith("Remove about ") and "of the 6 coins, and sweep those" in old_words[0]
+         and old_words[1:] == ["\u26a0 too large to send", None], f"{old_words}")
+
+    # --- pressing it
+    few()
+    lines = page.evaluate("""() => { const F = window._fn, k = T.key('p2pkh');
+      const wif = window._ECPair.fromPrivateKey(window._Buffer.alloc(32, 9), { compressed: false, network: window._bitcoin.networks.testnet }).toWIF();
+      F.addFetchedInput('e'.repeat(64), 0, 999999, k.spk, k.address, null, wif); F.updateOutputPercentages();
+      const now = () => [document.getElementById('feeCalc').textContent, F.estimateVsize(), F.getAvailableSats() === +document.querySelector('.output-value').value];
+      const before = now(); R.rows().pop().querySelector('.wif-clear').click(); return [before, now()]; }""")
+    test("Clear key: the fee line and Wipe follow the smaller size", lines[0][1] - lines[1][1] == 32 and f"({lines[0][1]:,} vB" in lines[0][0]
+         and f"({lines[1][1]:,} vB" in lines[1][0] and lines[1][2], f"{lines}")
+    few()
+    page.evaluate("""() => { R.wif = window._ECPair.fromPrivateKey(window._Buffer.alloc(32, 9), { compressed: false, network: window._bitcoin.networks.testnet }).toWIF();
+      const k = T.key('p2pkh'); window._fn.addFetchedInput('e'.repeat(64), 0, 999999, k.spk, k.address, null, R.wif);
+      const extra = [...document.querySelectorAll('.extra')].slice(0, 6); extra.forEach(e => e.remove()); window._fn.updateOutputPercentages(); }""")
+    said = page.evaluate("() => { const l = R.label(), all = R.rows(); R.n = all.length; window._fn.clearRowWif(all.pop()); return l; }")
+    page.click(REMOVE)
+    now_says = page.evaluate("() => [R.n - R.rows().length, R.label()]")
+    test("the size changed since the button was drawn: it corrects its number and removes nothing", number(said) - number(now_says[1]) == 1 and now_says[0] == 0, f"{said} {now_says}")
+    few()
+    page.dblclick(REMOVE)
+    page.wait_for_timeout(100)
+    twice = page.evaluate("() => [R.rows().length, R.offered()]")
+    test("a double-click removes once and does not undo", twice == [4, True], f"{twice}")
+    swap(UNDO)
+    page.evaluate("() => { document.addEventListener('click', e => { R.last = [R.last && R.last[1], e.timeStamp]; }, true); }")
+    for _ in range(5):  # on a busy computer the two presses can be too far apart to count as one
+        page.wait_for_timeout(550)
+        page.focus(REMOVE)
+        page.keyboard.press("Enter")
+        page.keyboard.press("Enter")
+        if page.evaluate("() => R.last[1] - R.last[0] < 500"):
+            break
+    twice = page.evaluate("() => [R.rows().length, R.offered(), document.activeElement.id]")
+    test("the same for Enter pressed twice, which reaches Undo", twice == [4, True, "undoRemove"], f"{twice}")
+    swap(UNDO)
+    page.wait_for_timeout(550)
+    page.focus("#feeRate")
+    page.keyboard.press("Tab")
+    focus = "() => document.activeElement.id"
+    keys = [page.evaluate(focus)]
+    page.keyboard.press("Enter")
+    keys.append((page.evaluate(focus), page.evaluate("() => R.rows().length")))
+    page.wait_for_timeout(550)
+    page.keyboard.press("Space")
+    keys.append((page.evaluate(focus), page.evaluate("() => R.rows().length")))
+    test("keyboard: Tab, Enter, then Undo and the button again have the focus", keys == ["removeSmallest", ("undoRemove", 4), ("removeSmallest", 6)], f"{keys}")
+    page.evaluate("() => { document.getElementById('psbtResult').style.display = ''; }")
+    page.wait_for_timeout(550)
+    take()
+    test("a PSBT made before is no longer shown", not page.is_visible("#psbtResult"))
+
+    # --- the place of what follows
+    TIP = "() => document.getElementById('tipToggle').getBoundingClientRect().top"
+    moves = []
+    for width in (360, 390, 820, 1280):
+        page.set_viewport_size({"width": width, "height": 900})
+        few()
+        page.evaluate("() => { document.getElementById('removeSmallest').scrollIntoView({ block: 'center' }); }")
+        page.wait_for_timeout(600)
+        before = page.evaluate(TIP)
+        take()
+        page.wait_for_timeout(100)
+        down = page.evaluate(TIP) - before
+        page.evaluate("() => { R.kept = R.rows()[0].querySelector('.wif-key'); R.kept.dispatchEvent(new Event('input', { bubbles: true })); }")
+        page.wait_for_timeout(100)
+        moves.append((width, round(down, 1), round(page.evaluate(TIP) - before, 1), page.evaluate("() => { const r = document.getElementById('undoRemove').getBoundingClientRect(), n = document.getElementById('removedNote').getBoundingClientRect(); return r.top >= n.bottom && r.left === n.left; }")))
+    test("Undo is under the note, and Tip does not rise to where the button was pressed", all(a > -1 and b > -1 and under for _, a, b, under in moves), f"{moves}")
+    page.set_viewport_size({"width": 1280, "height": 720})
+    touch = open_page(viewport={"width": 820, "height": 1000}, has_touch=True, is_mobile=True)
+    tall = [p.evaluate("""() => { const b = document.getElementById('removeSmallest'), u = document.getElementById('undoRemove');
+      document.getElementById('feeRateBody').style.display = b.style.display = ''; b.textContent = document.getElementById('removedNote').textContent = 'x';
+      return [b.offsetHeight, u.offsetHeight]; }""") for p in (touch, )]
+    touch.context.close()
+    test("a touch screen of any width: both are 44 px high", tall == [[44, 44]], f"{tall}")
+
+    # --- many coins
+    page.evaluate(f"() => R.fill(Array.from({{ length: 3000 }}, (_, i) => [{KINDS}[i % 4], 1000 + i * 7919 % 90000]), '0.99')")
+    page.evaluate("() => { document.getElementById('removeSmallest').scrollIntoView({ block: 'center' }); }")
+    page.wait_for_timeout(700)
+    top = "() => Math.round(document.getElementById('feeRateGroup').getBoundingClientRect().top)"
+    tops = [page.evaluate(top)]
+    TIMED = """id => { const from = performance.now(); document.getElementById(id).click(); const done = performance.now();
+      document.body.offsetHeight; return [done - from, performance.now() - from, R.rows().length]; }"""
+    out = page.evaluate(TIMED, "removeSmallest")
+    page.wait_for_timeout(700)
+    tops.append(page.evaluate(top))
+    back = page.evaluate(TIMED, "undoRemove")
+    page.wait_for_timeout(300)
+    tops.append(page.evaluate(top))
+    print(f"    3,000 rows: removing {3000 - out[2]:,} took {out[0]:.0f} ms ({out[1]:.0f} with layout), undo {back[0]:.0f} ms ({back[1]:.0f})")
+    test("3,000 rows: removing and undoing take well under a second", 500 < out[2] < 2000 and back[2] == 3000 and max(out[1], back[1]) < 1000, f"{out} {back}")
+    test("the fee section stays where it is on the screen", max(tops) - min(tops) <= 2, f"{tops}")
+    page.context.close()
+
 
 def backend_sections(browser, base):
     """Whose server the page talks to: server.py --connect, a saved Backend, mempool.space."""
@@ -4788,11 +5319,13 @@ def click_sections(browser, base):
           seen.shown = performance.now(); requestAnimationFrame(() => setTimeout(() => { seen.painted = performance.now(); }, 0));
         }).observe(document.body, { attributes: true, subtree: true, attributeFilter: ['style', 'class'] }); }); })()"""
 
-    def double_click(width, height, spot, gap, move=0, once=False):
+    # Where the Broadcast button ends up depends on the fonts, so on Linux every second click
+    # missed it. SAME holds it exactly where the Create button was, in a window that does not scroll.
+    SAME = "both buttons in one place"
+
+    def double_click(width, height, spot, gap):
         """A page with one finished form, and two clicks where its Create button is. Returns the
-        page, what the second press hit, its ms after the paint, the ms between the presses, and
-        the height of the clicks. `move` shifts the Broadcast card by so many pixels;
-        `once` leaves out the second click."""
+        page, what the second press hit, its ms after the paint and the ms between the presses."""
         key = page.evaluate("() => { const k = T.key('p2wpkh'); return [k.kp.toWIF(), k.address, T.key('p2wpkh').address]; }")
         user = browser.new_context(viewport={"width": width, "height": height}).new_page()  # no __TEST_MODE__
         user.add_init_script(WATCH)
@@ -4813,39 +5346,34 @@ def click_sections(browser, base):
         user.wait_for_timeout(300)
         box = user.locator("#createPsbt").bounding_box()
         at = [box["x"] + box["width"] / 2, box["y"] + (box["height"] / 2 if spot == "centre" else 5)]
-        user.evaluate("""(px) => { SEEN.presses.length = 0;
-          if (px) Object.assign(document.getElementById('cardBroadcast').style, { position: 'relative', top: px + 'px' }); }""", move)
+        user.evaluate("""(y) => { SEEN.presses.length = 0;
+          if (y === null) return;
+          const card = document.getElementById('cardBroadcast'), button = document.getElementById('broadcastTx');
+          let top = 0;
+          card.style.position = 'relative';
+          (function hold() {  // before every paint, whatever the preview's height is by then
+            const box = button.getBoundingClientRect();
+            if (box.height) card.style.top = (top += y - box.top - box.height / 2) + 'px';
+            requestAnimationFrame(hold);
+          })(); }""", at[1] if spot == SAME else None)
         posts.clear()
         dialogs.clear()
         user.mouse.click(*at)
         user.wait_for_timeout(gap)
-        if not once:
-            user.mouse.click(*at)
+        user.mouse.click(*at)
         # A press inside a frame is not seen here; it was made before now.
         presses, painted, now = user.evaluate("() => [SEEN.presses.slice(), SEEN.painted, performance.now()]")
         hit, made = presses[1] if len(presses) > 1 else ("", now)
-        return user, hit, made - painted if painted else 0, made - presses[0][1], at[1]
-
-    # Where the Broadcast button ends up depends on the fonts, so on Linux every second click
-    # missed it. SAME puts it exactly under the Create button, in a window that does not scroll.
-    SAME = "both buttons in one place"
-
-    def distance(width, height):
-        """How far below the Broadcast button the Create button was, once the preview has its height."""
-        user, _, _, _, y = double_click(width, height, "centre", 1300, once=True)  # a second click could fold something
-        box = user.locator("#broadcastTx").bounding_box()
-        user.context.close()
-        return y - box["y"] - box["height"] / 2
+        return user, hit, made - painted if painted else 0, made - presses[0][1]
 
     hits = []
     for width, height, spots, gaps in ((390, 844, ("centre", "top edge + 5"), (150, 300)), (1280, 900, ("centre", "top edge + 5"), (150, 300)),
                                        (390, 2400, (SAME,), (300, 450)), (1280, 2400, (SAME,), (300, 450))):
-        move = distance(width, height) if SAME in spots else 0
         for spot in spots:
             for gap in gaps:
                 late, sent = [], 0
                 for _ in range(4):
-                    user, hit, after, between, _ = double_click(width, height, spot, gap, move)
+                    user, hit, after, between = double_click(width, height, spot, gap)
                     user.wait_for_timeout(500)
                     early = len(posts)
                     times = f"second press {after:.0f} ms after the paint, {between:.0f} ms after the first"
@@ -4854,7 +5382,6 @@ def click_sections(browser, base):
                         if spot != SAME or hit == "broadcastTx":
                             break
                     # A loaded machine: that was no double-click, and the button may work by now.
-                    # Or, with SAME, the preview had not reported its height yet: a miss.
                     late.append(f"{times}, over {hit or 'nothing'}")
                     print(f"    {width} px, {spot}, {gap} ms apart: repeated, {late[-1]}")
                     if len(late) < 4:
@@ -4876,8 +5403,16 @@ def click_sections(browser, base):
     page.context.close()
 
 
+# Groups that share nothing with the rest of main(), so run_all.py runs them side by side:
+# --part <name> runs one of them, --part base everything else, no argument all of it.
+PARTS = {"signing": signing_sections, "large": large_sections, "clicks": click_sections, "backend": backend_sections}
+
+
 def main():
     global _fail
+    part = sys.argv[sys.argv.index("--part") + 1] if "--part" in sys.argv else None
+    if part not in (None, "base", *PARTS):
+        sys.exit(f"unknown part {part}; known: base, {', '.join(PARTS)}")
     port = free_port()
     os.chdir(_ROOT)
     httpd = start_http(port)
@@ -4887,6 +5422,10 @@ def main():
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
+            if part in PARTS:
+                PARTS[part](browser, base)
+                browser.close()
+                return suite_finish(_pass, _fail, _failures)
             page = browser.new_context().new_page()
             page.add_init_script("window.__TEST_MODE__ = true;")
             page.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
@@ -5358,10 +5897,14 @@ def main():
                 and ("utxo" in readme or "address" in readme),
             )
 
-            signing_sections(browser, base)
-            large_sections(browser, base)
-            click_sections(browser, base)
-            backend_sections(browser, base)
+            for run_part in PARTS.values() if part is None else ():
+                run_part(browser, base)
+
+            section("Every part of this suite runs on GitHub and in run_all.py")
+            from run_all import SECURITY_PARTS
+            ci = open(os.path.join(_ROOT, ".github/workflows/ci.yml")).read()
+            test("run_all.py has every part", set(SECURITY_PARTS) == {"base", *PARTS}, f"{SECURITY_PARTS}")
+            test("ci.yml has every part", all(f"security-{name}" in ci for name in SECURITY_PARTS))
 
             # ----------------------------------------------------------
             section("Donation / tip address: ByteApps mainnet destination")

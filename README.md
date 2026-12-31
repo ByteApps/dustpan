@@ -64,7 +64,7 @@ Bitcoin nodes don't relay transactions above 100,000 vB. Dustpan can go right up
 
 With only a few coins, one transaction can pay about 3,150 outputs.
 
-**I have more coins than that.** Sweep them in several transactions.
+**I have more coins than that.** Sweep them in several transactions. When a sweep is too large, **Remove the … smallest coins** under Fee Rate takes out just enough of them, and **Undo** puts them back until you create the transaction or change the coins.
 
 **I use a Coldcard.** Keep legacy coins well under 200 per sweep: 670 took 52 minutes on the simulator, and a real device is slower. Files over 2 MB are refused. Standard firmware can't sign Taproot inputs. For big sweeps, use a file or USB instead of QR.
 
@@ -332,7 +332,7 @@ Every pull request and push to `main` runs GitHub Actions (`.github/workflows/ci
 | Vendor audit + smoke | `tools/audit-vendor.py` + `tools/vendor-smoke.mjs` |
 | psbt-decoder tests | Pinned submodule’s `node test/test-*.js` |
 | Server hardening + sign-psbt CLI | Localhost bind/CORS/allowlist; WIF via env/`--wif-file` |
-| Playwright (unit + security + pages) | Browser unit suite, security hardening, domain-root static hosting (`dustpan.byteapps.com`) with mocked APIs, decoder embed/signature integration |
+| Playwright (4 jobs side by side: unit + pages, and the parts of the security suite) | Browser unit suite, security hardening, domain-root static hosting (`dustpan.byteapps.com`) with mocked APIs, decoder embed/signature integration |
 | Offline build | `tools/build-offline.py` + CSP/`__OFFLINE_BUILD__` checks |
 | Regtest E2E + connect + Coldcard sim | Bitcoin Core (sha256-verified download), byte-for-byte comparison with its transactions, `server.py --regtest` / `--connect`, bitcoin-cli Coldcard simulation |
 | Coldcard firmware simulator (Mk4 + Q) | `cc-regtest` + `cc-mixed`: Coldcard's own firmware, built from the commit in `ci/coldcard-firmware.pin`, signs Dustpan's PSBTs on regtest |

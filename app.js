@@ -37,12 +37,18 @@
       stopQrScanner();
       stopFetchQrScanner();
       outputVsizes.clear();
+      endRemovalUndo();
     }
     // The Create that is running, or null. One left behind by a reset does not
     // block the new page: see updateCreateButton().
     let creating = null;  // { session, progress }
     // The same for a Combine that waits for its button to be painted.
     let combining = null;
+    // The coins "Remove the smallest coins" took off the page while Undo is offered,
+    // or null: see removeSmallestCoins(). Their keys stay in wifByRow until it ends.
+    let removal = null;  // { rows, before, totals }
+    let removeOffer = 0;       // the number on that button, 0 while there is none
+    let removalSwappedAt = 0;  // when it and Undo last took each other's place
     // What holds the Broadcast button back, see updateBroadcastButton().
     let finalShown = { from: 0 };  // when it may first be used; Infinity: not yet
     let destinationShown = null;   // the label that last said where it sends to
@@ -1452,6 +1458,7 @@
       const net = getSelectedNetwork();
 
       if (!address) { statusEl.textContent = 'Enter an address or extended public key.'; return; }
+      endRemovalUndo(true);
 
       // Dispatch: xpub scan vs WIF vs single-address fetch
       if (isExtendedKey(address)) { return openHdImport(address); }
@@ -2281,10 +2288,11 @@
       });
       if (clearBtn) {
         clearBtn.addEventListener('click', () => {
+          endRemovalUndo(true);
           clearRowWif(row);
           input.value = '';
           syncWifUi(row);
-          updateStepLayout();
+          inputRowsChanged();
         });
       }
       input.addEventListener('input', () => {
@@ -2403,6 +2411,7 @@
       button.textContent = (running && running.progress) ||
         (allUtxosHaveWif() ? 'Create, Sign & Finalize' : 'Create PSBT');
       showBusyNote('createBusy', running && running.signing);
+      updateRemoveButton();
     }
 
     function updateCombineButton() {
@@ -2411,6 +2420,7 @@
       button.disabled = !!running;
       button.textContent = running ? running.progress : 'Combine & Finalize';
       showBusyNote('combineBusy', running && running.signing);
+      updateRemoveButton();
     }
 
     // For a short label: a backend other than mempool.space is this computer or
@@ -2574,6 +2584,7 @@
 
 
     function addInput(_, txid = '', vout = '', value = '', scriptPubKey = '') {
+      endRemovalUndo();
       const div = document.createElement('div');
       div.setAttribute('data-utxo', '');
       div.style.marginBottom = '1rem';
@@ -2633,11 +2644,11 @@
 
       // delete button handler
       div.querySelector('.remove').addEventListener('click', () => {
+        endRemovalUndo();
         clearRowWif(div);
         div.remove();
         removeOrphanedSourceLabels();
-        updateOutputPercentages();  // tip preset + wipe value follow the inputs
-        updateStepLayout();
+        inputRowsChanged();
       });
 
       // HW wallet info toggle
@@ -2701,6 +2712,12 @@
 
 
 
+    // After rows were removed or put back.
+    function inputRowsChanged() {
+      updateOutputPercentages();  // tip preset + wipe value follow the inputs
+      updateStepLayout();
+    }
+
     function removeOrphanedSourceLabels() {
       const container = document.getElementById('utxoContainer');
       container.querySelectorAll('.utxo-source-label').forEach(label => {
@@ -2724,6 +2741,7 @@
     }
 
     function addFetchedInput(txid, vout, value, scriptPubKey, address, hwInfo = null, wif = null) {
+      endRemovalUndo();
       const div = document.createElement('div');
       div.setAttribute('data-utxo', '');
       div.className = 'utxo-fetched';
@@ -2831,11 +2849,11 @@
       document.getElementById('utxoContainer').appendChild(div);
 
       div.querySelector('.remove').addEventListener('click', () => {
+        endRemovalUndo();
         clearRowWif(div);
         div.remove();
         removeOrphanedSourceLabels();
-        updateOutputPercentages();  // tip preset + wipe value follow the inputs
-        updateStepLayout();
+        inputRowsChanged();
       });
 
       const toggle = div.querySelector('.hw-toggle');
@@ -3107,7 +3125,7 @@
       const [, dustLimit, inputVsize] = known || OTHER_SCRIPT;
       // Bitcoin Core's rule for a witness script the table lacks.
       if (!known && isWitnessScript(scriptHex)) return { dustLimit: 3 * (scriptHex.length / 2 + 76), inputVsize };
-      return { dustLimit, inputVsize };
+      return { dustLimit, inputVsize, known: !!known };
     }
 
     // 8 bytes of amount, 1 of script length, then the script. 31 (P2WPKH) while
@@ -3125,29 +3143,40 @@
       return outputVsizes.get(key);
     }
 
-    // Size in vB of each coin on the page as an input, by script type, with the
+    // The coins on the page, for sizing and for choosing the smallest. `usable`: value,
+    // txid, output index and script are all there and valid.
+    function coinsOnPage() {
+      return Array.from(document.querySelectorAll('#utxoContainer [data-utxo]')).map(row => {
+        const [txid, vout, value, script] = Array.from(row.querySelectorAll('input'), input => input.value.trim());
+        return {
+          row, script, value: +value || 0, longKey: getRowWif(row).length === 51,
+          usable: /^[0-9a-f]{64}$/i.test(txid) && /^\d+$/.test(vout) && +vout <= 0xffffffff &&
+            /^\d+$/.test(value) && +value <= 21e14 && (isWitnessScript(script) || scriptSizes(script).known),
+        };
+      });
+    }
+
+    // Size in vB of each of these coins as an input, by script type, with the
     // longest signature.
-    function coinVsizes() {
-      const rows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
-      const scripts = rows.map(row => row.querySelectorAll('input')[3].value.trim());
+    function coinVsizes(coins = coinsOnPage()) {
       const isLegacy = script => /^76a914/i.test(script);
-      const mixed = !scripts.every(isLegacy);
-      return rows.map((row, i) => {
-        if (!scripts[i]) return 68;
-        const { inputVsize } = scriptSizes(scripts[i]);
-        if (!isLegacy(scripts[i])) return inputVsize;
+      const mixed = !coins.every(({ script }) => isLegacy(script));
+      return coins.map(({ script, longKey }) => {
+        if (!script) return 68;
+        const { inputVsize } = scriptSizes(script);
+        if (!isLegacy(script)) return inputVsize;
         // Next to a SegWit input, a P2PKH input carries an empty witness: 1/4 vB.
         // An uncompressed key (its WIF has 51 characters, not 52) is 32 bytes longer.
-        return inputVsize + (mixed ? 0.25 : 0) + (getRowWif(row).length === 51 ? 32 : 0);
+        return inputVsize + (mixed ? 0.25 : 0) + (longKey ? 32 : 0);
       });
     }
 
     // Size in vB of the transaction the form describes. The page's fee, Wipe and
     // Create's questions all use this one number.
-    function estimateVsize(coins = coinVsizes()) {
+    function estimateVsize(coins = coinVsizes(), tips = getTipOutputCount()) {
       const addresses = Array.from(document.querySelectorAll('#outputContainer [data-output] .output-address'))
         .map(input => input.value.trim());
-      const nOut = Math.max(1, addresses.length) + getTipOutputCount();
+      const nOut = Math.max(1, addresses.length) + tips;
       let vsize = 10.5 + 31 * (nOut - addresses.length);  // the tip is P2WPKH
       // Above 252, a count of inputs or outputs takes 3 bytes instead of 1.
       vsize += (coins.length > 252 ? 2 : 0) + (nOut > 252 ? 2 : 0);
@@ -3169,6 +3198,132 @@
       for (let excess = vsize - MAX_RELAY_VSIZE; excess > 0 && remove < smallest.length; remove++) excess -= smallest[remove];
       return { coins, vsize, remove, outputsAlone: remove >= smallest.length };
     }
+
+    // Which coins to remove so that the rest can be sent: the smallest amounts first,
+    // of equal amounts the one that takes more room, then the upper one, and as few of
+    // them as that order allows. Incomplete rows are left alone and only counted.
+    // { rows: null } when that is not enough, or would leave no complete coin.
+    function smallestCoinsToRemove() {
+      const coins = coinsOnPage();
+      const sizes = coinVsizes(coins);
+      const order = [...coins.keys()].filter(i => coins[i].usable)
+        .sort((a, b) => coins[a].value - coins[b].value || sizes[b] - sizes[a] || a - b);
+      const presetTip = document.querySelector('.tip-preset.active');
+      // The one size estimate, for the page without the first `count` of them. Fewer
+      // coins can also mean a smaller percentage tip, below dust and so left out.
+      const fits = count => {
+        const gone = new Set(order.slice(0, count));
+        const left = coins.filter((_, i) => !gone.has(i));
+        const tips = presetTip ? (presetTipSats(presetTip, left.reduce((s, c) => s + c.value, 0)) ? 1 : 0) : undefined;
+        return estimateVsize(coinVsizes(left), tips) <= MAX_RELAY_VSIZE;
+      };
+      const incomplete = coins.length - order.length;
+      let low = 1, high = order.length - 1;
+      if (high < 1 || !fits(high)) return { rows: null, incomplete };
+      // Removing one more never makes the transaction larger.
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (fits(middle)) high = middle; else low = middle + 1;
+      }
+      const chosen = order.slice(0, low).map(i => coins[i]);
+      return { rows: chosen.map(c => c.row), sats: chosen.reduce((s, c) => s + c.value, 0), incomplete };
+    }
+
+    function removeLabel(count) {
+      return count === 1 ? 'Remove the smallest coin' : `Remove the ${count.toLocaleString('en-US')} smallest coins`;
+    }
+
+    // It and Undo keep their places while Create or Combine runs, so that nothing moves
+    // under the pointer. Undo does the same when its offer has ended and the note stays.
+    function updateRemoveButton() {
+      const button = document.getElementById('removeSmallest');
+      button.style.display = removeOffer ? '' : 'none';
+      button.style.visibility = workRunning() ? 'hidden' : '';
+      if (removeOffer) button.textContent = removeLabel(removeOffer);
+      document.getElementById('undoRemove').style.visibility = removal && !workRunning() ? '' : 'hidden';
+    }
+    function workRunning() {
+      return [creating, combining].some(work => work && work.session === pageSession);
+    }
+
+    // The fee section must not move away from under the pointer when rows above it go or
+    // come back. Not every browser takes care of that itself.
+    function withFeeSectionInPlace(change) {
+      const top = () => document.getElementById('feeRateGroup').getBoundingClientRect().top;
+      const before = top();
+      change();
+      window.scrollBy({ top: top() - before, behavior: 'instant' });
+      removalSwappedAt = performance.now();
+    }
+    // Remove and Undo take each other's place: the second click of a double-click is
+    // not meant for the new one. A click made while the page was busy comes late, so
+    // what counts is when it was made.
+    function meantForTheOther(event) {
+      return event.timeStamp > 0 && event.timeStamp < removalSwappedAt + 500;
+    }
+
+    function removeSmallestCoins() {
+      if (workRunning()) return;
+      const { rows, sats } = smallestCoinsToRemove();
+      // Never another number than the button said.
+      if (!rows || rows.length !== removeOffer) return updateFeeCalc();
+      const body = document.getElementById('feeRateBody');
+      const height = body.offsetHeight;
+      withFeeSectionInPlace(() => {
+        endRemovalUndo();
+        const before = [...document.getElementById('utxoContainer').children];
+        const totals = before.filter(el => el.matches('.utxo-source-label'))
+          .map(label => label.querySelector('span')).map(span => [span, span.textContent]);
+        removal = { rows, before, totals };  // first: from here on it answers for their keys
+        rows.forEach(row => row.remove());
+        removeOrphanedSourceLabels();
+        const one = rows.length === 1;
+        document.getElementById('removedNote').textContent =
+          `Removed ${rows.length.toLocaleString('en-US')} coin${one ? '' : 's'} worth ${sats.toLocaleString('en-US')} sats. ` +
+          (one ? 'It is untouched: add it again to sweep it' : 'They are untouched: add them again to sweep them') + ' in a second transaction.';
+        body.style.minHeight = `${height}px`;  // what follows does not rise to where the button was
+        inputRowsChanged();
+        document.getElementById('undoRemove').focus({ preventScroll: true });
+      });
+    }
+
+    // Puts back the very same elements: their fields, open or closed parts and keys
+    // never left them. Any other change of the rows has ended the offer before.
+    function undoRemoval() {
+      if (!removal || workRunning()) return;
+      const { before, totals } = removal;
+      removal = null;  // the keys belong to rows on the page again
+      withFeeSectionInPlace(() => {
+        const container = document.getElementById('utxoContainer');
+        for (let i = before.length - 1; i >= 0; i--) {
+          if (!before[i].isConnected) container.insertBefore(before[i], before[i + 1] || null);
+        }
+        totals.forEach(([span, text]) => { span.textContent = text; });
+        endRemovalUndo();
+        inputRowsChanged();
+        document.getElementById('removeSmallest').focus({ preventScroll: true });
+      });
+    }
+
+    // Ends the Undo offer and drops the keys of the removed coins. Every change of the
+    // input rows calls it, and so do a fetch, a Create that builds something, Combine, a
+    // confirmed broadcast, Reset and a network change. Outputs, tip and fee rate do not:
+    // Undo works them out again. keepNote: no row came or went and nothing that can spend
+    // the removed coins was finished or sent, so what the note says stays true.
+    function endRemovalUndo(keepNote = false) {
+      const rows = removal ? removal.rows : [];
+      removal = null;
+      rows.forEach(clearRowWif);  // all keys before anything that touches a field
+      for (const row of rows) {
+        const field = row.querySelector('.wif-key');
+        if (field) field.value = '';  // text that was not accepted as a key
+      }
+      document.getElementById('undoRemove').style.visibility = 'hidden';
+      if (keepNote) return;
+      document.getElementById('removedNote').textContent = '';
+      document.getElementById('feeRateBody').style.minHeight = '';
+    }
+
     function tooLargeProblem() {
       const over = overRelaySize();
       if (!over) return null;
@@ -3176,6 +3331,7 @@
       const n = x => x.toLocaleString('en-US');
       const size = `The transaction would be about ${n(vsize)} vB. Nodes do not relay more than ${n(MAX_RELAY_VSIZE)} vB.`;
       if (outputsAlone) return `Pay some of the outputs in a second transaction. The outputs alone are too many.\n\n${size}`;
+      if (removeOffer) return `Too large for one transaction. Open Fee Rate and use "${removeLabel(removeOffer)}", or remove coins yourself, and sweep those in a second transaction.\n\n${size}`;
       return `Remove about ${n(remove)} of the ${n(coins.length)} coins, and sweep those in a second transaction.\n\n${size}`;
     }
 
@@ -3282,15 +3438,18 @@
       return questions;
     }
 
+    // 0 below the dust limit: such a tip would keep the whole transaction from relaying.
+    function presetTipSats(button, totalIn) {
+      const tipSats = Math.floor(totalIn * parseFloat(button.dataset.pct) / 100);
+      return tipSats >= TIP_DUST_LIMIT ? tipSats : 0;
+    }
+
     function recalcTipIfPreset() {
       const activeBtn = document.querySelector('.tip-preset.active');
       if (!activeBtn) return;
-      const pct = parseFloat(activeBtn.dataset.pct);
       const totalIn = Array.from(document.querySelectorAll('[data-utxo]'))
         .reduce((s, r) => s + (+r.querySelectorAll('input')[2].value || 0), 0);
-      const tipSats = Math.floor(totalIn * pct / 100);
-      // A tip below the dust limit would keep the whole transaction from relaying.
-      document.getElementById('tipSats').value = tipSats >= TIP_DUST_LIMIT ? tipSats : '';
+      document.getElementById('tipSats').value = presetTipSats(activeBtn, totalIn) || '';
       updateTipSummary();
     }
 
@@ -4906,6 +5065,7 @@
         document.getElementById('feeCalc').textContent = `Transaction fee: ${fee.toLocaleString('en-US')} sats`;
 
         kept = true;
+        endRemovalUndo(true);  // not earlier: a Create that is refused leaves the offer
         lastPsbt = psbt;
         freezeIntentFromPsbt(psbt);
         createdForm = formState(utxos, outputs, lt);
@@ -5076,6 +5236,7 @@
     // Combine & Finalize: read from accumulator
     document.getElementById('combinePsbt').onclick = async () => {
       if (combining && combining.session === pageSession) return;
+      endRemovalUndo();  // the note too: the uploaded PSBT can spend the removed coins
       const rows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
       const keys = rows.filter(row => !!getRowWif(row)).length;
       if (!psbtAccumulator.length || !keys || rows.length <= BUSY_LABEL_COINS) return combineAndFinalize();
@@ -5287,7 +5448,8 @@
       // may then belong to the new transaction, even if this one is still shown.
       const session = pageSession;
       const sentHex = finalTxHex, sentIntent = intentSnapshot;
-      const sentRows = document.querySelectorAll('#utxoContainer [data-utxo]');
+      // With the coins that Undo can still put back: they may be in this transaction.
+      const sentRows = [...document.querySelectorAll('#utxoContainer [data-utxo]'), ...(removal ? removal.rows : [])];
       const stillShown = () => pageSession === session && finalTxHex === sentHex && !creating && !combining &&
         (intentSnapshot === sentIntent || !intentSnapshot);  // null: this one was already reported sent
       const sentTxid = bitcoin.Transaction.fromHex(sentHex).getId();
@@ -5404,6 +5566,7 @@
           if (spent) return tellLate(`was not accepted: ${spent}\n\nThe node said (HTTP ${status}): ${said}`);
           if (!ok) return tellLate(`was REJECTED (HTTP ${status}):\n\n${said}`);
           confirmed = true;
+          pageWork(() => { if (pageSession === session) endRemovalUndo(); });
           // A new PSBT leaves this one on the Broadcast card, as if unsent.
           pageWork(() => {
             if (pageSession === session && finalTxHex === sentHex) {
@@ -5443,6 +5606,7 @@
         // All keys before anything that only updates the page.
         confirmed = true;
         sentRows.forEach(clearRowWif);
+        pageWork(() => endRemovalUndo());
         clearIntent();
         sentRows.forEach(row => pageWork(() => syncWifUi(row)));
         pageWork(updateCreateButton);
@@ -5927,7 +6091,7 @@
       };
       const showSummary = (el, text) => {
         el.textContent = text;
-        if (tooLarge) el.append(' ', warning('span', '⚠ too large to send'));
+        if (tooLarge) el.append(' ', warning('span', `⚠ too large to send${removeOffer ? ': open\u00a0to\u00a0fix' : ''}`));
       };
       if (totalIn > 0 && feeRateSat > 0) {
         const vsize = estimateVsize();
@@ -5946,11 +6110,26 @@
 
       const feeCalc = document.getElementById('feeCalc');
       feeCalc.textContent = feeText;
+      removeOffer = 0;
       if (tooLarge) {
         const { vsize, outputsAlone } = overRelaySize();
-        feeCalc.append(warning('div', `⚠ Too large to send: about ${sats(vsize)} vB, the limit is ` +
-          `${sats(MAX_RELAY_VSIZE)} vB. Remove some ${outputsAlone ? 'outputs' : 'coins'}.`));
+        let text = `⚠ Too large to send: about ${sats(vsize)} vB, the limit is ` +
+          `${sats(MAX_RELAY_VSIZE)} vB. Remove some ${outputsAlone ? 'outputs' : 'coins'}.`;
+        let about = '';
+        if (!outputsAlone) {
+          const { rows, sats: held, incomplete } = smallestCoinsToRemove();
+          if (rows) {
+            removeOffer = rows.length;
+            about = document.createElement('div');
+            about.className = 'smallest-coins';
+            about.textContent = removeOffer === 1 ? `The coin with the lowest amount holds ${sats(held)} sats.`
+              : `The ${sats(removeOffer)} coins with the lowest amounts hold ${sats(held)} sats together.`;
+          }
+          else if (incomplete) text += ` ${sats(incomplete)} incomplete coin${incomplete === 1 ? '' : 's'}: complete or remove ${incomplete === 1 ? 'it' : 'them'} first.`;
+        }
+        feeCalc.append(warning('div', text), about);
       }
+      updateRemoveButton();
       feeCalc.style.display = feeText ? '' : 'none';
 
       // Update collapsed summary: "~110 sats • Slow (1 sat/vB) | 0.02%"
@@ -5988,7 +6167,9 @@
     const feeCalc = document.getElementById('feeCalc');
 
     document.getElementById('utxoContainer')
-        .addEventListener('input', () => { updateOutputPercentages(); });
+        .addEventListener('input', () => { endRemovalUndo(true); updateOutputPercentages(); });
+    document.getElementById('removeSmallest').addEventListener('click', (e) => { if (!meantForTheOther(e)) removeSmallestCoins(); });
+    document.getElementById('undoRemove').addEventListener('click', (e) => { if (!meantForTheOther(e)) undoRemoval(); });
     // Address types differ in size, so the Wipe amount follows the address too.
     // (The amount fields have their own listener.)
     document.getElementById('outputContainer').addEventListener('input', (e) => {
