@@ -177,7 +177,7 @@ jobs:
         run: python3 tests/run_all.py --only comparison,e2e,connect,cc-sim --require
 
   coldcard:
-    name: Coldcard firmware simulator (Mk4 + Q)
+    name: Coldcard firmware simulator (Mk4 + Q) + Passport Prime's signer
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -196,10 +196,15 @@ jobs:
         with:
           path: .coldcard-sim
           key: coldcard-sim-${{ runner.os }}-24.04-${{ hashFiles('ci/coldcard-firmware.pin', 'ci/build-coldcard-sim.sh') }}
+      - name: Restore Passport Prime's signer
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .prime-signer
+          key: prime-signer-${{ runner.os }}-24.04-${{ hashFiles('tests/prime-signer/**', 'ci/build-prime-signer.sh') }}
       # The same script sets up a Claude cloud session, so every pull request tests it.
-      - name: Install everything the suites need; build the simulator unless it was restored
+      - name: Install everything the suites need; build the simulator and the signer unless restored
         run: ci/cloud-setup.sh --simulator
-      - name: Real firmware signs Dustpan's PSBTs
+      - name: Coldcard's firmware and Prime's signing code sign Dustpan's PSBTs
         run: python3 tests/run_all.py --only cc-regtest,cc-mixed --require
       - name: Show the logs of a failed run
         if: failure()

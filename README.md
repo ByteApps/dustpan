@@ -252,8 +252,10 @@ python3 tests/test_coldcard_simulation.py
 # Uses the Coldcard firmware's headless simulator; COLDCARD_PHYSICAL=1 for a real MK4
 python3 tests/_test_coldcard_regtest.py
 
-# Mixed-source sweeps -- simulated MK4 and Q1, requires the simulator + bitcoind + Playwright (~3 min)
+# Mixed-source sweeps -- simulated MK4 and Q1, requires the simulator + bitcoind + Playwright (~4 min)
 # Coldcard BIP84/BIP49/BIP86, a Bitcoin Core wallet and WIFs in one sweep, through the real page
+# Passport Prime (BIP49/BIP84/BIP86) signs too, with Foundation's own signing code but not the whole
+# device; build it once with: ci/build-prime-signer.sh .prime-signer  (without it, those scenarios are skipped)
 python3 tests/_test_coldcard_mixed_sources.py
 
 # Coldcard testnet4 tests -- 26 tests, requires ckcc + embit (simulator or real MK4)
@@ -322,6 +324,7 @@ unset DUSTPAN_WIF
 - [embit](https://github.com/diybitcoin/embit): `pip install embit` (for `tools/sign-psbt.py` and Coldcard tests)
 - [ckcc-protocol](https://github.com/Coldcard/ckcc-protocol): `pip install ckcc-protocol` (for real Coldcard MK4 tests only)
 - Bitcoin Core v28.1 or newer (for regtest E2E tests only)
+- Rust 1.92 or newer and a C compiler (only to build Passport Prime's signer, `ci/build-prime-signer.sh`)
 
 ## Continuous Integration
 
@@ -335,7 +338,7 @@ Every pull request and push to `main` runs GitHub Actions (`.github/workflows/ci
 | Playwright (4 jobs side by side: unit + pages, and the parts of the security suite) | Browser unit suite, security hardening, domain-root static hosting (`dustpan.byteapps.com`) with mocked APIs, decoder embed/signature integration |
 | Offline build | `tools/build-offline.py` + CSP/`__OFFLINE_BUILD__` checks |
 | Regtest E2E + connect + Coldcard sim | Bitcoin Core (sha256-verified download), byte-for-byte comparison with its transactions, `server.py --regtest` / `--connect`, bitcoin-cli Coldcard simulation |
-| Coldcard firmware simulator (Mk4 + Q) | `cc-regtest` + `cc-mixed`: Coldcard's own firmware, built from the commit in `ci/coldcard-firmware.pin`, signs Dustpan's PSBTs on regtest |
+| Coldcard firmware simulator (Mk4 + Q) + Passport Prime's signer | `cc-regtest` + `cc-mixed`: Coldcard's own firmware, built from the commit in `ci/coldcard-firmware.pin`, and Passport Prime's signing code (`tests/prime-signer`: checks and signatures, no screen, QR or files) sign Dustpan's PSBTs on regtest |
 
 The merge gate job is named exactly **`All checks passed`**. It fails if any required job failed, was cancelled, or was skipped. No path filters; fork PRs get a read-only `GITHUB_TOKEN` and no secrets.
 

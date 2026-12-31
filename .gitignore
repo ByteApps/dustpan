@@ -146,6 +146,8 @@ dist
 
 # Test scratch
 .coldcard-sim/
+.prime-signer
+tests/prime-signer/target/
 tests/__pycache__/
 tests/_tmp_cc/
 tests/_logs/

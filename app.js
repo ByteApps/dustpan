@@ -3972,12 +3972,11 @@
     // opaque "Can not finalize input #N" or a rejected broadcast.
     function checkPsbtFinalizedInputs(psbt) {
       const bad = [];
+      const prevouts = prevoutScripts(psbt);  // the page's rows too: a signer may drop the UTXO data
       psbt.data.inputs.forEach((inp, i) => {
-        const prevout = nonWitnessPrevout(psbt, i) || inp.witnessUtxo;
-        const spk = prevout ? Buffer.from(prevout.script).toString('hex') : '';
-        if (!isWitnessProgramScript(spk)) return;
+        const txid = Buffer.from(psbt.txInputs[i].hash).reverse().toString('hex');
+        if (!isWitnessProgramScript(prevouts.get(`${txid}:${psbt.txInputs[i].index}`))) return;
         if (inp.finalScriptSig && inp.finalScriptSig.length > 0) {
-          const txid = Buffer.from(psbt.txInputs[i].hash).reverse().toString('hex');
           bad.push(`Input #${i + 1} (${txid}:${psbt.txInputs[i].index})`);
         }
       });
@@ -4223,6 +4222,118 @@
         const prev = bitcoin.Transaction.fromBuffer(Buffer.from(nonWitnessUtxo));
         return Buffer.compare(Buffer.from(prev.getHash()), Buffer.from(txIn.hash)) === 0 ? prev.outs[txIn.index] || null : null;
       } catch (e) { return null; }
+    }
+
+    // ---------------- Inputs that a signer has finalized ----------------
+    // Some signers return finished inputs: Passport Prime all of its own, SeedSigner
+    // its Taproot inputs, and those without any UTXO data. This page did not build
+    // them, so each one must hold exactly the parts its kind of output needs, and a
+    // signature that is valid for this very transaction.
+    function isInputFinalized(input) {
+      return !!(input.finalScriptSig || input.finalScriptWitness);
+    }
+
+    // ECDSA signature (DER and sighash byte) -> the 64 bytes that ecc.verify() takes, or null.
+    function compactSignature(sig) {
+      if (!isStrictDerSignature(sig)) return null;
+      const lenR = sig[3], out = Buffer.alloc(64);
+      for (const [end, at, len] of [[32, 4, lenR], [64, 6 + lenR, sig[5 + lenR]]]) {
+        const n = Buffer.from(sig.slice(sig[at] === 0 ? at + 1 : at, at + len));  // DER puts a 0 before a high bit
+        if (n.length > 32) return null;
+        n.copy(out, end - n.length);
+      }
+      return out;
+    }
+
+    // What is wrong with finalized input i, or null. prevouts: { script, value } or
+    // null per input. Judges the sighash type and refuses a high S itself.
+    function finalizedInputProblem(psbt, tx, i, prevouts) {
+      const inp = psbt.data.inputs[i];
+      const MISSING = 'was finished by the signer, but its amount and address are not known here. ' +
+        'Upload the unsigned PSBT that you gave to the signer as well';
+      const SHAPE = 'was finished by the signer, but not in the way its address needs';
+      const INVALID = 'was finished by the signer with a signature that is not valid for this transaction. ' +
+        'It may belong to another transaction, or the amount may be wrong';
+      if (!prevouts[i]) return MISSING;
+      const script = Buffer.from(prevouts[i].script), spk = script.toString('hex');
+      const scriptSig = Buffer.from(inp.finalScriptSig || []);
+      const witness = inp.finalScriptWitness ? parseWitnessStack(inp.finalScriptWitness) : [];
+      const ecdsa = (sig, pubkey, hashFor) => {
+        const problem = ecdsaSigProblem(sig);
+        if (problem) return problem;
+        const rs = compactSignature(sig);
+        // Strict: nodes do not relay a high S.
+        return rs && ecc.verify(hashFor(0x01), pubkey, rs, true) ? null : INVALID;
+      };
+      const isHash = (pubkey, hash) => Buffer.from(bitcoin.crypto.hash160(pubkey)).toString('hex') === hash;
+
+      if (isTaprootScript(spk)) {
+        if (scriptSig.length || witness.length !== 1) return SHAPE;  // key path only
+        if (prevouts.includes(null)) return MISSING.replace('its amount and address are', 'the amount and address of every input are');
+        const sig = witness[0];
+        const problem = schnorrSigProblem(sig);
+        if (problem) return problem;
+        const hash = tx.hashForWitnessV1(i, prevouts.map(o => o.script), prevouts.map(o => BigInt(o.value)), sig.length === 65 ? sig[64] : 0);
+        return ecc.verifySchnorr(hash, script.subarray(2), sig.slice(0, 64)) ? null : INVALID;
+      }
+      if (/^76a914[0-9a-f]{40}88ac$/.test(spk)) {
+        const parts = parseScript(scriptSig) || [];
+        if (witness.length || parts.length !== 2 || !parts[0].data || !parts[1].data) return SHAPE;
+        const [sig, pubkey] = parts.map(o => o.data);
+        if (!isHash(pubkey, spk.slice(6, 46))) return SHAPE;
+        return ecdsa(sig, pubkey, type => tx.hashForSignature(i, script, type));
+      }
+      let program = script;
+      if (isP2shScript(spk)) {
+        program = scriptSig.subarray(1);  // nested SegWit: one push, of the P2WPKH program
+        if (scriptSig[0] !== 22 || !isHash(program, spk.slice(4, 44))) program = null;
+      } else if (scriptSig.length) return SHAPE;
+      if (!program || program.length !== 22 || program[0] !== 0 || program[1] !== 20) {
+        return 'was finished by the signer, and this page can check that only for a single key: legacy (P2PKH), ' +
+          'nested SegWit, native SegWit and Taproot. Upload a copy in which this input is signed but not finalized';
+      }
+      if (witness.length !== 2 || witness[1].length !== 33 || !isHash(witness[1], program.toString('hex', 2))) return SHAPE;
+      const code = bitcoin.payments.p2pkh({ hash: program.subarray(2) }).output;
+      return ecdsa(witness[0], witness[1], type => tx.hashForWitnessV0(i, code, BigInt(prevouts[i].value), type));
+    }
+
+    // Checks every finalized input, before a key on this page is used. A missing
+    // amount and script are filled in from the page's row, because Taproot signatures
+    // and the fee limit of extractTransaction() need them. Returns an error or null.
+    function checkFinalizedInputs(psbt) {
+      const inputs = psbt.data.inputs;
+      if (!inputs.some(isInputFinalized)) return null;
+      const rows = new Map(gatherInputs().map(u => [`${u.txid}:${u.vout}`, u]));
+      const outpoints = psbt.txInputs.map(txIn => `${Buffer.from(txIn.hash).reverse().toString('hex')}:${txIn.index}`);
+      const problems = [];
+      inputs.forEach((inp, i) => {
+        if (!isInputFinalized(inp) || inp.witnessUtxo || inp.nonWitnessUtxo) return;
+        const row = rows.get(outpoints[i]), raw = rawTxCache.get(outpoints[i].split(':')[0]);
+        const spk = row ? row.scriptPubKey.toLowerCase() : '';
+        if (row && row.value >= 0 && (isWitnessProgramScript(spk) || isP2shScript(spk))) {
+          psbt.updateInput(i, { witnessUtxo: { script: hexToBytes(spk), value: BigInt(row.value) } });
+        } else if (raw) psbt.updateInput(i, { nonWitnessUtxo: Buffer.from(raw, 'hex') });
+      });
+      const prevouts = inputs.map((inp, i) => nonWitnessPrevout(psbt, i) || inp.witnessUtxo || null);
+      const tx = bitcoin.Transaction.fromBuffer(psbt.data.getTransaction());
+      inputs.forEach((inp, i) => {
+        if (!isInputFinalized(inp)) return;
+        let problem;
+        try { problem = finalizedInputProblem(psbt, tx, i, prevouts); }
+        catch (e) { problem = `was finished by the signer, but could not be checked (${e.message || e})`; }
+        if (problem) problems.push(`Input #${i + 1} (${outpoints[i]}) ${problem}.`);
+      });
+      return problems.length ? `${problems.join('\n')}\n\nNothing was signed here.` : null;
+    }
+
+    // Finalizes what is not final yet. An input that arrived final can still hold the
+    // partial signature or key origin of another copy: BIP 174 drops those.
+    function finalizeRemainingInputs(psbt) {
+      psbt.data.inputs.forEach((inp, i) => {
+        if (!isInputFinalized(inp)) return void countingFromOne(() => psbt.finalizeInput(i));
+        const keep = ['witnessUtxo', 'nonWitnessUtxo', 'finalScriptSig', 'finalScriptWitness', 'unknownKeyVals'];
+        Object.keys(inp).filter(key => !keep.includes(key)).forEach(key => delete inp[key]);
+      });
     }
 
     // Prevout script hex per outpoint: a PSBT's own UTXO data, overridden by
@@ -5583,7 +5694,7 @@
         for (let i = 1; i < psbtArray.length; i++) {
           combined.combine(psbtArray[i]);
         }
-        const combinedErr = checkPsbtSighashes(combined) || checkPrevoutsAgree(combined);
+        const combinedErr = checkPsbtFinalizedInputs(combined) || checkPsbtSighashes(combined) || checkPrevoutsAgree(combined);
         if (combinedErr) throw new Error(combinedErr);
 
         // H4: verify the combined PSBT against Create intent BEFORE any WIF
@@ -5592,6 +5703,8 @@
           const intentCheck = assertMatchesIntent(combined);
           if (!intentCheck.ok) throw new Error(intentCheck.error);
         }
+        const finalizedErr = checkFinalizedInputs(combined);
+        if (finalizedErr) throw new Error(finalizedErr);
         // Ask now, before any key on this page signs it. The second question is for one
         // that was not built here.
         const outs = outsFromPsbtOrTx(combined);
@@ -5670,7 +5783,7 @@
 
         const preErr = checkPsbtFinalizedInputs(combined);
         if (preErr) throw new Error(preErr);
-        countingFromOne(() => combined.finalizeAllInputs());
+        finalizeRemainingInputs(combined);
         const extractedHex = combined.extractTransaction().toHex();
         const postErr = checkFinalTx(extractedHex, combined);
         if (postErr) throw new Error(postErr);
@@ -6603,7 +6716,7 @@
         outputOriginFields, knownOriginFor, setHdFingerprint, clearHdOrigins, gatherInputs, outpointsOnPage,
         // Sighash policy
         sighashName, isStrictDerSignature, checkPsbtSighashes, checkFinalTxSighashes, checkFinalTx,
-        checkPrevoutsAgree, foreignPsbtTotals,
+        checkPrevoutsAgree, foreignPsbtTotals, finalizedInputProblem,
         // Form changed after Create
         formChangedSinceCreate, formChangedQuestion,
         get createdForm() { return createdForm; },

@@ -1,0 +1,24 @@
+# Passport Prime's checking and signing code as a small program, for the tests only.
+# See src/main.rs; built by ci/build-prime-signer.sh.
+[package]
+name = "prime-signer"
+version = "0.1.0"
+edition = "2024"
+# The oldest version this was built with, not a proven minimum.
+rust-version = "1.92"
+publish = false
+
+[dependencies]
+# The commit that KeyOS (Prime's operating system) uses. ngwallet has no licence file:
+# it is downloaded and built, never copied into this repository.
+ngwallet = { git = "https://github.com/Foundation-Devices/ngwallet", rev = "6b25a551280d430a7070055ebc6124e6965ccb7b", features = ["sha2"] }
+# The commit that ngwallet uses.
+bdk_wallet = { git = "https://github.com/Foundation-Devices/bdk_wallet", rev = "d6ac65fa180f526de21f9c1333572b6e7c10171d", features = ["keys-bip39"] }
+serde_json = "1"
+
+[profile.release]
+strip = true
+opt-level = 1
+
+# On its own, whatever is in the folders above.
+[workspace]

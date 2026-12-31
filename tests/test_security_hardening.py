@@ -233,6 +233,8 @@ def signing_sections(browser, base):
 
     def create():
         click("#createPsbt")
+        # Until the click has been dealt with; a busy computer needs longer.
+        page.wait_for_function("() => !document.getElementById('createPsbt').disabled", timeout=20000)
 
     def to_broadcast():
         page.click("#nextToSign")
@@ -1920,6 +1922,329 @@ def signing_sections(browser, base):
                       f"(estimate {got and got[2]}), {paid:.4f} sat/vB = {paid / rate:.4f} of the rate")
                 test(f"{name} to {dest} at {rate} sat/vB: pays the rate, at most 5% more",
                      bool(got) and rate <= paid <= rate * 1.05 and not dialogs, f"{got} {dialogs}")
+
+    # ----------------------------------------------------------
+    section("Signing Q. Inputs that a signer returned already finalized")
+    # ----------------------------------------------------------
+    # Passport Prime finalizes all of its own inputs and keeps their UTXO data ("prime");
+    # SeedSigner returns a Taproot input with nothing but its final witness ("bare").
+    page.evaluate(r"""() => {
+      const F = window._fn, B = window._Buffer, btc = window._bitcoin, ecc = window._ecc;
+      const hex = b => B.from(b).toString('hex');
+      T.finish = (psbt, i, how) => {
+        psbt.finalizeInput(i);
+        // A new object: bitcoinjs makes nonWitnessUtxo a property that cannot be deleted.
+        if (how === 'bare') {
+          psbt.data.inputs[i] = Object.fromEntries(Object.entries(psbt.data.inputs[i]).filter(([f]) => f.startsWith('final')));
+        }
+        return psbt;
+      };
+      // One upload: the created PSBT, with inputs `which` signed (and finished) by their own keys.
+      T.copy = (which = [], how = 'prime', flag) => {
+        const p = T.created();
+        which.forEach(i => T.sign(p, i, KS[i], flag === undefined ? (KS[i].type === 'p2tr' ? 0 : 1) : flag));
+        if (how !== 'partial') which.forEach(i => T.finish(p, i, how));
+        return p;
+      };
+      // Another transaction with the same coins, finished in the same way.
+      T.otherTx = (i) => {
+        const p = new btc.Psbt({ network: F.getSelectedNetwork() }), mine = T.created();
+        mine.txInputs.forEach((t, n) => p.addInput({ hash: t.hash, index: t.index, sequence: t.sequence, ...mine.data.inputs[n] }));
+        p.addOutput({ address: T.key('p2wpkh').address, value: 50000n });
+        return T.finish(T.sign(p, i, KS[i], KS[i].type === 'p2tr' ? 0 : 1), i, 'prime').data.inputs[i];
+      };
+      T.stack = (...items) => B.concat([B.from([items.length]), ...items.map(b => B.concat([B.from([b.length]), B.from(b)]))]);
+      T.push = (b) => B.concat([B.from([b.length]), B.from(b)]);
+      // Changes the signature in finalized input i.
+      T.mapSig = (psbt, i, change) => {
+        const inp = psbt.data.inputs[i], ss = inp.finalScriptSig, w = inp.finalScriptWitness;
+        if (w) inp.finalScriptWitness = B.concat([B.from([w[0]]), T.push(change(w.slice(2, 2 + w[1]))), B.from(w.slice(2 + w[1]))]);
+        else inp.finalScriptSig = B.concat([T.push(change(ss.slice(1, 1 + ss[0]))), B.from(ss.slice(1 + ss[0]))]);
+        return psbt;
+      };
+      // The other S of an ECDSA signature: just as valid, but nodes do not relay it.
+      T.highS = (sig) => {
+        const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+        const lenR = sig[3], int = B.from((N - BigInt('0x' + hex(sig.slice(6 + lenR, -1)))).toString(16).padStart(66, '0'), 'hex');
+        const s = int[1] & 0x80 ? int : int.slice(1);  // above half of N: 32 bytes, after a 0 if the first is 0x80 or more
+        const body = B.concat([B.from(sig.slice(2, 4 + lenR)), B.from([2, s.length]), s]);
+        return B.concat([B.from([0x30, body.length]), body, B.from(sig.slice(-1))]);
+      };
+      T.explicitDefault = (sig) => B.concat([B.from(sig), B.from([0])]);
+      // finalizedInputProblem() alone, without the checks that Combine makes before it.
+      T.problem = (psbt, i) => F.finalizedInputProblem(psbt, btc.Transaction.fromBuffer(psbt.data.getTransaction()), i,
+        KS.map(k => ({ script: k.pay.output, value: 100000n })));
+      // The keys whose signature in the final transaction is NOT valid, computed here from
+      // the coins the test made; also anything but the exact parts of a standard spend.
+      T.invalid = (raw) => {
+        const tx = btc.Transaction.fromHex(raw), bad = [];
+        const scripts = KS.map(k => k.pay.output), values = KS.map(() => 100000n);
+        const same = (a, b) => B.compare(B.from(a), B.from(b)) === 0;
+        KS.forEach((k, i) => {
+          const at = tx.ins[i], wit = at.witness;
+          let ok = B.from(at.hash).reverse().toString('hex') === k.txid;
+          if (k.type === 'p2tr') {
+            ok = ok && !at.script.length && wit.length === 1 && (wit[0].length === 64 || (wit[0].length === 65 && wit[0][64] === 1)) &&
+              ecc.verifySchnorr(tx.hashForWitnessV1(i, scripts, values, wit[0].length === 65 ? 1 : 0), k.pay.output.slice(2), wit[0].slice(0, 64));
+          } else {
+            const cut = at.script[0];  // P2PKH: one push of the signature, one of the key
+            const parts = k.type === 'p2pkh' ? [at.script.slice(1, 1 + cut), at.script.slice(2 + cut)] : wit;
+            const der = hex(parts[0]), r = der.substr(8, 2 * parts[0][3]), s = der.slice(12 + r.length, -2);
+            const rs = B.from([r, s].map(n => BigInt('0x' + n).toString(16).padStart(64, '0')).join(''), 'hex');
+            const code = btc.payments.p2pkh({ pubkey: k.pubkey }).output;
+            const hash = k.type === 'p2pkh' ? tx.hashForSignature(i, code, 1) : tx.hashForWitnessV0(i, code, 100000n, 1);
+            const scriptSig = k.type === 'p2sh-p2wpkh' ? T.push(k.redeem) : [];
+            ok = ok && parts.length === 2 && same(parts[1], k.pubkey) && parts[0][parts[0].length - 1] === 1 &&
+              (k.type === 'p2pkh' ? !wit.length && at.script.length === 35 + cut && at.script[1 + cut] === 33 : same(at.script, scriptSig)) &&
+              ecc.verify(hash, k.pubkey, rs, true);
+          }
+          if (!ok) bad.push(`${i}:${k.type}`);
+        });
+        return tx.ins.length === KS.length ? bad : ['input count'];
+      };
+    }""")
+
+    def build(*kinds):
+        """Create through the form. "!" after a kind: its WIF is on the page. Fee 10,000 sats."""
+        prevs = page.evaluate("(kinds) => { window.KS = kinds.map(k => Object.assign(T.key(k.replace('!', '')),"
+                              " { mine: k.endsWith('!') })); return KS.map(k => [k.txid, k.prev.toHex()]); }", list(kinds))
+        state["txs"].update(dict(prevs))
+        page.evaluate("() => T.form(KS.map(k => [k, k.mine]), KS.length * 100000 - 10000)")
+        create()
+        return not text() and page.evaluate("() => T.created().data.inputs.every(i => !window._fn.isInputSigned(i))")
+
+    def combine_uploads(*uploads):
+        """Uploads these copies in this order and presses Combine. Returns how often a WIF signed."""
+        page.evaluate(f"() => {{ const made = [{', '.join(uploads)}];"
+                      " window._fn.psbtAccumulator.length = 0; made.forEach(T.upload); T.countSigning(); }")
+        if page.is_visible("#nextToSign"):
+            to_broadcast()
+        else:
+            page.click(STEP2)
+        click("#combinePsbt")
+        return page.evaluate("() => { T.stopCounting(); return T.signCalls; }")
+
+    def valid():
+        return bool(final_hex()) and page.evaluate("(h) => T.invalid(h)", final_hex()) == [] and not dialogs
+
+    def why():
+        return f"{page.evaluate('(h) => h && T.invalid(h)', final_hex())} {dialogs}"
+
+    single = ("p2pkh", "p2sh-p2wpkh", "p2wpkh", "p2tr")
+    ORIGINAL = "T.copy()"
+    for kind in single:
+        for mine in ("p2wpkh!", "p2tr!"):
+            for how in ("prime", "bare"):
+                done = f"T.copy([0], '{how}')"
+                for name, uploads in (("alone", [done]), ("then the original", [done, ORIGINAL]),
+                                      ("after the original", [ORIGINAL, done])):
+                    ready = build(kind, mine)
+                    calls = combine_uploads(*uploads)
+                    test(f"{kind} finalized by the signer ({how}), {name}, {mine[:-1]} WIF signed here: valid transaction",
+                         ready and calls == 1 and valid(), f"{ready} {calls} {why()}")
+    sent = final_hex()
+    state["posts"].clear()
+    if sent:
+        click("#broadcastTx")
+    test("Broadcast sends such a transaction", bool(sent) and state["posts"] == [sent] and not dialogs, f"{dialogs}")
+
+    import itertools
+    copies = {"original": ORIGINAL, "finalized": "T.copy([0, 1, 2, 3])", "bare Taproot": "T.copy([3], 'bare')",
+              "Core": "T.copy([4, 5], 'partial')"}
+    for order in itertools.permutations(copies):
+        ready = build(*single, "p2wpkh", "p2tr", "p2sh-p2wpkh!", "p2tr!")
+        calls = combine_uploads(*(copies[c] for c in order))
+        test(f"eight inputs, {' + '.join(order)}: valid transaction", ready and calls == 2 and valid(), f"{calls} {why()}")
+
+    # A signer may drop everything but the signatures, on every input
+    trimmed = ("(() => { const p = T.copy([0, 1]); T.sign(p, 2, KS[2], 1); p.data.inputs = p.data.inputs.map(i =>"
+               " Object.fromEntries(Object.entries(i).filter(([f]) => /^final|Sig$/.test(f)))); return p; })()")
+    for name, uploads in (("then the original", [trimmed, ORIGINAL]), ("after the original", [ORIGINAL, trimmed])):
+        ready = build("p2tr", "p2pkh", "p2wpkh", "p2tr!", "p2sh-p2wpkh!")
+        calls = combine_uploads(*uploads)
+        test(f"an upload with nothing but signatures, {name}: valid transaction", ready and calls == 2 and valid(), f"{calls} {why()}")
+    ready = build("p2tr", "p2wpkh!")
+    calls = combine_uploads("T.copy([0], 'bare', 1)", ORIGINAL)
+    long_sig = page.evaluate("(h) => h && window._bitcoin.Transaction.fromHex(h).ins[0].witness[0].length", final_hex())
+    test("Taproot finalized with explicit SIGHASH_ALL (65 bytes): valid transaction",
+         ready and calls == 1 and long_sig == 65 and valid(), f"{calls} {long_sig} {why()}")
+
+    # The same input finished in one copy and only signed in another
+    for kind in single:
+        for order in (("T.copy([0])", "T.copy([0], 'partial')"), ("T.copy([0], 'partial')", "T.copy([0])")):
+            ready = build(kind, "p2wpkh!")
+            calls = combine_uploads(*order)
+            left = page.evaluate("() => window._fn.finalPsbt ? Object.keys(window._fn.finalPsbt.data.inputs[0]).filter("
+                                 "k => !/^(final|(nonW|w)itnessUtxo|unknown)/.test(k)) : null")
+            test(f"{kind}: {' and '.join(order)}: valid, no leftover fields",
+                 ready and calls == 1 and valid() and left == [], f"{calls} {left} {why()}")
+    ready = build("p2wpkh", "p2tr!")
+    calls = combine_uploads("T.copy([0, 1])")
+    test("a WIF input that arrives finalized is not signed again", ready and calls == 0 and valid(), f"{calls} {why()}")
+
+    def refuses(name, ready, uploads, *needles, calls_allowed=0):
+        calls = combine_uploads(*uploads)
+        test(name, ready and calls == calls_allowed and final_hex() is None and len(dialogs) == 1
+             and all(n in text() for n in needles), f"{ready} {calls} {final_hex()} {dialogs}")
+
+    for kind in single:
+        for flag, name in ((0x02, "SIGHASH_NONE (0x02)"), (0x03, "SIGHASH_SINGLE (0x03)"),
+                           (0x81, "SIGHASH_ALL|ANYONECANPAY (0x81)")):
+            for how in ("prime", "bare"):
+                ready = build(kind, "p2wpkh!")
+                refuses(f"{kind} finalized ({how}) with {name}: refused, no WIF used", ready,
+                        [ORIGINAL, f"T.copy([0], '{how}', {flag})"], "Input #1 (", name)
+
+    # Everything else in that upload is right, so only the signature itself gives it away.
+    swap = ("(() => {{ const p = T.copy([0, 1, 2, 3].filter(n => n !== {i})), o = T.otherTx({i}), n = {{}}; for (const f of ['finalScriptSig', 'finalScriptWitness'])"
+            " if (o[f]) n[f] = o[f]; p.updateInput({i}, n); return p; }})()")
+    for i, kind in enumerate(single):
+        ready = build(*single, "p2tr!")
+        refuses(f"{kind}: a final signature of another transaction is refused, no WIF used", ready,
+                [swap.format(i=i), ORIGINAL], f"Input #{i + 1} (", "not valid for this transaction", "Nothing was signed")
+
+        # Nothing but the final fields, and no other copy: amount and script come from the page
+        ready = build(*single, "p2tr!")
+        bare = swap.format(i=i).replace("p.updateInput", f"p.data.inputs[{i}] = {{}}; p.updateInput")
+        refuses(f"{kind}: the same without UTXO data, uploaded alone", ready, [bare],
+                f"Input #{i + 1} (", "not valid for this transaction", "Nothing was signed")
+
+    # The page has a wrong amount from the start (its server lied); the signer signs over the real one.
+    for kind in ("p2wpkh", "p2tr"):
+        for shown, right in ((100001, False), (100000, True)):
+            page.evaluate("([kind, shown]) => { window.KS = [T.key(kind), T.key('p2wpkh')]; T.form(KS.map((k, i) => [k, i === 1]), 180000,"
+                          " (k, wif) => window._fn.addFetchedInput(k.txid, 0, wif ? 100000 : shown, k.spk, k.address, null,"
+                          " wif ? k.kp.toWIF() : null)); }", [kind, shown])
+            create()
+            ready = not text() and page.evaluate("() => Number(T.created().data.inputs[0].witnessUtxo.value)") == shown
+            real = ("(() => { const p = T.created(); p.data.inputs[0].witnessUtxo = { script: KS[0].pay.output, value: 100000n };"
+                    " return T.finish(T.sign(p, 0, KS[0], KS[0].type === 'p2tr' ? 0 : 1), 0, 'bare'); })()")
+            if right:
+                calls = combine_uploads(real)
+                test(f"{kind} without UTXO data, right amount on the page: valid transaction", ready and calls == 1 and valid(),
+                     f"{ready} {calls} {why()}")
+            else:
+                refuses(f"{kind} without UTXO data, wrong amount on the page: refused, no WIF used", ready, [real],
+                        "Input #1 (", "not valid for this transaction", "Nothing was signed")
+
+    # Two finished versions of one input, one of them for another transaction: combine() keeps one.
+    for kind in single:
+        good, bad = "T.copy([0])", swap.format(i=0).replace("[0, 1, 2, 3]", "[]")
+        for name, uploads in (("valid one first", [good, bad]), ("valid one last", [bad, good])):
+            ready = build(kind, "p2wpkh!")
+            calls = combine_uploads(*uploads)
+            refused = final_hex() is None and calls == 0 and len(dialogs) == 1 and "not valid for this transaction" in text()
+            test(f"{kind} finalized twice, {name}: a valid transaction or a refusal", ready and (refused or (calls == 1 and valid())),
+                 f"{ready} {calls} {why()}")
+
+    # Signatures that are valid, but not in a form that is accepted
+    for how in ("prime", "bare"):
+        for kind in single[:3]:
+            ready = build(kind, "p2wpkh!")
+            refuses(f"{kind} finalized ({how}) with a high S: refused, no WIF used", ready,
+                    [f"T.mapSig(T.copy([0], '{how}'), 0, T.highS)"], "Input #1 (", "not valid for this transaction")
+        ready = build("p2tr", "p2wpkh!")
+        refuses(f"p2tr finalized ({how}) with 65 bytes ending in 0x00: refused, no WIF used", ready,
+                [f"T.mapSig(T.copy([0], '{how}'), 0, T.explicitDefault)"], "Input #1 (", "SIGHASH_DEFAULT (0x00, not valid here)")
+
+    # The same at the function itself: it must not rely on the checks before it.
+    # Taproot first: the library cannot sign SIGHASH_SINGLE without an output of the same number.
+    ready = build("p2tr", "p2pkh", "p2wpkh", "p2sh-p2wpkh")
+    alone = page.evaluate(r"""() => {
+      const F = window._fn, B = window._Buffer, btc = window._bitcoin, ecc = window._ecc, out = [];
+      const hex = b => B.from(b).toString('hex');
+      KS.forEach((k, i) => {
+        const add = (name, want, psbt) => out.push([`${k.type} ${name}`, want, T.problem(psbt, i)]);
+        add('as signed', null, T.copy([i]));
+        add('with SIGHASH_ALL', null, T.copy([i], 'prime', 1));
+        for (const [flag, name] of [[2, 'SIGHASH_NONE'], [3, 'SIGHASH_SINGLE'], [0x81, 'SIGHASH_ALL|ANYONECANPAY']]) {
+          add(`with ${name}`, name, T.copy([i], 'prime', flag));
+        }
+        if (k.type === 'p2tr') add('with 65 bytes ending in 0x00', 'SIGHASH_DEFAULT', T.mapSig(T.copy([i]), i, T.explicitDefault));
+        else add('with a high S', 'not valid for this', T.mapSig(T.copy([i]), i, T.highS));
+      });
+      // The high S itself is a good signature: only strict verification refuses it.
+      const p = T.mapSig(T.copy([2]), 2, T.highS), w = p.data.inputs[2].finalScriptWitness, sig = w.slice(2, 2 + w[1]);
+      const hash = btc.Transaction.fromBuffer(p.data.getTransaction()).hashForWitnessV0(2,
+        btc.payments.p2pkh({ pubkey: KS[2].pubkey }).output, 100000n, 1);
+      const lenR = sig[3], rs = B.from([sig.slice(4, 4 + lenR), sig.slice(6 + lenR, -1)]
+        .map(n => BigInt('0x' + hex(n)).toString(16).padStart(64, '0')).join(''), 'hex');
+      const good = [false, true].map(strict => ecc.verify(hash, KS[2].pubkey, rs, strict));
+      return { out, high: F.isStrictDerSignature(sig) && good[0] && !good[1] };
+    }""")
+    test("control: the high S signature is good but for its S", ready and alone["high"])
+    for name, want, got in alone["out"]:
+        test(f"finalizedInputProblem() alone, {name}: {'no problem' if want is None else 'refused'}",
+             got is None if want is None else want in (got or ""), got)
+
+    # Final fields that are empty or hold something else than the coin needs.
+    NOT_ITS_KIND = "does not match the kind of output it spends"
+    alter = ("(() => {{ const p = T.copy([0]), i = p.data.inputs[0], k = KS[0], B = window._Buffer;"
+             " const wit = i.finalScriptWitness, sig = i.finalScriptSig; {js}; return p; }})()")
+    for kind, name, js, said in (
+            ("p2wpkh", "zero-length witness", "i.finalScriptWitness = B.alloc(0)", "could not be checked (truncated witness)"),
+            ("p2wpkh", "witness without items", "i.finalScriptWitness = B.from([0])", NOT_ITS_KIND),
+            ("p2tr", "witness without items", "i.finalScriptWitness = B.from([0])", NOT_ITS_KIND),
+            ("p2wpkh", "only an empty scriptSig", "delete i.finalScriptWitness; i.finalScriptSig = B.alloc(0)", NOT_ITS_KIND),
+            ("p2wpkh", "scriptSig next to the witness", "i.finalScriptSig = T.push(k.pubkey)", "legacy (P2PKH-style) scriptSig"),
+            ("p2wpkh", "cut-off witness", "i.finalScriptWitness = wit.slice(0, -1)", "could not be checked"),
+            ("p2tr", "signature of 63 bytes", "i.finalScriptWitness = T.stack(wit.slice(2, 65))", "cannot be read"),
+            ("p2tr", "annex", "i.finalScriptWitness = T.stack(wit.slice(2), B.from([0x50, 1]))", "not in the way"),
+            ("p2tr", "changed signature", "i.finalScriptWitness = B.from(wit); i.finalScriptWitness[40] ^= 1", "not valid for this"),
+            ("p2sh-p2wpkh", "no witness", "delete i.finalScriptWitness", NOT_ITS_KIND),
+            ("p2sh-p2wpkh", "no scriptSig", "delete i.finalScriptSig", NOT_ITS_KIND),
+            ("p2sh-p2wpkh", "extra push in scriptSig", "i.finalScriptSig = B.concat([B.from([1, 7]), sig])", "single key"),
+            ("p2pkh", "witness as well", "i.finalScriptWitness = T.stack(B.from([1]))", "not in the way"),
+            ("p2pkh", "extra opcode in scriptSig", "i.finalScriptSig = B.concat([B.from([0x51]), sig])", "not in the way")):
+        ready = build(kind, "p2wpkh!")
+        refuses(f"{kind} finalized with a wrong part ({name}): refused, no WIF used", ready,
+                [alter.format(js=js)], "Input #1 (", said)
+
+    # The Coldcard Q defect: signature and key in scriptSig, no witness
+    coldcard = ("(() => { const p = T.copy([0]), i = p.data.inputs[0], w = i.finalScriptWitness; i.finalScriptSig = w.slice(1);"
+                " delete i.finalScriptWitness; /*DROP*/ return p; })()")
+    for name, uploads in (("with UTXO data", [coldcard]),
+                          ("without UTXO data", [coldcard.replace("/*DROP*/", "delete i.witnessUtxo;")]),
+                          ("without UTXO data, and the original", [coldcard.replace("/*DROP*/", "delete i.witnessUtxo;"), ORIGINAL])):
+        ready = build("p2wpkh", "p2wpkh!")
+        refuses(f"Coldcard legacy scriptSig {name}: still refused by name", ready, uploads, "Input #1 (", "Coldcard Q auto-finalize bug")
+
+    ready = build("p2wpkh", "p2wpkh!")
+    refuses("a finalized input with another amount in the PSBT is refused", ready,
+            [alter.format(js="i.witnessUtxo = { script: i.witnessUtxo.script, value: 99999n }"), ORIGINAL], "Input #1 (", "99,999 sats")
+
+    # Nobody signed one of the inputs: the message of bitcoinjs, counted from 1
+    for kind, said in (("p2wpkh", "Can not finalize input #2"), ("p2tr", "Can not finalize taproot input #2")):
+        ready = build("p2tr", kind, "p2wpkh!")
+        refuses(f"unsigned {kind} next to a finalized input: refused", ready, ["T.copy([0], 'bare')", ORIGINAL], said, calls_allowed=1)
+        ready = build(kind)
+        refuses(f"nothing signed at all ({kind}): refused", ready, [ORIGINAL], said.replace("#2", "#1"))
+
+    # No row and no original: neither the fee nor the signature can be checked
+    for kind in single:
+        ready = build(kind)
+        page.evaluate("() => { window.BARE = T.copy([0], 'bare'); window._fn.resetAll(); window._fn.rawTxCache.clear(); }")
+        refuses(f"{kind}: finalized input without any amount or script: refused", ready, ["BARE"],
+                "Input #1 (", "Upload the unsigned PSBT")
+
+    ready = build("p2tr", "p2wpkh!")
+    page.evaluate("() => { window.ONLY = T.copy([0], 'bare'); ONLY.data.inputs[1] = {}; }")
+    refuses("no UTXO data on a WIF input either, without the original: refused", ready, ["ONLY"],
+            "Input #1 (", "of every input", "Upload the unsigned PSBT")
+
+    # A script this page cannot verify: refused, as before
+    ready = page.evaluate("""() => {
+      const F = window._fn, btc = window._bitcoin, k = T.key('p2wpkh'), network = F.getSelectedNetwork();
+      F.resetAll();
+      const wsh = btc.payments.p2wsh({ redeem: btc.payments.p2pk({ pubkey: k.pubkey, network }), network });
+      const p = window.WSH = new btc.Psbt({ network });
+      p.addInput({ hash: k.txid, index: 0, witnessUtxo: { script: wsh.output, value: 100000n }, witnessScript: wsh.redeem.output });
+      p.addOutput({ address: k.address, value: 90000n });
+      p.signInput(0, k.kp).finalizeInput(0);
+      return !!p.data.inputs[0].finalScriptWitness;
+    }""")
+    refuses("P2WSH finalized by the signer: refused, with what to do", ready, ["WSH"], "Input #1 (", "signed but not finalized")
+    page.evaluate("() => window._fn.resetAll()")
 
     # ----------------------------------------------------------
     section("Signing N. A network event without a change cancels nothing")
