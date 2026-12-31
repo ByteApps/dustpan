@@ -648,6 +648,22 @@ physical device, via `tests/coldcard_sim.py`:
 - `COLDCARD_PHYSICAL=1` forces the real device (original behaviour, human approves).
 - The simulator's fixed test seed has xfp `0F056943`; the suites auto-detect it like a device.
 
+## Working Rules
+
+- **Keys and signing**: every change to such code, however small, is written by the `key-crypto-implementer` agent and
+  reviewed by `key-crypto-reviewer` before it merges. A must-fix is fixed and reviewed again. If the reviewer's model is
+  unavailable, the merge waits.
+- **Look and layout**: changes of more than a line or two are written by `design-implementer`. Every one, however small, is
+  reviewed by `design-reviewer` from screenshots at 360, 390, 820 and 1280 px.
+- **Before a push**: run the suites the change affects and read their result lines. A green count can hide an aborted run.
+- **Pull requests only**: `main` is the live site. Merge only when "All checks passed" is green on the head commit.
+- **Before a release**: also run `testnet4.yml` on `main`. Release files are signed on the owner's computer, never in the cloud.
+- **Never** put links to Claude sessions or artifacts in commits, pull requests or releases. Never print a key or a credential.
+- **Say what was measured**, and label a guess as a guess. Test in Chrome only; Firefox and Tor are out of scope.
+- **Keep tool output short**: long runs go to a file, then read the verdict lines.
+- **Cloud sessions** are set up by `ci/cloud-session.sh` when they start. In a thread of a claude.ai Project, or with several
+  repositories, that does not run: if `bitcoind` is missing, run `ci/cloud-setup.sh --simulator` first.
+
 ## Running Tests
 
 **Everything runs without the owner's Mac.** Every pull request runs 15 of the 18 suites; `testnet4.yml` runs the three
