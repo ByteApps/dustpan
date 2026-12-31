@@ -50,6 +50,7 @@ HEADED = "--headed" in sys.argv
 sys.path.insert(0, os.path.join(_PROJECT_ROOT, "server"))
 import server as server_module  # noqa: E402  (needs the sys.path insert above)
 
+from _dialogs import on_dialog
 from _suite_exit import finish as suite_finish, missing_prerequisite
 
 FUND_AMOUNT = "0.25"       # BTC
@@ -400,7 +401,7 @@ def run_tests(page, base_url, server_url, node):
         page.wait_for_timeout(100)
 
     # A key's coin, signed in the page and sent through the bridge.
-    page.on("dialog", lambda d: d.accept())
+    on_dialog(page, lambda d: d.accept())
     page.evaluate("() => window._fn.resetAll()")
     key = page.evaluate("""() => { const net = window._fn.getSelectedNetwork(), k = window._ECPair.makeRandom({ network: net });
       return [k.toWIF(), window._bitcoin.payments.p2wpkh({ pubkey: window._Buffer.from(k.publicKey), network: net }).address]; }""")

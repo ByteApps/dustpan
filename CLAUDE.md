@@ -204,11 +204,11 @@ Called on init and whenever UTXOs change (add/remove/fetch/WIF entry).
 
 **Combine handler**: After successful combine, reveals `#broadcastSection` within the same broadcast card.
 
-**Clickable steps**: Step circles have `cursor: pointer`. Clicking step 1 (Create) shows a `confirm()` warning about losing unsaved progress, then calls `resetAll()` to clear all page state. Clicking step 2 (Broadcast) navigates directly.
+**Clickable steps**: Step circles have `cursor: pointer`. Clicking step 1 (Create) asks (`ask()`) about losing unsaved progress, then calls `resetAll()` to clear all page state. Clicking step 2 (Broadcast) navigates directly.
 
 **`resetAll()`**: Clears all page state — removes UTXOs, resets outputs to one default row, clears fetch input/status, nullifies `lastPsbt`/`finalPsbt`/`finalTxHex`, clears PSBT accumulator, hides results, empties every hidden field and canvas that held a transaction (`#psbtHex`, `#wifSignedTxHex`, both QR codes), resets to step 1 / Create card.
 
-**Network switch warning**: When switching networks while UTXOs or PSBTs exist, a `confirm()` dialog warns about clearing all data. If accepted, calls `resetAll()`. If cancelled, reverts the dropdown to `previousNetwork`. The `previousNetwork` variable tracks the current network.
+**Network switch warning**: When switching networks while UTXOs or PSBTs exist, the page asks first. The dropdown shows the old network until the answer is yes; then `applyNetwork()` switches and calls `resetAll()`. `detectServer()` asks the same way (`askServerNetwork()`), and until the answer the page stays undecided, so no request goes out. The `previousNetwork` variable tracks the current network.
 
 **Download Transaction**: The broadcast card's download button offers the finalized raw transaction hex (`.txn` file) instead of the PSBT.
 
@@ -408,7 +408,7 @@ bitcoinjs-style tools).
   Values ≥ 500,000,000 are timestamps, enforced against the median time of the last 11 blocks
   (BIP 113), so a date takes effect roughly an hour after wall-clock.
 - `locktimeIsFuture(value)`: height above tip or timestamp after now. The summary shows
-  "⚠ future" and the create handler asks via `confirm()` — such a transaction is rejected as
+  "⚠ future" and the create handler asks — such a transaction is rejected as
   `non-final` by every node until then, so it must be held and broadcast later.
 - `createPsbtFromInputs(utxos, outputs, fee, changeAddress, locktime = 0)` calls
   `psbt.setLocktime()` when non-zero. Enforcement relies on inputs using sequence
@@ -469,7 +469,7 @@ origin is left out entirely.
   account), Create asks, and lists the coins of each kind apart, with their own reason and remedy (`uncheckedAmounts()`); a custom backend, `server.py` and the offline build go on without asking. Taproot
   covers all amounts.
 - **One question** (`prevTxQuestion()`): amounts not compared and legacy coins without their previous transaction (see
-  "Refusal") are the same fact for the user, so they share one `confirm()`.
+  "Refusal") are the same fact for the user, so they share one question.
 - **How**: 6 at a time, up to 3 retries after 1, 2 and 4 s; a 429 holds back all of them, for `Retry-After` when
   the browser can read it (30 s at most). 404 and undecodable answers are not retried. Six failures in a row end
   the lookups. A bump of `pageSession` aborts them (`endPageSession()`). The lookup after a fetch of legacy or
@@ -518,8 +518,30 @@ origin is left out entirely.
   A preset's rate is no exception: one is applied at load without a click, and the backend can be wrong.
   The 200 is for a backend that is wrong in every tier. The question names the fastest rate when known.
   The question about a fee over 25% comes only when no other fee question does.
-- `confirmIfFormChanged()`: if the form was edited after Create, Combine, Broadcast, Download and
+- **Never use `confirm()` or `alert()`**: `tell(text)` and `ask(text, yes, no)` show the page's own `<dialog>` (text only,
+  never HTML). They do not stop the page. Dialogs wait their turn. Buttons name the act ("Sign anyway" / "Go back"). Escape, the
+  back gesture and the end of the page session (`endPageSession()`) mean no; messages survive a reset. The safe button has the
+  focus. No button answers before the dialog was visible for 700 ms (`lookFirst()`, `madeTooEarly()`, as for Broadcast), and
+  closing one holds the Broadcast button back again.
+- **A question is a wait.** Take `pageState()` when the form is read, ask with `askAll()`, and after the last wait check with
+  `stopIfChanged()`: coins, keys, outputs, tip, fee, lock time, network, backend, PSBTs, final transaction, `pageSession`. Then act
+  at once, only with the values that were read before the question. If something changed, nothing happens and the page says so, naming the
+  server or the network when it was that. A new chain
+  tip is no change while the lock time follows it. Whether the page may be cleared depends only on what would be lost (`pageState('clear')`).
+  A new field that a question can be about must be added to `pageState()`.
+- **Background work must not spoil a question for no reason.** The first answer of the page's own server, the sentence about its silence, and
+  rates that arrive for a preset are no change for a transaction that exists already; another backend, or none any more, is. For Create
+  (`pageState('create')`) the fee rate, a rate that has become unusual and an arriving previous transaction count. Combine compares the previous
+  transactions again after its question.
+- While a question is open (`asking`), Create, Combine, Broadcast, Remove, Undo and a network change do nothing. The late question about the
+  server's network waits its turn; until it is answered `serverKnown` stays false, so no lookup goes out.
+- Tests answer with `on_dialog(page, handler)` from `tests/_dialogs.py`, never with `page.on("dialog")`. A native dialog, one that cannot be
+  answered or one that shows a private key fails the suite. `window.__DIALOG_WAIT_MS__` shortens the 700 ms, in test mode only.
+- `formChangedQuestion()`: if the form was edited after Create, Combine, Broadcast, Download and
   the final-transaction QR ask first and list the outputs of the real transaction.
+- A question that lists outputs ends with `actuallySends()`: how many and how much in all, then the list, amount first (no indents: lines wrap). It can be cut
+  off by the screen, so everything else the user needs, the fee included, comes before it and there is no closing question.
+- "Stay on …" names `previousNetwork`, the network that a no keeps, never what the dropdown shows.
 - Combine without a prior Create asks before any WIF signs, showing total in, total out and fee.
 - `checkPrevoutsAgree()` (Create and Combine, before signing): the page row, `witnessUtxo` and the
   previous transaction (in the PSBT, or in `rawTxCache`) must agree on each coin's amount and script,
@@ -532,13 +554,13 @@ origin is left out entirely.
   (`forgetSentTransaction()`), so it is neither offered again nor taken for the new one. A transaction that
   was rejected, or whose outcome is unknown, stays.
 - Messages count inputs from 1 ("Input #1"). bitcoinjs counts from 0: `countingFromOne()` corrects its errors.
-- Create does its network waits before it reads the form; everything after them is synchronous.
-- Above 50 coins the clicked button says "Signing 60 coins…" ("Creating…" for a PSBT); above 200 `signingLabel()` adds a rough time ("Signing 1,468 coins, about a minute…"). `afterPaint()` waits for that to show, 200 ms at most: in Create as the last wait before the form is read, in Combine (`combining`) before anything is read or asked. Never wait between a question and signing. Above 200 coins being signed, a line under the clicked button (`showBusyNote()`) says the page will not respond; it lies over what follows (`.busy-anchor`), and what it covers is hidden meanwhile (without a transition), so nothing moves.
+- Create does its network waits before it reads the form. After that only its questions wait, all of them before any key is used; without a question it is synchronous.
+- Above 50 coins the clicked button says "Signing 60 coins…" ("Creating…" for a PSBT); above 200 `signingLabel()` adds a rough time ("Signing 1,468 coins, about a minute…"). `afterPaint()` waits for that to show, 200 ms at most: in Create and Combine (`combining`) before anything is read, and again after a question, before `stopIfChanged()`. Never wait between that check and signing. Above 200 coins being signed, a line under the clicked button (`showBusyNote()`) says the page will not respond; it lies over what follows (`.busy-anchor`), and what it covers is hidden meanwhile (without a transition), so nothing moves.
 - **Broadcast is disabled until the final transaction has been on the screen for 700 ms**, however fast the work was: otherwise the second click of a double-click on Create, or one made during a freeze, sends it. Everything that puts a final transaction on the page calls `finalTransactionShown()`; `showCard('cardBroadcast')` does too, and so do the answer to a POST, a hidden tab that is shown again, and `updateStepLayout()` when it brings back a hidden `#broadcastSection` (only then: it runs on every change of the rows). `clickedTooEarly()` is the second line of defence. Tests click with Playwright, which waits for an enabled button; `element.click()` in the page does nothing on a disabled one.
-- **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms (which start again whenever `broadcastDestination()`, the label plus the base URL, changes: a Backend applied or removed, also in another tab (`storage` event), another network, an answer of this page's own server; the click handler compares it with `destinationShown` before anything else and again right before the POST, and sends nothing if it differs; the second time an empty `#broadcastResult` says so, unless the transaction may be out) and from `sends`, the transactions whose POST is not answered yet ("Broadcasting…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
+- **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms (which start again whenever `broadcastDestination()`, the label plus the base URL, changes: a Backend applied or removed, also in another tab (`storage` event), another network, an answer of this page's own server; the click handler compares it with `destinationShown` before anything else and sends nothing if it differs; a change during a question is found by `stopIfChanged()`, whose message is the only one) and from `sends`, the transactions whose POST is not answered yet ("Broadcasting…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
 - Broadcast shows the locally computed TXID. Another TXID from the node means "outcome unknown", and
   the keys stay. If the page was reset or another transaction was created or combined during the send, the
-  answer is told in an alert only and changes no key or intent. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).
+  answer is told in a dialog only and changes no key or intent. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).
 - **One transaction on the Broadcast card** (`dropFinalTransaction()`): a one-click Create clears an older
   combined one; a Create that fails after the PSBT was built removes an earlier unsent transaction together with
   its card; a sent one stays with its TXID until the next Create succeeds.
@@ -549,7 +571,7 @@ origin is left out entirely.
 ### Key-Origin Rule at Create (WIF or xfp + path + pubkey)
 Every input must have **either** its private key (a WIF) **or** complete key origin —
 fingerprint + full path + pubkey, which is what an xpub/zpub fetch supplies (`hasKeyOrigin()`,
-`inputsMissingKeyOrigin()`). Anything else is blocked with `alert(missingKeyOriginMessage())`,
+`inputsMissingKeyOrigin()`). Anything else is blocked with `tell(missingKeyOriginMessage())`,
 which lists each input and what is missing and points at the zpub route (Sparrow: Settings →
 Keystore → xPub; Coldcard: Advanced/Tools → Export Wallet → Export XPUB, press 2 for zpub). The
 field failure this prevents: rows with a fingerprint and account path but no pubkey got **no**
@@ -561,7 +583,7 @@ field failure this prevents: rows with a fingerprint and account path but no pub
 - **Address-fetched rows have no editable HW fields** — a correct key origin cannot be typed
   without the per-address pubkey. They show a `.hw-hint` ("fetch with the wallet's zpub").
   Xpub-scanned rows keep the pre-filled fields (+ ✔️); manual rows (`addInput`) keep editable
-  fields for the expert case, with the account-level-path `confirm()` (`looksLikeAccountPath()`).
+  fields for the expert case, with the account-level-path question (`looksLikeAccountPath()`).
 - **Software-signer override**: `#softwareSignerOverride` checkbox under Create — an explicit
   claim that a wallet matching by address (Bitcoin Core `walletprocesspsbt`, Sparrow/Electrum
   software keystore) will sign the key-less inputs. Off by default; **on by default in test mode**
@@ -600,7 +622,7 @@ broadcast.
 - **`server.py` gives `sendrawtransaction` its transaction by `-stdin`**: Linux allows 131,072 characters in one
   argument, and a large sweep has several times that. A body that is not hex is refused first.
 - An answer over 300 characters is shown by its two ends, because the reason can be last.
-- **An error while the answer is handled** ends in an alert with the TXID: outcome unknown, or "was broadcast"
+- **An error while the answer is handled** ends in a message with the TXID: outcome unknown, or "was broadcast"
   when the node had confirmed it. It drops no key.
 - After a confirmed send, no later answer for the same transaction replaces "Broadcasted TXID".
 
@@ -617,9 +639,9 @@ Each output row has a value (sats) field, a small read-only percentage label bel
 - **Fee rate required**: The fee rate field is collapsible with a chevron toggle and summary showing the current rate + estimated fee when collapsed.
 - **Wipe calculation**: `recalcWipeOutput()` subtracts tip sats from available balance when calculating wipe output value.
 - **Output rows must be complete** (`outputRowsProblem()`): Create refuses a row with an amount but no address, or an address but no amount, and a form with no destination at all. `gatherOutputs()` skips such rows, so without the check the money went to the miner or the tip became the only output.
-- **Input rows must be exact** (`inputRowsProblem()`): Create refuses a txid that is not exactly 64 hex characters (uppercase and surrounding spaces are fine) and an output index that is not a whole number from 0 to 4294967295. bitcoinjs ignores junk after the txid, so such a row would be signed without being compared with its previous transaction; `parseInt` reads index `1e5` as 1. The check runs before the network waits and again, decisively, after them. The message never repeats the typed text, which could be a key.
+- **Input rows must be exact** (`inputRowsProblem()`): Create refuses a txid that is not exactly 64 hex characters (uppercase and surrounding spaces are fine) and an output index that is not a whole number from 0 to 4294967295. bitcoinjs ignores junk after the txid, so such a row would be signed without being compared with its previous transaction; `parseInt` reads index `1e5` as 1. The check runs before the network waits and again, decisively, after them. The message never repeats the typed text, which could be a key; nor does the one about an invalid output address.
 - **Amounts Create refuses** (`outputRowsProblem()`): an output or tip amount that is not plain digits (`parseInt` reads `1e5` as 1), an output below the dust limit of its script type (`SCRIPT_SIZES`; Bitcoin Core's `3 * (script bytes + 76)` for a witness script not listed there), and a custom tip of 1–293 sats.
-- **Amounts Create asks about** (`costlyAmountQuestions()`, one `confirm()` each): an unusual fee rate (`isUnusualFeeRate()`, see "Confirmations and Running Lookups"); a miner fee above the estimate by more than `max(1000, min(estimate / 2, 10000))` sats (whatever the outputs do not claim goes to the miner); when neither of those asks, a fee above 25% of the inputs (a mistyped rate raises the estimate too, and Wipe always pays the estimate); a tip above 5% of the inputs. The estimate is the fee rate times `estimateVsize()`, the same number Wipe pays.
+- **Amounts Create asks about** (`costlyAmountQuestions()`, one question each): an unusual fee rate (`isUnusualFeeRate()`, see "Confirmations and Running Lookups"); a miner fee above the estimate by more than `max(1000, min(estimate / 2, 10000))` sats (whatever the outputs do not claim goes to the miner); when neither of those asks, a fee above 25% of the inputs (a mistyped rate raises the estimate too, and Wipe always pays the estimate); a tip above 5% of the inputs. The estimate is the fee rate times `estimateVsize()`, the same number Wipe pays.
 
 ### Tip Section
 Collapsible section below Fee Rate with preset buttons and per-network donation addresses.
@@ -738,7 +760,7 @@ python3 tests/run_all.py --testnet4  # + the two real-testnet4 Coldcard suites
 python3 tests/run_all.py --list      # show the plan / skip reasons
 python3 tests/run_all.py --only unit,e2e
 python3 tests/run_all.py --only security         # all its parts side by side
-python3 tests/run_all.py --only security-large   # one part: base, signing, large, clicks, backend
+python3 tests/run_all.py --only security-large   # one part: base, signing, large, clicks, backend, dialogs
 ```
 
 The security suite runs in parts (`PARTS` at the end of `test_security_hardening.py`, `SECURITY_PARTS` in `run_all.py`, the matrix in

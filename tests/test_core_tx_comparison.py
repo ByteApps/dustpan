@@ -49,6 +49,8 @@ import traceback
 
 from playwright.sync_api import sync_playwright
 
+from _dialogs import native_dialogs, on_dialog
+
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.dirname(_TEST_DIR)
 HEADED = "--headed" in sys.argv
@@ -350,7 +352,7 @@ def run_tests(page, base_url, wallet):
     # gets silently overwritten, so wait for detection first.
     page.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=20000)
     page.select_option("#network", "regtest")
-    page.on("dialog", lambda d: d.accept())
+    on_dialog(page, lambda d: d.accept())
 
     # --------------------------------------------------------
     section("1. Single input -> single output")
@@ -739,6 +741,8 @@ def main():
                     run_taproot_sweep(page, wallet)
             finally:
                 test("no uncaught page errors", not errors, "; ".join(errors))
+                if native_dialogs():
+                    test("no native or unanswered dialog", False, "; ".join(native_dialogs()))
                 browser.close()
     finally:
         httpd.shutdown()

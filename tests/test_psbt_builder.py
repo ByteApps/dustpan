@@ -27,6 +27,7 @@ import traceback
 
 from playwright.sync_api import sync_playwright
 
+from _dialogs import on_dialog
 from _suite_exit import finish as suite_finish
 from _txid import txid_of
 
@@ -163,7 +164,7 @@ def run_tests(page, base_url):
 
     # Global dialog handler — auto-accepts all dialogs, records messages
     _all_dialogs = []
-    page.on("dialog", lambda d: (_all_dialogs.append(d.message), d.accept()))
+    on_dialog(page, lambda d: (_all_dialogs.append(d.message), d.accept()))
 
     # ========================================================
     section("1. hexToBytes")
@@ -3349,7 +3350,7 @@ def run_tests(page, base_url):
     section("45d. Create refuses to lose money to the miner or the tip")
     page.evaluate("() => { window._fn.txRetryUnit = 1; }")  # no pauses between failed lookups
     W, NONE = None, ""  # amount None = the Wipe output, "" = left blank
-    GO_ON = "\n\nContinue anyway?"
+    GO_ON = "\n\nGo ahead anyway?"
     no_digits = "{}: the amount must be a whole number of sats, digits only.".format
     receives_nothing = ("Output #{} has an address but would receive nothing. "
                         "Enter an amount, lower the tip or fee rate, or remove the output.").format
@@ -3535,7 +3536,7 @@ def run_tests(page, base_url):
         def reply(d):
             said.append(d.message)
             d.dismiss() if len(said) - 1 in no else d.accept()
-        gp.on("dialog", reply)
+        on_dialog(gp, reply)
         gp.goto(page.url)
         gp.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
         gp.evaluate("() => { window._fn.txRetryUnit = 1; }")  # no pauses between failed lookups
@@ -3699,8 +3700,8 @@ def run_tests(page, base_url):
     said.clear()
     gp.click('.step[data-step="2"]')
     changed = ("The form changed after you clicked Create. Those changes are NOT in this transaction.\n\n"
-               "It will actually send:\n  #1: " + gp.input_value(".output-address") + " = 99780 sats (0.0009978 BTC)\n\n"
-               "To use the changed form, cancel and click Create again.\n\nContinue with the transaction above?")
+               "To use the changed form, go back and click Create again.\n\n"
+               "It will actually send 1 output, 99,780 sats:\n#1: 99,780 sats (0.0009978 BTC)\n" + gp.input_value(".output-address"))
     gp.click("#broadcastTx")
     gp.wait_for_timeout(300)
     test("create, second WIF Create declined: Broadcast names the first transaction, no sends nothing",
@@ -3779,7 +3780,7 @@ def run_tests(page, base_url):
     gp.route(own + "/**", hold_fees)
     gp.add_init_script("window.__TEST_MODE__ = true;")
     said = []
-    gp.on("dialog", lambda d: (said.append(d.message), d.accept()))
+    on_dialog(gp, lambda d: (said.append(d.message), d.accept()))
     gp.goto(page.url)
     gp.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
     gp.evaluate("() => { window._fn.txRetryUnit = 1; }")  # no pauses between failed lookups
@@ -4070,7 +4071,7 @@ def run_tests(page, base_url):
         route.fulfill(status=status, content_type="text/plain", body=body,
                       headers={"Access-Control-Allow-Origin": "*"})
     ui.route("https://mempool.space/api/tx", node)
-    ui.on("dialog", lambda d: d.accept())
+    on_dialog(ui, lambda d: d.accept())
     state = """() => ({ said: document.getElementById('broadcastResult').textContent,
       secondary: document.getElementById('broadcastTx').classList.contains('btn-secondary'),
       primary: document.getElementById('broadcastTx').classList.contains('btn-success'),
@@ -4336,6 +4337,11 @@ def run_tests(page, base_url):
     test("load + interaction: requests were actually recorded (sanity)",
          len(seen_requests) > 0, f"{seen_requests}")
 
+    # --- the page asks with its own dialog: confirm() and alert() only for a browser without it ---
+    with open(os.path.join(_PROJECT_ROOT, "app.js"), encoding="utf-8") as fh:
+        native = [line.strip() for line in fh if re.search(r"\b(confirm|alert|prompt)\((?!\))", line)]
+    test("app.js uses the browser's own dialogs in one line only", len(native) == 1 and "item.yes ? confirm(" in native[0], f"{native}")
+
     # --- 46b: static guard — no CDN <script src> or import statement left on disk ---
     script_src_re = re.compile(r'<script[^>]*\bsrc=["\']([^"\']+)["\']', re.IGNORECASE)
     import_target_re = re.compile(
@@ -4514,6 +4520,14 @@ def run_tests(page, base_url):
     offline_summary = offline_page.evaluate(
         "() => document.querySelector('#psbtPreview .tx-preview-summary').textContent")
     test("offline: preview summary shows counts", offline_summary == "1 input → 1 output", offline_summary)
+
+    # --- (f) the page's own questions work over file:// ---
+    offline_asked = []
+    on_dialog(offline_page, lambda d: (offline_asked.append((d.type, d.message)), d.dismiss()))
+    offline_page.fill("#feeRate", "1001")
+    offline_page.click("#createPsbt")
+    test("offline: a question is asked in the page, and no creates nothing", len(offline_asked) == 1 and offline_asked[0][0] == "confirm"
+         and offline_asked[0][1].startswith("The fee rate is 1001 sat/vB") and not offline_page.is_visible("#psbtResult"), f"{offline_asked}")
 
     # Nothing above -- Create, the srcdoc assignment, or the postMessage
     # round trip -- fired a single network request.

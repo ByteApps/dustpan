@@ -24,6 +24,7 @@ import traceback
 
 from playwright.sync_api import sync_playwright
 
+from _dialogs import on_dialog
 from _suite_exit import finish as suite_finish
 
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -549,7 +550,7 @@ def run_tests():
                     "e.source !== window.parent" in doc and "psbt-decoder:load" in doc,
                 )
                 off_dialogs = []
-                off.on("dialog", lambda d: (off_dialogs.append(d.message), d.accept()))
+                on_dialog(off, lambda d: (off_dialogs.append(d.message), d.accept()))
                 built = off.evaluate(
                     """() => {
                       const net = window._fn.getSelectedNetwork();

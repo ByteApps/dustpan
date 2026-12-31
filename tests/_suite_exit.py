@@ -3,6 +3,7 @@
 Every suite CI runs must:
   - exit non-zero on an uncaught exception / traceback path
   - exit non-zero when zero tests ran
+  - exit non-zero when a native dialog appeared (the page has its own, see _dialogs.py)
   - exit non-zero when a required prerequisite is missing (do not SKIP with 0)
 
 Call ``finish(pass_count, fail_count, failures=...)`` at the end of ``main``.
@@ -13,6 +14,8 @@ from __future__ import annotations
 
 import sys
 
+from _dialogs import native_dialogs
+
 
 def missing_prerequisite(message: str, code: int = 2) -> None:
     print(f"FAIL: prerequisite missing — {message}", file=sys.stderr)
@@ -20,6 +23,8 @@ def missing_prerequisite(message: str, code: int = 2) -> None:
 
 
 def finish(pass_count: int, fail_count: int, failures=None, label: str = "RESULTS") -> None:
+    failures = list(failures or []) + native_dialogs()
+    fail_count += len(native_dialogs())
     print(f"\n{'=' * 60}")
     print(f"  {label}: {pass_count} passed, {fail_count} failed")
     print(f"{'=' * 60}")

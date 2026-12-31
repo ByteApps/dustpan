@@ -40,6 +40,162 @@
         try { stop(); } catch (e) { console.error('Stopping a scanner failed:', e && e.name); }
       }
       outputVsizes.clear();
+      // An open question was about the old page: the answer is no. Messages stay. From the
+      // end, so that none of them is shown first.
+      [...dialogQueue].reverse().filter(item => item.yes).forEach(item => finishDialog(item, false));
+    }
+
+    // ---------------- Questions and messages ----------------
+    // The page's own confirm() and alert(). Unlike those they do not stop the page: lookups
+    // and timers go on, so a question is a wait like any other. After the last one, make
+    // sure with stopIfChanged() that nothing has changed, then act without another wait.
+    const pageDialog = document.getElementById('pageDialog');
+    const dialogYes = document.getElementById('dialogYes'), dialogNo = document.getElementById('dialogNo');
+    const dialogQueue = [];  // { text, yes, no, resolve, shown }; the first one is on the screen
+    let asking = 0;          // how many askAll() are running
+
+    // A message with one button. Nothing has to wait for it.
+    function tell(text) { return openDialog({ text, no: 'OK' }); }
+
+    // Resolves to true only after a click on the button named `yes`. Escape, the back
+    // gesture and the end of the page session mean no.
+    function ask(text, yes, no) { return openDialog({ text, yes, no }); }
+
+    function openDialog(item) {
+      if (!pageDialog.showModal) {  // a very old browser
+        return Promise.resolve(item.yes ? confirm(`${item.text}\n\nOK: ${item.yes}. Cancel: ${item.no}.`) : void alert(item.text));
+      }
+      return new Promise(resolve => {
+        dialogQueue.push({ ...item, resolve });
+        if (dialogQueue.length === 1) showDialog();
+      });
+    }
+
+    function showDialog() {
+      const { text, yes, no } = dialogQueue[0];
+      const box = document.getElementById('dialogText');
+      box.textContent = text;
+      dialogYes.hidden = !yes;
+      dialogYes.textContent = yes || '';
+      dialogNo.textContent = no;
+      pageDialog.showModal();
+      dialogNo.focus({ preventScroll: true });
+      pageDialog.scrollTop = box.scrollTop = 0;  // with very large text the dialog scrolls too
+      holdDialogButtons();
+    }
+
+    // Neither button answers before the dialog has been on the screen for a moment: see
+    // lookFirst(). The safe one keeps the focus, which a disabled button cannot have.
+    function holdDialogButtons() {
+      const item = dialogQueue[0];
+      const update = () => {
+        if (item !== dialogQueue[0]) return;
+        const held = performance.now() < item.shown.from;
+        dialogYes.disabled = held;
+        dialogNo.setAttribute('aria-disabled', held);
+      };
+      item.shown = lookFirst(update, (window.__TEST_MODE__ && window.__DIALOG_WAIT_MS__) || LOOK_FIRST_MS);
+      update();
+    }
+
+    function finishDialog(item, yes) {
+      const onScreen = item === dialogQueue[0];
+      dialogQueue.splice(dialogQueue.indexOf(item), 1);
+      if (onScreen) {
+        pageDialog.close();
+        document.getElementById('dialogText').textContent = '';
+        // The Broadcast button may be where the second click of a double-click lands.
+        if (finalTxHex) finalTransactionShown();
+        if (dialogQueue.length) showDialog();
+      }
+      item.resolve(yes);
+    }
+
+    function answerDialog(event, yes) {
+      if (dialogQueue.length && !madeTooEarly(event, dialogQueue[0].shown)) finishDialog(dialogQueue[0], yes);
+    }
+    dialogYes.addEventListener('click', (e) => answerDialog(e, true));
+    dialogNo.addEventListener('click', (e) => answerDialog(e, false));
+    // Escape and the back gesture. After a click this comes late, when the next one may be open.
+    pageDialog.addEventListener('close', () => {
+      if (!pageDialog.open && dialogQueue.length) finishDialog(dialogQueue[0], false);
+    });
+
+    // All that a question can be about, to compare before and after it. Keys and PSBTs are
+    // compared as they are and never become part of the text. Work in the background goes on
+    // meanwhile, so what a lookup changes counts only where the answer depends on it:
+    // `about` is 'clear' when only what would be lost matters, 'create' when the form becomes
+    // a transaction, and nothing for a transaction that exists already. A new chain tip is no
+    // change while the lock time follows it. The coins that Undo can put back are not on the
+    // page, so not in here: once back, they are new coins.
+    function pageState(about = '') {
+      recalcWipeOutput();  // as Create does before reading the outputs
+      const field = (id) => document.getElementById(id).value;
+      const inputs = gatherInputs();
+      const locktime = validateLocktime();
+      const line = document.getElementById('broadcastResult').textContent;
+      const create = about === 'create';
+      const preset = document.querySelector('.fee-preset.active');  // its rate comes with a lookup
+      const rate = create || !['', preset && preset.dataset.rate].includes(field('feeRate')) ? field('feeRate') : 'preset';
+      return {
+        about,
+        session: pageSession,
+        network: field('network'),
+        // null while it is not known where requests go: getMempoolBaseUrl() would throw.
+        backend: about === 'clear' || !backendDecided() ? null : getMempoolBaseUrl(),
+        unusualRate: create && isUnusualFeeRate(parseFloat(field('feeRate'))),
+        told: JSON.stringify([
+          field('network'), line === NO_SERVER_ANSWER_BROADCAST ? '' : line,  // that one comes and goes by itself
+          inputs.map(({ wif, ...coin }) => coin),
+        ].concat(about === 'clear' ? [] : [
+          Array.from(document.querySelectorAll('#outputContainer [data-output]'), row => {
+            const wipe = row.querySelector('.output-wipe').checked;  // its amount follows the fee rate
+            return [row.querySelector('.output-address').value, wipe && !create ? '' : row.querySelector('.output-value').value, wipe];
+          }),
+          field('tipSats'), field('tipAddress'), rate,
+          getLocktimeMode() === 'block' && locktimeAuto ? 'tip' : [locktime, locktimeIsFuture(locktime.value)],
+          document.getElementById('softwareSignerOverride').checked,
+        ], create ? [inputs.map(u => rawTxCache.has(u.txid))] : [])),
+        held: [...inputs.map(u => u.wif), ...psbtAccumulator, intentSnapshot, createdForm, lastPsbt, finalPsbt, finalTxHex],
+      };
+    }
+
+    function pageChanged(before) {
+      const now = pageState(before.about);
+      // Another place, or none any more. That it became known is no change: nothing that
+      // sends is asked about before that.
+      if (before.backend !== null && now.backend !== before.backend) return true;
+      if (now.unusualRate && !before.unusualRate) return true;  // Create would have asked about it
+      return now.session !== before.session || now.told !== before.told || now.held.length !== before.held.length ||
+        !now.held.every((part, i) => part === before.held[i]);
+    }
+
+    // True when the page is no longer as it was `before` a question, and then says so.
+    // `nothing` begins that sentence: what did not happen.
+    function stopIfChanged(before, nothing) {
+      if (!pageChanged(before)) return false;
+      const what = pageSession !== before.session ? 'the page was reset or the network changed'
+        : document.getElementById('network').value === before.network && before.backend !== null && currentBase() !== before.backend ? 'the server under Backend changed' : 'something on the page changed';
+      tell(`${nothing}: ${what} ` +
+        'while the question was open. Check the page, then try again.');
+      return true;
+    }
+
+    // Asks [text, yes, no] one after the other. Resolves to true when all were answered with
+    // yes, false when the user said no, null when the page changed (told here). While it
+    // runs, the page's other buttons do nothing, like the inert page behind the dialog.
+    async function askAll(questions, before, nothing) {
+      asking++;
+      try {
+        for (const [text, yes, no] of questions) {
+          const answer = await ask(text, yes, no);
+          if (!answer && pageSession === before.session) return false;
+          if (stopIfChanged(before, nothing)) return null;
+        }
+        return true;
+      } finally {
+        asking--;
+      }
     }
     // The Create that is running, or null. One left behind by a reset does not
     // block the new page: see updateCreateButton().
@@ -263,7 +419,7 @@
         if (pageSession !== session || (stream && scannerStream !== stream)) return;
         stopQrScanner();
         progress.textContent = '';
-        alert('Camera access denied or unavailable: ' + err.message);
+        tell('Camera access denied or unavailable: ' + err.message);
       }
     }
 
@@ -364,26 +520,29 @@
             if (scanErr) {
               stopQrScanner();
               document.getElementById('qrScanProgress').textContent = 'Scanned transaction rejected.';
-              alert('Scanned transaction rejected:\n\n' + scanErr);
+              tell('Scanned transaction rejected:\n\n' + scanErr);
               return;
             }
             stopQrScanner();
-            if (!acceptFinalTxHex(data.toLowerCase(), { fromScan: true })) {
-              document.getElementById('qrScanProgress').textContent = 'Scanned transaction rejected.';
-              return;
-            }
-            document.getElementById('qrScanProgress').textContent = 'Signed transaction scanned!';
-            renderFinalPreview();
-            document.getElementById('combinedResult').innerText = finalTxHex;
-            // Show broadcast section (already on the broadcast card)
-            document.getElementById('broadcastSection').style.display = '';
-            finalTransactionShown();
-            return;
+            return takeScannedTx(data.toLowerCase()).catch(() => {
+              document.getElementById('qrScanProgress').textContent = 'QR detected — not a PSBT';
+            });
           }
         }
       } catch (e) { /* not raw tx */ }
       // QR detected but not a PSBT
       document.getElementById('qrScanProgress').textContent = 'QR detected — not a PSBT';
+    }
+
+    async function takeScannedTx(hex) {
+      const accepted = await acceptFinalTxHex(hex, { fromScan: true });
+      document.getElementById('qrScanProgress').textContent = accepted ? 'Signed transaction scanned!' : 'Scanned transaction rejected.';
+      if (!accepted) return;
+      renderFinalPreview();
+      document.getElementById('combinedResult').innerText = finalTxHex;
+      // Show broadcast section (already on the broadcast card)
+      document.getElementById('broadcastSection').style.display = '';
+      finalTransactionShown();
     }
 
     function handleBBQrPart(data) {
@@ -583,7 +742,6 @@
       'Reloading may help too, but it empties this page.';
     const NO_SERVER_ANSWER_BROADCAST = "This page's own server did not answer, so nothing was sent. " +
       'Ask again, or download the transaction and broadcast it elsewhere.';
-    const NOTHING_SENT_CHANGED = 'Nothing was sent, because the server changed meanwhile: check the button, then click it again.';
     const USES_MEMPOOL_SPACE = 'This network uses mempool.space.';
     const undecidedError = (text) => Object.assign(new Error(text), { final: true, noServer: true });
 
@@ -672,33 +830,30 @@
       // treated as regtest, same as before.
       const mode = health ? health.mode || (health.regtest ? 'regtest' : 'static') : null;
       const chain = health ? health.chain || null : null;
-      serverMode = mode === 'regtest' || mode === 'connect';
+      const bridged = mode === 'regtest' || mode === 'connect';
+      const nodeNetwork = !bridged ? null : (mode === 'connect' && CONNECT_CHAIN_TO_NETWORK[chain]) || 'regtest';
+      const networkEl = document.getElementById('network');
+      const publicSite = !bridged && !late && !isLocalhost && !window.__TEST_MODE__;
+      const to = nodeNetwork || (late ? networkEl.value : isLocalhost ? 'testnet' : publicSite ? 'mainnet' : networkEl.value);
+
+      // Until the answer the rest of the page knows nothing of this server: no request goes
+      // out, neither for the network shown nor for the new one.
+      const { agreed, asked } = await askServerNetwork(to, late);
+      serverMode = bridged;
       serverConnectMode = mode === 'connect';
-      if (serverMode) serverNetwork = (serverConnectMode && CONNECT_CHAIN_TO_NETWORK[chain]) || 'regtest';
+      if (bridged) serverNetwork = nodeNetwork;
       serverKnown = true;
       serverLate = late;
-
-      const networkEl = document.getElementById('network');
-      const shown = networkEl.value;
-      if (serverNetwork) {
-        networkEl.value = serverNetwork;
-      } else if (late) {
-        // stays as it is
-      } else if (isLocalhost) {
-        networkEl.value = 'testnet';
-      } else if (!window.__TEST_MODE__) {
-        // GitHub Pages: hide regtest, select mainnet
-        const opt = document.querySelector('#network option[value="regtest"]');
-        if (opt) opt.remove();
-        networkEl.value = 'mainnet';
-      }
-      const detected = networkEl.value;
-      const same = late && detected === shown;  // no event: it would empty the Backend box
-      if (!same) networkEl.dispatchEvent(Object.assign(new Event('change'), { late }));
-      if (same || networkEl.value !== detected) {  // or the user declined the switch; nothing was loaded yet
+      if (agreed && !(late && networkEl.value === to)) {  // the same one again would empty the Backend box
+        applyNetwork(to, asked);
+      } else {  // or the user declined the switch; nothing was loaded yet
         updateBackendSummary();
         fetchFeeRates();
         fetchTipHeight();
+      }
+      if (publicSite) {
+        const opt = document.querySelector('#network option[value="regtest"]');
+        if (opt && !opt.selected) opt.remove();
       }
       updateBroadcastButton();
       networkDetected = true;
@@ -1068,7 +1223,7 @@
       const safer = window.__OFFLINE_BUILD__ ? 'create the PSBT with the online page'
         : !skipped.length ? 'try again in a moment'
         : legacy.length || failed.length ? `${fewer}, and try the others again in a moment` : fewer;
-      said.push(`Press Cancel and ${safer} (safer), or OK to continue anyway.` +
+      said.push(`Go back and ${safer} (safer), or go ahead anyway.` +
         (window.__OFFLINE_BUILD__ || usesMempoolSpace() ? '' : ' If it keeps failing, your node needs txindex=1.'));
       return said.join('\n\n');
     }
@@ -2459,7 +2614,7 @@
       const running = combining && combining.session === pageSession ? combining : null;
       const button = document.getElementById('combinePsbt');
       button.disabled = !!running;
-      button.textContent = running ? running.progress : 'Combine & Finalize';
+      button.textContent = (running && running.progress) || 'Combine & Finalize';
       showBusyNote('combineBusy', running && running.signing);
       updateRemoveButton();
     }
@@ -2502,17 +2657,26 @@
 
     // Call it where a final transaction is put on the page. Does not wait.
     function finalTransactionShown() {
-      const mine = finalShown = { from: Infinity };
+      finalShown = lookFirst(updateBroadcastButton);  // stays disabled if a newer one is shown by then
       updateBroadcastButton();
+    }
+
+    // For something put on the screen now: { from }, when it may first be used, Infinity
+    // until the time is over. Then `ready` is called.
+    function lookFirst(ready, wait = LOOK_FIRST_MS) {
+      const mine = { from: Infinity };
       afterPaint().then(() => setTimeout(() => {
         mine.from = performance.now();  // the real time: a busy page fires timers late
-        updateBroadcastButton();        // stays disabled if a newer one is shown by now
-      }, LOOK_FIRST_MS));
+        ready();
+      }, wait));
+      return mine;
     }
 
     // In a hidden tab the time runs out unseen, so it starts again when the tab is shown.
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && finalTxHex) finalTransactionShown();
+      if (document.hidden) return;
+      if (finalTxHex) finalTransactionShown();
+      if (dialogQueue.length) holdDialogButtons();
     });
 
     // The only place that sets the Broadcast button's text and whether it can be used.
@@ -2545,13 +2709,16 @@
     }
 
     // Behind the disabled button: an event can still be delivered late.
-    function clickedTooEarly(event) {
+    function clickedTooEarly(event) { return madeTooEarly(event, finalShown); }
+
+    // Whether a click came before what lookFirst() returned as `shown` could be used.
+    function madeTooEarly(event, shown) {
       const now = performance.now();
-      if (now < finalShown.from) return true;
+      if (now < shown.from) return true;
       // Queued clicks arrive at once when the page is free again. A minute later an
       // early time can only be a wrong clock, which must not block the button for good.
       const made = event ? event.timeStamp : 0;
-      return made > 0 && made < finalShown.from && now - finalShown.from < 60000;
+      return made > 0 && made < shown.from && now - shown.from < 60000;
     }
 
     function resetAll() {
@@ -3306,7 +3473,7 @@
     }
 
     function removeSmallestCoins() {
-      if (workRunning()) return;
+      if (workRunning() || asking) return;
       const { rows, sats } = smallestCoinsToRemove();
       // Never another number than the button said.
       if (!rows || rows.length !== removeOffer) return updateFeeCalc();
@@ -3336,7 +3503,7 @@
     // Puts back the very same elements: their fields, open or closed parts and keys
     // never left them. Any other change of the rows has ended the offer before.
     function undoRemoval() {
-      if (!removal || workRunning()) return;
+      if (!removal || workRunning() || asking) return;
       const { before, totals } = removal;
       removal = null;  // the keys belong to rows on the page again
       withInPlace('feeRateGroup', () => {
@@ -4344,7 +4511,11 @@
       // Attach bip32Derivation / tapBip32Derivation only when fingerprint,
       // path, and pubkey are all genuinely known (issue #2). Never invent them.
       let totalOutput = 0;
-      for (const o of outputs) {
+      for (const [i, o] of outputs.entries()) {
+        // bitcoinjs would repeat the text it cannot read, which could be a key.
+        try { bitcoin.address.toOutputScript(o.address, network); } catch {
+          throw new Error(`Output #${i + 1}: this is not an address of the selected network.`);
+        }
         const outData = {
           address: o.address,
           value:   BigInt(o.value),
@@ -4478,21 +4649,28 @@
       return now.locktime !== createdForm.locktime;
     }
 
-    // True to go on. outs: the outputs of the transaction actually being
-    // signed or sent, never the form's.
-    function confirmIfFormChanged(outs) {
-      if (!formChangedSinceCreate()) return true;
-      return confirm(
+    // The question to ask first, or null. outs: the outputs of the transaction
+    // actually being signed or sent, never the form's.
+    function formChangedQuestion(outs) {
+      if (!formChangedSinceCreate()) return null;
+      return (
         'The form changed after you clicked Create. Those changes are NOT in this transaction.\n\n' +
-        'It will actually send:\n' + formatIntentOuts(outs) + '\n\n' +
-        'To use the changed form, cancel and click Create again.\n\nContinue with the transaction above?');
+        'To use the changed form, go back and click Create again.\n\n' + actuallySends(outs));
+    }
+
+    // Ends a question. The list can be longer than the screen, so its size and sum come
+    // first, and nothing that the user needs comes after it.
+    function actuallySends(outs) {
+      const total = outs.reduce((sum, o) => sum + Number(o.value), 0).toLocaleString('en-US');
+      return `It will actually send ${outs.length === 1 ? `1 output, ${total} sats` : `${outs.length.toLocaleString('en-US')} outputs, ${total} sats in all`}:\n` +
+        formatIntentOuts(outs);
     }
 
     function formatIntentOuts(outs) {
       return outs.map((o, i) => {
         const btc = (o.value / 1e8).toFixed(8).replace(/\.?0+$/, '');
-        return `  #${i + 1}: ${o.address || o.scriptHex.slice(0, 20) + '…'} = ${o.value} sats (${btc} BTC)`;
-      }).join('\n');
+        return `#${i + 1}: ${Number(o.value).toLocaleString('en-US')} sats (${btc} BTC)\n${o.address || o.scriptHex.slice(0, 20) + '…'}`;
+      }).join('\n\n');
     }
 
     function formatIntentInputs(ins) {
@@ -4692,45 +4870,55 @@
         else totalIn += value;
       });
       const totalOut = psbt.txOutputs.reduce((s, o) => s + Number(o.value), 0);
+      const sats = (n) => n.toLocaleString('en-US');
       if (unknown.length) {
-        return `Total in: unknown (no amount for input ${unknown.join(', ')})\nTotal out: ${totalOut} sats\nFee: unknown`;
+        return `Total in: unknown (no amount for input ${unknown.join(', ')})\nTotal out: ${sats(totalOut)} sats\nFee: unknown`;
       }
-      return `Total in: ${totalIn} sats\nTotal out: ${totalOut} sats\n` +
-        (totalIn < totalOut ? 'Fee: unknown (the outputs exceed the inputs)' : `Fee: ${totalIn - totalOut} sats`) +
+      return `Total in: ${sats(totalIn)} sats\nTotal out: ${sats(totalOut)} sats\n` +
+        (totalIn < totalOut ? 'Fee: unknown (the outputs exceed the inputs)' : `Fee: ${sats(totalIn - totalOut)} sats`) +
         (claimed ? '\n(Some input amounts are only what the uploaded PSBT says.)' : '');
     }
 
     // totals: extra lines, given when nothing has been signed here yet.
-    function confirmForeignFinalTx(outs, totals = '') {
-      const msg =
-        `This ${totals ? '' : 'finalized '}transaction was not built in this session (or its outputs differ from what you created).\n\n` +
-        'Destinations and amounts:\n' + formatIntentOuts(outs) + '\n\n' +
-        (totals ? totals + '\n\n' : '') +
-        'Verify every address and amount carefully before continuing. Continue?';
-      return confirm(msg);
+    function foreignTxQuestion(outs, totals = '') {
+      return `This ${totals ? '' : 'finalized '}transaction was not built in this session (or its outputs differ from what you created).\n\n` +
+        'Go ahead only if every address and amount below is right.\n\n' +
+        (totals ? totals + '\n\n' : '') + actuallySends(outs);
     }
 
-    function acceptFinalTxHex(hex, opts = {}) {
+    function finalTxFormQuestion() {
+      return intentSnapshot ? formChangedQuestion(outsFromPsbtOrTx(finalTxHex)) : null;
+    }
+
+    // The final transaction leaves the page: asks when needed, and resolves to true when
+    // that may go on. `act` names it for the button, `nothing` what did not happen.
+    async function mayUseFinalTx(question, act, nothing) {
+      if (!question) return true;
+      const before = pageState();
+      return !!(await askAll([[question, `${act} this transaction`, 'Go back']], before, nothing));
+    }
+
+    async function acceptFinalTxHex(hex, opts = {}) {
       const clean = String(hex || '').trim().toLowerCase();
       const witErr = checkFinalTx(clean);
       if (witErr) {
-        alert('Transaction rejected:\n\n' + witErr);
+        tell('Transaction rejected:\n\n' + witErr);
         return false;
       }
       let decoded = null;
       try { decoded = intentFromPsbtOrTx(clean); } catch (e) { decoded = null; }
       if (!decoded) {
-        alert('Not accepting this transaction: could not decode it as a Bitcoin transaction.');
+        tell('Not accepting this transaction: could not decode it as a Bitcoin transaction.');
         return false;
       }
       if (intentSnapshot) {
         const check = assertMatchesIntent(clean);
         if (!check.ok) {
-          alert('Not accepting this transaction:\n\n' + check.error);
+          tell('Not accepting this transaction:\n\n' + check.error);
           return false;
         }
       } else if (opts.fromScan || opts.requireConfirm) {
-        if (!confirmForeignFinalTx(decoded.outs)) return false;
+        if (!(await mayUseFinalTx(foreignTxQuestion(decoded.outs), 'Accept', 'The transaction was not accepted'))) return false;
       }
       finalTxHex = clean;
       if (!opts.keepPsbt) finalPsbt = null;
@@ -4798,7 +4986,7 @@
           err.textContent = 'Transaction preview failed: ' + (previewErr.message || previewErr);
           box.appendChild(err);
         } else {
-          alert('Transaction preview failed: ' + (previewErr.message || previewErr));
+          tell('Transaction preview failed: ' + (previewErr.message || previewErr));
         }
       }
     }
@@ -4978,7 +5166,7 @@
     const COLDCARD_MAX_PSBT = 2 * 1024 * 1024;
 
     document.getElementById('createPsbt').onclick = async () => {
-      if (creating && creating.session === pageSession) return;
+      if ((creating && creating.session === pageSession) || asking) return;
       const mine = creating = { session: pageSession, progress: '' };
       updateCreateButton();
       try {
@@ -5004,9 +5192,9 @@
       try {
         // Before the waits only to answer at once; the check after them decides.
         const typo = inputRowsProblem() || tooLargeProblem();
-        if (typo) return alert(typo);
-        // All waits come before the form is read. Everything after them is
-        // synchronous, so the form cannot change under a Create in progress.
+        if (typo) return void tell(typo);
+        // These waits come before the form is read. After them only the questions wait,
+        // and stopIfChanged() makes sure that the form is still what they were about.
         // Offline build: no network to fetch from. missingPrevTxProblem() below
         // refuses the coins that cannot do without.
         if (!window.__OFFLINE_BUILD__) {
@@ -5014,30 +5202,45 @@
             showProgress('Looking for your node…');
             const silent = await serverReady(true).then(() => null, e => e);
             if (pageSession !== session) return;
-            if (silent) return alert(`Nothing was created.\n\n${silent.message}`);
+            if (silent) return void tell(`Nothing was created.\n\n${silent.message}`);
           }
           base = currentBase();
           left = await fetchAllNonWitnessUtxos((checked, total, stalled) => showProgress(
-            stalled ? `${serverName(base)}: no answer, retrying…` : `Checking coins: ${checked.toLocaleString('en-US')} of ${total.toLocaleString('en-US')}`), base).catch(() => {});
+            stalled ? `${serverName(base)}: no answer, retrying…` : `Checking coins: ${checked.toLocaleString('en-US')} of ${total.toLocaleString('en-US')}`), base).catch(() => true);  // then not all were asked for
           if (pageSession !== session) return;
         }
         await refreshTipHeightIfStale();
         if (pageSession !== session) return;
         const coins = document.querySelectorAll('#utxoContainer [data-utxo]').length;  // for the label only
+        const showBusy = () => {
+          if (coins > BUSY_LABEL_COINS) showProgress(allUtxosHaveWif() ? signingLabel(coins) : 'Creating…', allUtxosHaveWif() ? coins : 0);
+        };
         if (coins > BUSY_LABEL_COINS) {
-          showProgress(allUtxosHaveWif() ? signingLabel(coins) : 'Creating…', allUtxosHaveWif() ? coins : 0);
+          showBusy();
           await afterPaint();
           if (pageSession !== session) return;
         }
         // Then the lookups above stopped, see fetchPrevTxs().
         if (!window.__OFFLINE_BUILD__ && (left || !base || currentBase() !== base)) {
-          return alert('Nothing was created.\n\nThe server under Backend changed meanwhile. Click again to go on.');
+          return void tell('Nothing was created.\n\nThe server under Backend changed meanwhile. Click again to go on.');
         }
 
+        // From here the form is read once, and only what was read here is signed. Its problems
+        // are worked out before the first question. All questions come before any key is used.
         const inputsProblem = inputRowsProblem() || tooLargeProblem();
-        if (inputsProblem) return alert(inputsProblem);
-        const utxoRows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
+        if (inputsProblem) return void tell(inputsProblem);
         const utxos = gatherInputs();
+        const before = pageState('create'), nothing = 'Nothing was created or signed';
+        // True when every question got a yes and the page is still as it was read.
+        const agreed = async (texts) => {
+          showProgress('');  // nothing happens meanwhile
+          const yes = signHere ? 'Sign anyway' : 'Create anyway';
+          if (!(await askAll(texts.map(text => [text, yes, 'Go back']), before, nothing))) return false;
+          showBusy();
+          await afterPaint();  // the dialog is gone before signing freezes the page
+          return !stopIfChanged(before, nothing);
+        };
+        const signHere = allUtxosHaveWif();
         // The rule: every input needs either its private key (WIF) or complete
         // key origin (fingerprint + full path + pubkey, what an xpub fetch
         // gives). Without one of those a hardware wallet has nothing to
@@ -5048,28 +5251,29 @@
         // software wallet signs, rather than quietly left out of the PSBT.
         const tooBig = utxos.filter(u => hasPathNumberTooBig(u.derivationPath));
         if (tooBig.length > 0) {
-          alert('Cannot create the PSBT: every number in a derivation path must be below 2147483648.\n\n' +
+          tell('Cannot create the PSBT: every number in a derivation path must be below 2147483648.\n\n' +
             tooBig.map(u => `  ${u.txid}:${u.vout}  ${u.derivationPath}`).join('\n') +
             '\n\nCorrect the path under "HW wallet info" on these inputs, or clear it.');
           return;
         }
         const noKey = inputsMissingKeyOrigin(utxos);
         if (noKey.length > 0 && !document.getElementById('softwareSignerOverride').checked) {
-          alert(missingKeyOriginMessage(noKey));
+          tell(missingKeyOriginMessage(noKey));
           return;
         }
+        const questions = [];
+        const goAhead = '\n\nGo ahead anyway?';
         // An account-level path (m/84'/0'/0') is not the key's path; the device
         // derives a different key there and cannot sign.
         const accountPath = utxos.filter(u => u.pubkey && u.derivationPath && looksLikeAccountPath(u.derivationPath));
         if (accountPath.length > 0) {
           const list = accountPath.map(u => `  ${u.txid}:${u.vout}  ${u.derivationPath}`).join('\n');
-          const ok = confirm(
+          questions.push(
             `${accountPath.length} input(s) use an account-level derivation path:\n\n${list}\n\n` +
             `The key for an address lives below the account, usually at .../0/N (receive) or ` +
             `.../1/N (change). Sparrow's "Copy output descriptor" shows the full path in brackets, ` +
             `e.g. [xfp/84h/0h/0h/0/5]. With the account path the device derives a different key ` +
-            `and cannot sign.\n\nContinue anyway?`);
-          if (!ok) return;
+            `and cannot sign.${goAhead}`);
         }
 
         // A typed amount, script or output index can contradict the previous
@@ -5077,16 +5281,16 @@
         const rowsErr = checkPrevoutsAgree();
         if (rowsErr) throw new Error(rowsErr);
         const noPrevTx = missingPrevTxProblem(utxos);
-        if (noPrevTx) return alert(noPrevTx);
+        if (noPrevTx) return void tell(noPrevTx);
         const unchecked = prevTxQuestion(utxos);
-        if (unchecked && !confirm(unchecked)) return;
+        if (unchecked) questions.push(unchecked);
 
         const feeRateVal = parseFloat(document.getElementById('feeRate').value);
-        if (!feeRateVal || feeRateVal <= 0) return alert('Enter a fee rate.');
+        if (!feeRateVal || feeRateVal <= 0) return void tell('Enter a fee rate.');
 
         recalcWipeOutput();
         const outputsProblem = outputRowsProblem();
-        if (outputsProblem) return alert(outputsProblem);
+        if (outputsProblem) return void tell(outputsProblem);
         const outputs = gatherOutputs();
 
         const net = getSelectedNetwork();
@@ -5095,31 +5299,32 @@
         const totalIn  = utxos.reduce((s, u) => s + u.value, 0);
         const totalOut = outputs.reduce((s, o) => s + o.value, 0);
         const fee = totalIn - totalOut;
-        if (fee < 0) return alert('Outputs exceed inputs! Reduce output amounts.');
-        for (const question of costlyAmountQuestions(totalIn, fee)) {
-          if (!confirm(`${question}\n\nContinue anyway?`)) return;
-        }
+        if (fee < 0) return void tell('Outputs exceed inputs! Reduce output amounts.');
+        questions.push(...costlyAmountQuestions(totalIn, fee).map(question => question + goAhead));
 
         const lt = validateLocktime();
-        if (lt.error) return alert(lt.error);
+        if (lt.error) return void tell(lt.error);
         if (locktimeIsFuture(lt.value)) {
           const when = lt.value < LOCKTIME_THRESHOLD
             ? `block ${lt.value} (current height ${tipHeight})`
             : new Date(lt.value * 1000).toLocaleString();
-          if (!confirm(`Lock time is in the future: the transaction cannot be broadcast until ${when}.\n\nContinue anyway?`)) return;
+          questions.push(`Lock time is in the future: the transaction cannot be broadcast until ${when}.${goAhead}`);
         }
+
+        if (questions.length && !(await agreed(questions))) return;
 
         const psbt = createPsbtFromInputs(utxos, outputs, 0, '', lt.value);
         const prevoutErr = checkPrevoutsAgree(psbt);
         if (prevoutErr) throw new Error(prevoutErr);
-        if (!allUtxosHaveWif()) {  // else it is signed here and no device sees it
+        if (!signHere) {  // else no device sees it
           const bytes = psbt.toBuffer().length;
-          if (bytes > COLDCARD_MAX_PSBT && !confirm(
+          if (bytes > COLDCARD_MAX_PSBT && !(await agreed([
             `A Coldcard will refuse this file. The PSBT is ${(bytes / 1048576).toFixed(1)} MB, and a Coldcard accepts at most 2 MB.\n\n` +
             'Every legacy or nested SegWit coin carries its whole previous transaction. Fewer of those coins per ' +
             'transaction make the file smaller. Software wallets can still sign it.\n\n' +
-            'Press Cancel and put fewer of those coins in this transaction, or OK to continue anyway.')) return;
+            'Go back and put fewer of those coins in this transaction, or go ahead anyway.']))) return;
         }
+        // No more waits: what follows is signed exactly as it was read and asked about.
         document.getElementById('feeCalc').textContent = `Transaction fee: ${fee.toLocaleString('en-US')} sats`;
 
         kept = true;
@@ -5129,16 +5334,14 @@
         createdForm = formState(utxos, outputs, lt);
 
         // WIF inline signing mode
-        if (allUtxosHaveWif()) {
+        if (signHere) {
           // Sign each input with its WIF. Failures are collected rather than
           // swallowed: a silent skip here used to surface only as an opaque
           // "Can not finalize input" from finalizeAllInputs().
           const signFailures = [];
-          for (let i = 0; i < utxoRows.length; i++) {
-            const wifVal = getRowWif(utxoRows[i]);
-            if (!wifVal) continue;
+          for (let i = 0; i < utxos.length; i++) {
             try {
-              countingFromOne(() => signInputWithWif(psbt, i, wifVal, net));
+              countingFromOne(() => signInputWithWif(psbt, i, utxos[i].wif, net));
             } catch (e) {
               signFailures.push(`Input #${i + 1} (${utxos[i].txid}:${utxos[i].vout}): ${e.message}`);
             }
@@ -5209,7 +5412,7 @@
             err.textContent = 'Transaction preview failed: ' + (previewErr.message || previewErr);
             box.appendChild(err);
           } else {
-            alert('Transaction preview failed: ' + (previewErr.message || previewErr));
+            tell('Transaction preview failed: ' + (previewErr.message || previewErr));
           }
         }
       } catch (e) {
@@ -5222,7 +5425,7 @@
           clearIntent();
           hidePsbtResult();
         }
-        alert('Error creating PSBT: ' + e.message);
+        tell('Error creating PSBT: ' + e.message);
       }
     }
 
@@ -5246,11 +5449,13 @@
 
     // Clickable step circles
     document.querySelectorAll('.step-indicator .step').forEach(el => {
-      el.addEventListener('click', () => {
+      el.addEventListener('click', async () => {
         const stepNum = parseInt(el.getAttribute('data-step'));
+        if (asking) return;
         if (stepNum === 1) {
-          if (!confirm('Go back to Create? Any unsaved progress will be lost.')) return;
-          resetAll();
+          const before = pageState('clear'), nothing = 'Nothing was cleared';
+          const question = ['Go back to Create? Any unsaved progress will be lost.', 'Clear and go back', 'Stay here'];
+          if (await askAll([question], before, nothing) && !stopIfChanged(before, nothing)) resetAll();
         } else if (stepNum === 2) {
           setStep(2);
           showCard('cardBroadcast');
@@ -5293,28 +5498,36 @@
 
     // Combine & Finalize: read from accumulator
     document.getElementById('combinePsbt').onclick = async () => {
-      if (combining && combining.session === pageSession) return;
-      if (psbtAccumulator.length) endRemovalUndo();
-      const rows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
-      const keys = rows.filter(row => !!getRowWif(row)).length;
-      if (!psbtAccumulator.length || !keys || rows.length <= BUSY_LABEL_COINS) return combineAndFinalize();
-      // The only wait comes before anything is read or asked, so what the user
-      // confirms is what gets signed.
-      const mine = combining = { session: pageSession, progress: signingLabel(keys), signing: keys };
+      if ((combining && combining.session === pageSession) || asking) return;
+      if (psbtAccumulator.length) endRemovalUndo();  // the note too: the uploaded PSBT can spend the removed coins
+      const mine = combining = { session: pageSession, progress: '' };
       updateCombineButton();
       try {
-        await afterPaint();
-        if (pageSession === mine.session) combineAndFinalize();
+        await combineAndFinalize((text, signing) => {
+          mine.progress = text;
+          mine.signing = signing;
+          updateCombineButton();
+        });
       } finally {
         if (combining === mine) combining = null;
         updateCombineButton();
       }
     };
 
-    // Synchronous from start to end; keep it so.
-    function combineAndFinalize() {
-      if (psbtAccumulator.length === 0) {
-        return alert("Please upload PSBT files or scan QR codes first");
+    // It waits for the paint before anything is read, and for its question. After that
+    // stopIfChanged() makes sure that what was asked about is what gets signed.
+    async function combineAndFinalize(showProgress) {
+      const session = pageSession;
+      const rows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
+      const keys = rows.filter(row => !!getRowWif(row)).length;
+      const busy = psbtAccumulator.length > 0 && keys > 0 && rows.length > BUSY_LABEL_COINS;
+      if (busy) {
+        showProgress(signingLabel(keys), keys);
+        await afterPaint();
+        if (pageSession !== session) return;
+      }
+      if (psbtAccumulator.length === 0) {  // after the wait: a file can be removed meanwhile
+        return void tell("Please upload PSBT files or scan QR codes first");
       }
 
       const psbtArray = [];
@@ -5325,7 +5538,7 @@
           psbtArray.push(psbt);
         }
       } catch (e) {
-        return alert("Error parsing PSBT: " + e.message);
+        return void tell("Error parsing PSBT: " + e.message);
       }
 
       try {
@@ -5351,28 +5564,35 @@
           const intentCheck = assertMatchesIntent(combined);
           if (!intentCheck.ok) throw new Error(intentCheck.error);
         }
-        if (!confirmIfFormChanged(outsFromPsbtOrTx(combined))) return;
-
-        // Not built here: ask now, before any key on this page signs it.
-        if (!intentSnapshot && !confirmForeignFinalTx(outsFromPsbtOrTx(combined), foreignPsbtTotals(combined))) {
-          throw new Error('Combine cancelled: destinations/amounts were not confirmed.');
+        // Ask now, before any key on this page signs it. The second question is for one
+        // that was not built here.
+        const outs = outsFromPsbtOrTx(combined);
+        const question = intentSnapshot ? formChangedQuestion(outs) : foreignTxQuestion(outs, foreignPsbtTotals(combined));
+        const signers = gatherInputs().filter(u => u.wif);  // read before the question, used after it
+        if (question) {
+          const before = pageState(), nothing = 'Nothing was combined or signed';
+          showProgress('');  // nothing happens meanwhile
+          const answer = await askAll([[question, `${signers.length ? 'Sign' : 'Finalize'} this transaction`, 'Go back']], before, nothing);
+          if (answer === false && !intentSnapshot) throw new Error('Combine cancelled: destinations/amounts were not confirmed.');
+          if (!answer) return;
+          if (busy) showProgress(signingLabel(keys), keys);
+          await afterPaint();  // the dialog is gone before signing freezes the page
+          if (stopIfChanged(before, nothing)) return;
+          // A previous transaction can have arrived meanwhile and contradict an amount.
+          const lateErr = checkPrevoutsAgree(combined);
+          if (lateErr) throw new Error(lateErr);
         }
+        // No more waits from here.
 
         // Sign any WIF inputs that were left unsigned for the HW wallet flow.
         // Match rows to PSBT inputs by txid:vout, NOT by position: a hardware
         // wallet may return inputs in a different order, and rows can be added
         // or removed between Create and Combine. Signing by index then applies
         // a key to the wrong input.
-        const utxoRows = document.querySelectorAll('#utxoContainer [data-utxo]');
-        const network = getSelectedNetwork();
-
         const wifByOutpoint = new Map();
-        utxoRows.forEach(row => {
-          const wifVal = getRowWif(row);
-          if (!wifVal) return;
-          const { txid, vout } = rowCoin(row);
+        signers.forEach(({ txid, vout, wif }) => {
           // Without a valid output index the row matches no input: reported below.
-          wifByOutpoint.set(`${txid}:${Number.isInteger(vout) ? vout : '(invalid output index)'}`, wifVal);
+          wifByOutpoint.set(`${txid}:${Number.isInteger(vout) ? vout : '(invalid output index)'}`, wif);
         });
 
         let wifSigned = 0;
@@ -5441,7 +5661,7 @@
         document.getElementById('broadcastSection').style.display = '';
         finalTransactionShown();
       } catch (e) {
-        alert("Error combining/finalizing PSBTs: " + e.message);
+        tell("Error combining/finalizing PSBTs: " + e.message);
       }
     }
 
@@ -5456,8 +5676,8 @@
 
     const BROADCAST_TIMEOUT_MS = 120000;  // then the outcome is unknown and it can be sent again
     document.getElementById('broadcastTx').onclick = async (event) => {
-      if (clickedTooEarly(event) || sends.has(finalTxHex)) return;
-      if (!finalTxHex) return alert("No finalized transaction available");
+      if (clickedTooEarly(event) || asking || sends.has(finalTxHex)) return;
+      if (!finalTxHex) return void tell("No finalized transaction available");
       // Another tab changed the Backend, and the button does not say so yet.
       if (broadcastDestination() !== destinationShown) return updateBroadcastButton();
       // This click only asks the server again. Once it is known where the button sends
@@ -5467,28 +5687,35 @@
         if (!serverSilent) return;
         await serverReady(true).catch(() => {});
         if (!backendDecided() && pageSession === session) {
-          alert("Not broadcast: this page's own server did not answer, so this click sent nothing.\n\n" +
+          tell("Not broadcast: this page's own server did not answer, so this click sent nothing.\n\n" +
             'Ask again, or enter a server under Backend. You can also download the transaction and broadcast it ' +
             'elsewhere. Reloading the page may help too, but it removes this transaction, so download it first.');
         }
         return;
       }
       const witErr = checkFinalTx(finalTxHex, finalPsbt);
-      if (witErr) return alert('Not broadcasting:\n\n' + witErr);
+      if (witErr) return void tell('Not broadcasting:\n\n' + witErr);
+      let question;
       // Final H4 guard: never broadcast a substituted final tx.
       if (intentSnapshot) {
         const intentCheck = assertMatchesIntent(finalTxHex);
         if (!intentCheck.ok) {
-          return alert('Not broadcasting:\n\n' + intentCheck.error);
+          return void tell('Not broadcasting:\n\n' + intentCheck.error);
         }
-        if (!confirmIfFormChanged(outsFromPsbtOrTx(finalTxHex))) return;
+        question = formChangedQuestion(outsFromPsbtOrTx(finalTxHex));
       } else {
         let outs = null;
         try { outs = outsFromPsbtOrTx(finalTxHex); } catch { outs = null; }
         if (!outs) {
-          return alert('Not broadcasting: could not decode the finalized transaction.');
+          return void tell('Not broadcasting: could not decode the finalized transaction.');
         }
-        if (!confirmForeignFinalTx(outs)) return;
+        question = foreignTxQuestion(outs);
+      }
+      if (question) {
+        // The page must also still send to the same place.
+        const before = pageState(), nothing = 'Not broadcast';
+        const agreed = await askAll([[question, 'Broadcast this transaction', 'Go back']], before, nothing) && !stopIfChanged(before, nothing);
+        if (!agreed) return updateBroadcastButton();  // another tab may have changed the Backend meanwhile
       }
 
       if (window.__OFFLINE_BUILD__) {
@@ -5499,17 +5726,10 @@
         return;
       }
 
-      if (broadcastDestination() !== destinationShown) {  // changed during a question
-        updateBroadcastButton();
-        const line = document.getElementById('broadcastResult');
-        // The same rule as there: never in place of an earlier message.
-        if (!line.textContent && !mayBeSent(finalTxHex)) line.textContent = NOTHING_SENT_CHANGED;
-        return;
-      }
       const broadcastUrl = getMempoolBaseUrl() + '/tx';
       // A reset or network switch does not stop the POST. Its late answer must
       // not touch the new page (rows, keys, intent, result), but money may have
-      // moved, so the outcome is still told, in an alert only.
+      // moved, so the outcome is still told, in a dialog only.
       // The same goes for a Create (or Combine) meanwhile: the keys and the intent
       // may then belong to the new transaction, even if this one is still shown.
       const session = pageSession;
@@ -5519,7 +5739,7 @@
       const stillShown = () => pageSession === session && finalTxHex === sentHex && !creating && !combining &&
         (intentSnapshot === sentIntent || !intentSnapshot);  // null: this one was already reported sent
       const sentTxid = bitcoin.Transaction.fromHex(sentHex).getId();
-      const tellLate = (outcome) => alert(`TXID:\n${sentTxid}\n\nThe transaction you sent ` +
+      const tellLate = (outcome) => tell(`TXID:\n${sentTxid}\n\nThe transaction you sent ` +
         `${pageSession !== session ? 'before the page was reset or the network changed' : 'earlier'} ${outcome}`);
       const unknownOutcome = (reason) =>
         'may or may not have been broadcast: its outcome is unknown. ' +
@@ -5548,11 +5768,11 @@
       const showResult = (message) => {
         if (!sentBefore()) putResult(message);
       };
-      const tell = (message) => alert(message +
+      const tellNotSent = (message) => tell(message +
         (sentBefore() ? '\n\nAn earlier attempt was accepted, so its TXID stays on the page.' : ''));
       const tellUnknown = (message, reason) => {
         showResult(`TXID:\n${sentTxid}\n\nThis transaction ${unknownOutcome(reason)}`);
-        alert(!sentBefore() ? message : 'This transaction was already sent; its TXID stays on the page. ' +
+        tell(!sentBefore() ? message : 'This transaction was already sent; its TXID stays on the page. ' +
           `Sending it again got no clear answer.\n\n${reason}`);
       };
       // Page work around a send. An error in it says nothing about the send.
@@ -5646,11 +5866,11 @@
         // No TXID came back, so this is not a confirmed send: keys and intent stay.
         if (known) {
           const msg = `The node already has this transaction.\n\nTXID:\n${sentTxid}`;
-          if (sentBefore()) return alert(msg);
+          if (sentBefore()) return void tell(msg);
           const more = `${msg}\n\nLook it up to be sure. Private keys you entered stay on this page until you reset or close it.` +
             `\n\nThe node said: ${said}`;
           showResult(more);
-          return alert(more);
+          return void tell(more);
         }
 
         // The keys and the intent stay.
@@ -5665,7 +5885,7 @@
           const plain = refused ? `Not sent: ${refusal}${triedBefore ? ` ${mayBeOut}\n\nTXID:\n${sentTxid}` : ''}\n\nThe server said: ${said}`
             : spent && `Not accepted: ${spent}\n\nTXID:\n${sentTxid}\n\nThe node said (HTTP ${status}): ${said}`;
           showResult(plain || `Broadcast REJECTED (HTTP ${status}):\n${said}`);
-          return tell(plain || `Broadcast rejected by the node (HTTP ${status}):\n\n${said}`);
+          return void tellNotSent(plain || `Broadcast rejected by the node (HTTP ${status}):\n\n${said}`);
         }
 
         // Drop keys only after a successful broadcast. Rows added since keep theirs.
@@ -5685,17 +5905,18 @@
           : unknownOutcome('The page failed while it handled the answer.');
         const message = `TXID:\n${sentTxid}\n\nThis transaction ${outcome}`;
         pageWork(() => { if (stillShown()) showResult(confirmed ? sentText : message); });
-        alert(message);
+        tell(message);
         console.error('[Broadcast] handling the answer failed:', e && e.name);
       }
     };
 
-    document.getElementById('downloadFinalPsbt').onclick = () => {
+    document.getElementById('downloadFinalPsbt').onclick = async () => {
+      if (asking) return;
       if (!finalTxHex) {
-        alert("No finalized transaction available");
+        tell("No finalized transaction available");
         return;
       }
-      if (intentSnapshot && !confirmIfFormChanged(outsFromPsbtOrTx(finalTxHex))) return;
+      if (!(await mayUseFinalTx(finalTxFormQuestion(), 'Download', 'Nothing was downloaded'))) return;
       const blob = new Blob([finalTxHex], { type: 'text/plain' });
       const link = document.createElement('a');
       link.href = URL.createObjectURL(blob);
@@ -5708,8 +5929,8 @@
     // above), so it can be scanned by an online device to broadcast. Button
     // is only revealed by the offline-init block below; wiring it up
     // unconditionally here is harmless on the online build (never shown).
-    document.getElementById('showFinalTxQr').onclick = () => {
-      if (!finalTxHex) return;
+    document.getElementById('showFinalTxQr').onclick = async () => {
+      if (!finalTxHex || asking) return;
       const btn = document.getElementById('showFinalTxQr');
       const qrDiv = document.getElementById('finalTxQrDisplay');
 
@@ -5720,7 +5941,7 @@
         return;
       }
 
-      if (intentSnapshot && !confirmIfFormChanged(outsFromPsbtOrTx(finalTxHex))) return;
+      if (!(await mayUseFinalTx(finalTxFormQuestion(), 'Show', 'The QR code was not shown'))) return;
       const raw = Buffer.from(finalTxHex, 'hex');
       // BBQr type 'T' = raw transaction (vs 'P' for PSBT, used above).
       const { parts } = splitQRs(new Uint8Array(raw), 'T', { encoding: 'Z', maxVersion: 20 });
@@ -6104,25 +6325,67 @@
       window.location.href = DONATE_HREF;
     });
 
-    document.getElementById('network').addEventListener('change', (e) => {
-      // detectServer() always announces its network after load, also when it is
-      // the one already selected. That cancels and clears nothing; it only
-      // (re)loads the fees and height below.
-      const changed = e.target.value !== previousNetwork;
-      const hasUtxos = document.querySelectorAll('#utxoContainer [data-utxo]').length > 0;
-      const hasPsbt = !!lastPsbt || !!finalPsbt || !!finalTxHex;
-      if (changed && (hasUtxos || hasPsbt || e.late)) {
-        const why = e.late ? `This page's own server has answered: your node is on ${e.target.selectedOptions[0].text}. ` : '';
-        const stay = e.late && !getBackendOverride(previousNetwork)
-          ? `If you stay on ${[...e.target.options].find(o => o.value === previousNetwork).text}, it uses mempool.space. ` : '';
-        if (!confirm(`${why}Switching networks will clear all inputs, outputs, and PSBTs. ${stay}Continue?`)) {
-          e.target.value = previousNetwork;
-          return;
+    function pageHasWork() {
+      return document.querySelectorAll('#utxoContainer [data-utxo]').length > 0 || !!lastPsbt || !!finalPsbt || !!finalTxHex;
+    }
+
+    function networkName(value) {
+      return Array.from(document.getElementById('network').options).find(o => o.value === value).text;
+    }
+
+    // [text, yes, no] for askAll(). `node`: the network that this page's own server was
+    // found late to be on; the text then says why it asks and what staying means.
+    function networkQuestion(node = '') {
+      // Never from the dropdown, which may show the other network by now.
+      const kept = networkName(previousNetwork);
+      const why = node ? `This page's own server has answered: your node is on ${node}. ` : '';
+      const stay = node && !getBackendOverride(previousNetwork) ? `If you stay on ${kept}, it uses mempool.space. ` : '';
+      return [`${why}Switching networks will clear all inputs, outputs, and PSBTs. ${stay}Continue?`,
+        'Switch and clear', `Stay on ${kept}`];
+    }
+
+    // The network detectServer() found: does the page switch to it? Asked again when the
+    // page changed or was reset meanwhile, because the user has to know about their node.
+    async function askServerNetwork(to, late) {
+      const select = document.getElementById('network');
+      asking++;  // as in askAll()
+      try {
+        while (select.value !== to && (late || pageHasWork())) {
+          if (select.value !== previousNetwork) {  // a no keeps this one, so the page shows it
+            select.value = previousNetwork;
+            continue;
+          }
+          const before = pageState('clear');
+          const answer = await ask(...networkQuestion(late ? networkName(to) : ''));
+          if (!answer && pageSession === before.session) return { agreed: false, asked: true };
+          if (!pageChanged(before)) return { agreed: answer, asked: true };
         }
-        resetAll();
+        return { agreed: true, asked: false };
+      } finally {
+        asking--;
       }
+    }
+
+    document.getElementById('network').addEventListener('change', async (e) => {
+      const to = e.target.value;
+      if (to === previousNetwork || !pageHasWork()) return applyNetwork(to, false);
+      // The old network stays, on the page and for all work in progress, until the answer.
+      e.target.value = previousNetwork;
+      if (asking) return;
+      const before = pageState('clear'), nothing = 'The network was not changed';
+      if (await askAll([networkQuestion()], before, nothing) && !stopIfChanged(before, nothing)) applyNetwork(to, true);
+    });
+
+    // detectServer() always applies its network after load, also when it is the one
+    // already selected. That cancels and clears nothing; it only (re)loads the fees and
+    // height below. `clear`: the user has agreed to lose what is on the page.
+    function applyNetwork(to, clear) {
+      const select = document.getElementById('network');
+      const changed = to !== previousNetwork;
+      select.value = to;
+      if (changed && clear) resetAll();
       if (changed) {
-        previousNetwork = e.target.value;
+        previousNetwork = to;
         endPageSession();  // running lookups belong to the old network
         updateCreateButton();
         updateCombineButton();
@@ -6142,7 +6405,7 @@
         const v = fa.value.trim();
         colourField(fa, validateBitcoinAddress(v, net) || isExtendedKey(v) || isWif(v));
       }
-    });
+    }
 
     function updateFeeCalc() {
       hidePsbtResult();
@@ -6314,12 +6577,14 @@
         sighashName, isStrictDerSignature, checkPsbtSighashes, checkFinalTxSighashes, checkFinalTx,
         checkPrevoutsAgree, foreignPsbtTotals,
         // Form changed after Create
-        formChangedSinceCreate, confirmIfFormChanged,
+        formChangedSinceCreate, formChangedQuestion,
         get createdForm() { return createdForm; },
         wifMatchesTaprootScript, pubkeyCorrespondsToAddress,
         // Intent integrity (H4)
         freezeIntentFromPsbt, clearIntent, assertMatchesIntent, acceptFinalTxHex,
-        outsFromPsbtOrTx, intentFromPsbtOrTx, confirmForeignFinalTx,
+        outsFromPsbtOrTx, intentFromPsbtOrTx, foreignTxQuestion,
+        // Questions and messages: open one with either
+        tell, ask,
         get intentSnapshot() { return intentSnapshot; },
         get knownOriginsByAddress() { return knownOriginsByAddress; },
         // Tip
