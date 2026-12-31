@@ -64,7 +64,7 @@ Bitcoin nodes don't relay transactions above 100,000 vB. Dustpan can go right up
 
 With only a few coins, one transaction can pay about 3,150 outputs.
 
-**I have more coins than that.** Sweep them in several transactions.
+**I have more coins than that.** Sweep them in several transactions. When a sweep is too large, **Remove the … smallest coins** under Fee Rate takes out just enough of them, and **Undo** puts them back until you create the transaction or change the coins.
 
 **I use a Coldcard.** Keep legacy coins well under 200 per sweep: 670 took 52 minutes on the simulator, and a real device is slower. Files over 2 MB are refused. Standard firmware can't sign Taproot inputs. For big sweeps, use a file or USB instead of QR.
 
