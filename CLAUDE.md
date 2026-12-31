@@ -48,8 +48,8 @@ On Broadcast that click only asks; sending takes another one. An answer after th
 than the one shown always asks before it switches, and a plain web server leaves the network as it is. If the network shown then uses mempool.space
 (`serverLate`; also after a declined switch), every waiting lookup or Create ends with "This network uses mempool.space. Click again to go on.":
 the click was made before that was known. Never fall back to mempool.space here: `getMempoolBaseUrl()` throws while nothing is decided, so
-labels and messages (`usesMempoolSpace()`, `serverName()`, `currentFeeKey()`) check `backendDecided()` first, and Create checks it again after its last wait.
-`showSilence()` puts what to do under the Backend box and opens that section once per silence, unless a field has the focus.
+labels and messages (`usesMempoolSpace()`, `serverName()`, `currentFeeKey()`) check `backendDecided()` first, or use `currentBase()` (null then).
+`showSilence()` puts what to do under the Backend box; the section does not open by itself, because that moves the page.
 `updateBroadcastButton()` puts it into an empty `#broadcastResult`, never for a transaction that may have been sent.
 
 Detection is async and rewrites `#network` when it settles. Tests that set the network must first wait on `window._fn.networkDetected` (test mode only), or the value they set gets overwritten.
@@ -470,6 +470,9 @@ origin is left out entirely.
   the browser can read it (30 s at most). 404 and undecodable answers are not retried. Six failures in a row end
   the lookups. A bump of `pageSession` aborts them (`endPageSession()`). The lookup after a fetch of legacy or
   nested coins does not retry; Create does. Tests set `window._fn.txRetryUnit = 1`.
+- **One backend per run**: the base URL is fixed when a run starts (for a fetch, with its address lookup) and
+  every txid goes to that one. When `currentBase()` differs, the run stops, and Create says "Nothing was created. … The
+  server under Backend changed meanwhile. Click again to go on.", also when the change came during its later waits.
 - **One Create at a time** (`creating`): the button is disabled and reads "Checking coins: 120 of 670",
   or "mempool.space: no answer, retrying…" ("Your node: …" for any other backend) after three failed attempts in a row (a 404 or 429 is an answer).
 - **Refusal** (`missingPrevTxProblem()`): a coin that is neither SegWit nor nested SegWit with a known
@@ -524,7 +527,7 @@ origin is left out entirely.
 - Create does its network waits before it reads the form; everything after them is synchronous.
 - Above 50 coins the clicked button says "Signing 60 coins…" ("Creating…" for a PSBT); above 200 `signingLabel()` adds a rough time ("Signing 1,468 coins, about a minute…"). `afterPaint()` waits for that to show, 200 ms at most: in Create as the last wait before the form is read, in Combine (`combining`) before anything is read or asked. Never wait between a question and signing. Above 200 coins being signed, a line under the clicked button (`showBusyNote()`) says the page will not respond; it lies over what follows (`.busy-anchor`), and what it covers is hidden meanwhile (without a transition), so nothing moves.
 - **Broadcast is disabled until the final transaction has been on the screen for 700 ms**, however fast the work was: otherwise the second click of a double-click on Create, or one made during a freeze, sends it. Everything that puts a final transaction on the page calls `finalTransactionShown()`; `showCard('cardBroadcast')` does too, and so do the answer to a POST, a hidden tab that is shown again, and `updateStepLayout()` when it brings back a hidden `#broadcastSection` (only then: it runs on every change of the rows). `clickedTooEarly()` is the second line of defence. Tests click with Playwright, which waits for an enabled button; `element.click()` in the page does nothing on a disabled one.
-- **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms (which start again whenever the button names another destination: a Backend applied or removed, another network, an answer of this page's own server) and from `sends`, the transactions whose POST is not answered yet ("Broadcasting…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
+- **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms (which start again whenever `broadcastDestination()`, the label plus the base URL, changes: a Backend applied or removed, also in another tab (`storage` event), another network, an answer of this page's own server; the click handler compares it with `destinationShown` before anything else and again right before the POST, and sends nothing if it differs) and from `sends`, the transactions whose POST is not answered yet ("Broadcasting…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
 - Broadcast shows the locally computed TXID. Another TXID from the node means "outcome unknown", and
   the keys stay. If the page was reset or another transaction was created or combined during the send, the
   answer is told in an alert only and changes no key or intent. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).

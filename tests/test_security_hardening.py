@@ -3466,6 +3466,7 @@ def large_sections(browser, base):
         page.select_option("#network", net)
         one_click()
         page.evaluate(setup)
+        page.evaluate("() => window._fn.updateBackendSummary()")  # as Apply does
         if who == "a custom backend":
             said = attempt(413, "sorry")
             test("HTTP 413 from the user's own server: not told to use their own node", "Raise the upload limit of your server, or" in said
@@ -3483,6 +3484,7 @@ def large_sections(browser, base):
         srv["hold_post"] = True
         one_click()
         page.evaluate(first)
+        page.evaluate("() => window._fn.updateBackendSummary()")  # as Apply does
         click(BROADCAST)
         page.evaluate(then)
         txid = answer_post(200)
@@ -4222,7 +4224,8 @@ def backend_sections(browser, base):
             self.utxos, self.txs, self.dialogs, self.accept = {}, {}, [], True
             self.ctx = browser.new_context()
             page = self.page = self.ctx.new_page()
-            page.add_init_script("window.__TEST_MODE__ = true;")
+            page.add_init_script("""window.__TEST_MODE__ = true;
+              window.addEventListener('storage', e => { if (window.DEAF) e.stopImmediatePropagation(); });""")  # before the page's own
             for net, backend in (saved or {}).items():
                 page.add_init_script(f"localStorage.setItem('dustpan.backend.{net}', '{backend}');")
             # The page gives /api/health two seconds; these tests answer it when they are ready.
@@ -4289,6 +4292,9 @@ def backend_sections(browser, base):
                 return rt.fulfill(status=200, content_type="text/plain", headers=cors, body=txid_of(req.post_data))
             if url.endswith("/utxo"):
                 address = url.split("/address/")[1].split("/")[0]
+                if self.utxos.get(address) == "hold":
+                    self.held.append(rt)
+                    return None
                 return rt.fulfill(status=200, content_type="application/json", headers=cors, body=json.dumps(self.utxos.get(address, [])))
             if url.endswith("/hex"):
                 hexed = self.txs.get(url.split("/tx/")[1].split("/")[0])
@@ -4376,6 +4382,28 @@ def backend_sections(browser, base):
             self.page.click("#combinePsbt")
             self.page.wait_for_function("() => window._fn.finalTxHex", timeout=10000)
             self.dialogs.clear()
+
+        def deaf(self):
+            """From now on the page hears nothing of what other tabs save: as in the moment before it does."""
+            self.page.evaluate("() => { window.DEAF = true; }")
+
+        def other_tab(self, backend):
+            """Another tab of this page applies this Backend for mainnet, or removes it (None)."""
+            tab = self.ctx.new_page()
+            tab.add_init_script("window.__TEST_MODE__ = true;")
+            tab.route("**/*", self.route)
+            tab.goto(self.page.url)
+            tab.wait_for_function("() => window._fn")
+            if self.health is None:
+                tab.wait_for_function("() => window._fn.networkDetected", timeout=20000)
+                tab.select_option("#network", "mainnet")
+            if backend:
+                tab.fill("#backendUrl", backend)
+                tab.click("#backendApply")
+                tab.wait_for_function("() => /^Connected/.test(document.getElementById('backendStatus').textContent)", timeout=10000)
+            else:
+                tab.click("#backendResetBtn")
+            return tab
 
         def backend_status(self):
             return self.page.text_content("#backendStatus")
@@ -4612,7 +4640,14 @@ def backend_sections(browser, base):
     ASK = "Ask this page's own server again"
     TOLD = ("This page's own server did not answer, so nothing was looked up. Click again, or enter a server under Backend. "
             "Reloading may help too, but it empties this page.")
-    TOLD_HERE = TOLD.replace("under Backend", "here")  # in the Backend section
+    TOLD_HERE = ("This page's own server did not answer, so nothing is looked up. Enter a server here, or use Fetch Unspent or Create "
+                 "to ask it again. Reloading may help too, but it empties this page.")  # in the Backend section
+    TOLD_WIF = ("This page's own server did not answer, so nothing was looked up and the key was taken out of the field. Enter the key "
+                "again and click Fetch Unspent, or enter a server under Backend first. Reloading may help too, but it empties this page.")
+    TOLD_BROADCAST = ("Not broadcast: this page's own server did not answer, so this click sent nothing.\n\nAsk again, or enter a server under "
+                      "Backend. You can also download the transaction and broadcast it elsewhere. Reloading the page may help too, but it "
+                      "removes this transaction, so download it first.")
+    CHANGED = "Nothing was created.\n\nThe server under Backend changed meanwhile. Click again to go on."
     NOT_SENT = "This page's own server did not answer, so nothing was sent. Ask again, or download the transaction and broadcast it elsewhere."
     SILENT, PUBLIC_NOW = "none: this page's own server did not answer", "This network uses mempool.space. Click again to go on."
     for where, url in (("localhost", base), ("IP address", IP)):
@@ -4630,7 +4665,7 @@ def backend_sections(browser, base):
             said = v.fetch(coin["address"])
             test(f"{name}: an address is not looked up, and the page says why", said == TOLD and v.asked == [], f"{said} {v.asked}")
             said = v.fetch(coin["wif"])
-            test(f"{name}: nor a key's coins", said == TOLD + " Then enter the key again." and v.asked == [], f"{said} {v.asked}")
+            test(f"{name}: nor a key's coins", said == TOLD_WIF and page.input_value("#fetchAddress") == "" and v.asked == [], f"{said} {v.asked}")
             first = page.evaluate("""(z) => { const F = window._fn; F.openHdImport(z); F.hdState.selected.add('0/0'); F.hdRenderList();
               return F.hdDerive('p2wpkh', 0, 0).address; }""", ZPUB)
             page.click("#hdImportGo")
@@ -4678,9 +4713,8 @@ def backend_sections(browser, base):
             page.wait_for_timeout(200)
             ready = ready and v.button(ASK) and page.text_content("#broadcastResult") == NOT_SENT
             page.wait_for_timeout(1000)
-            test(f"{name}: Broadcast sends nothing, says why and what to do, and can be pressed again", ready and len(v.dialogs) == 1
-                 and v.dialogs[0][1].startswith("Not broadcast: this page's own server did not answer, so nothing was sent anywhere.")
-                 and "under Backend" in v.dialogs[0][1] and "download it first" in v.dialogs[0][1] and v.asked == [], f"{ready} {v.dialogs} {v.asked}")
+            test(f"{name}: Broadcast sends nothing, says why and what to do, and can be pressed again", ready
+                 and v.dialogs == [("alert", TOLD_BROADCAST)] and v.asked == [], f"{ready} {v.dialogs} {v.asked}")
             v.dialogs.clear()
             v.health = bridge("mainnet")
             page.locator("#broadcastTx").scroll_into_view_if_needed()
@@ -4920,32 +4954,159 @@ def backend_sections(browser, base):
     again = v.button("Create, Sign & Finalize", "#createPsbt")
     v.page.wait_for_timeout(1000)
     test("a Backend removed while Create looks transactions up: no other is asked, nothing is created, and the page says why", held == 6 and again and v.asked == []
-         and v.dialogs == [("alert", "Nothing was created.\n\n" + TOLD)] and not v.page.evaluate("() => window._fn.finalTxHex || window._fn.lastPsbt"), f"{held} {again} {v.asked} {v.dialogs}")
+         and v.dialogs == [("alert", CHANGED)] and not v.page.evaluate("() => window._fn.finalTxHex || window._fn.lastPsbt"), f"{held} {again} {v.asked} {v.dialogs}")
     test("nothing decided: there is no base URL to use by mistake", v.page.evaluate(
         "() => { try { return window._fn.getMempoolBaseUrl(); } catch (e) { return [e.message, e.final, e.noServer]; } }") == [TOLD, True, True])
     v.close()
 
-    # The Backend section opens by itself, once
-    for typing in (False, True):
-        v = Visit("hold")
+    # The Backend section does not open by itself: that would move the page
+    v = Visit("hold")
+    page = v.page
+    page.click("#backendToggle")  # the test mode opens it
+    closed = not page.is_visible("#backendBody")
+    v.health = "down"
+    v.held.pop().abort()
+    v.silent()
+    test("silent: the Backend section stays closed, its line says it", closed and not page.is_visible("#backendBody") and v.shows()[0] == SILENT)
+    page.click("#backendToggle")
+    test("opened by the user, it says what to do", page.is_visible("#backendBody") and v.backend_status() == TOLD_HERE, v.backend_status())
+    v.close()
+
+    # Another tab changes the Backend while a final transaction is shown
+    OWN2, NODE = "http://127.0.0.1:7/api", "Broadcast via your node"
+    for where, health, default in (("silent localhost page", "down", ASK), ("page with the public default", None, "Broadcast via mempool.space")):
+        for what, saved, new in (("applies a Backend", None, OWN), ("removes the Backend", OWN, None), ("applies another URL, same label", OWN, OWN2)):
+            for heard in (True, False):
+                v = Visit(health, {"mainnet": saved} if saved else None, quick=health == "down")
+                page = v.page
+                if health is None:
+                    page.select_option("#network", "mainnet")
+                elif saved:
+                    page.wait_for_timeout(1000)  # silent by now, behind the Backend
+                else:
+                    v.silent()
+                v.final()
+                ready = v.button(NODE if saved else default)
+                if heard:  # a click in the very moment the page hears of it
+                    page.evaluate("""() => { window.CLICKED = null; window.addEventListener('storage', () => { if (CLICKED) return;
+                      const b = document.getElementById('broadcastTx'); CLICKED = b.disabled ? 'disabled' : 'enabled'; b.click(); }); }""")
+                else:
+                    v.deaf()
+                v.other_tab(new)
+                if heard:
+                    try:
+                        page.wait_for_function("() => CLICKED", timeout=5000)
+                    except PlaywrightTimeoutError:
+                        pass  # the check reports it
+                    first = page.evaluate("() => CLICKED") == "disabled"
+                else:
+                    page.wait_for_timeout(300)
+                    first = page.is_enabled("#broadcastTx") and page.text_content("#broadcastTx") == (NODE if saved else default)
+                    page.click("#broadcastTx")
+                    first = first and page.is_disabled("#broadcastTx")
+                named = v.button(NODE if new else default)
+                page.wait_for_timeout(300)
+                name = f"{where}, another tab {what}{'' if heard else ', not heard of yet'}"
+                test(f"{name}: the first click sends nothing, the button waits again", ready and first and named and v.posts() == []
+                     and v.dialogs == [] and v.detections() == 1, f"{ready} {first} {named} {v.posts()} {v.dialogs}")
+                page.click("#broadcastTx")
+                page.wait_for_timeout(1000)
+                to = new or (None if health == "down" else PUBLIC["mainnet"])
+                test(f"{name}: the next click {'sends it there' if to else 'only asks'}", v.posts() == ([f"POST {to}/tx"] if to else [])
+                     and (bool(to) or v.dialogs == [("alert", TOLD_BROADCAST)]), f"{v.posts()} {v.dialogs}")
+                v.close()
+
+    # The same while a question is open: nothing the page could hear until it is answered
+    v = Visit(None, {"mainnet": OWN})
+    v.page.select_option("#network", "mainnet")
+    v.fetch(v.new_key("p2wpkh")["wif"])
+    v.form()
+    v.page.click("#createPsbt")
+    v.page.wait_for_function("() => window._fn.finalTxHex", timeout=10000)
+    ready = v.button(NODE)
+    v.page.evaluate("""() => { window._fn.addOutput(null, T.key('p2wpkh').address, 1000); window.ASKED = 0;
+      window.confirm = () => { ASKED++; localStorage.removeItem('dustpan.backend.mainnet'); return true; }; }""")
+    v.page.click("#broadcastTx")
+    v.page.wait_for_timeout(1000)
+    test("the Backend goes while Broadcast asks a question: nothing is sent, the button names the new destination",
+         ready and v.page.evaluate("() => ASKED") == 1 and v.posts() == [] and v.button("Broadcast via mempool.space"), f"{ready} {v.posts()} {v.shows()}")
+    v.close()
+
+    # The Backend changes while Create looks up, and by the time the lookups end the new one could be asked
+    for what in ("removed, then a late 404", "removed in another tab, then a late 404", "replaced"):
+        v = Visit("down", {"mainnet": OWN}, quick=True)
         page = v.page
-        is_open = lambda: page.is_visible("#backendBody")
-        page.click("#backendToggle")  # the test mode opens it
-        closed = not is_open()
-        if typing:
-            page.focus("#fetchAddress")
-        v.health = "down"
-        v.held.pop().abort()
-        v.silent()
-        test(f"silent while {'a field has the focus: the Backend section stays closed' if typing else 'nobody types: the Backend section opens'}",
-             closed and is_open() == (not typing) and v.backend_status() == TOLD_HERE, f"{closed} {is_open()} {v.backend_status()}")
-        if not typing:
-            page.click("#backendToggle")
+        page.wait_for_timeout(1000)
+        page.evaluate("() => { document.getElementById('utxoContainer').innerHTML = ''; }")
+        prevs = {}
+        for _ in range(8):
+            k = v.new_key("p2pkh")
+            prevs[k["txid"]], v.txs[k["txid"]] = k["prev"], "hold"
+            page.evaluate("() => T.addRow(K, true)")
+        v.form()
+        v.dialogs.clear()
+        page.click("#createPsbt")
+        page.wait_for_timeout(500)
+        lookups, held = v.held, len(v.held)
+        v.held = []
+        if what == "replaced":
+            page.fill("#backendUrl", OWN2)
+            page.click("#backendApply")
+            page.wait_for_timeout(500)
+            moved = v.backend_status().startswith("Connected.")
+        else:
+            if "tab" in what:
+                v.deaf()
+                v.other_tab(None).close()
+            else:
+                page.click("#backendResetBtn")
+            v.health = None
             page.click("#refreshFees")
-            page.wait_for_function("() => /^looking/.test(document.getElementById('backendSummary').textContent)", timeout=5000)
-            cleared = v.backend_status() == ""
-            v.silent()
-            test("closed by the user, asked again, silent again: it stays closed", cleared and not is_open() and v.backend_status() == TOLD_HERE, f"{cleared} {is_open()}")
+            page.wait_for_function("() => window._fn.networkDetected", timeout=5000)
+            moved = v.shows()[0] == "mempool.space (default)"
+        v.asked.clear()
+        for rt in lookups:
+            rt.abort()
+        again = v.button("Create, Sign & Finalize", "#createPsbt")
+        page.wait_for_timeout(1000)
+        test(f"the Backend is {what} while Create looks up: no txid is asked of the new server, nothing is created, the page says why",
+             held == 6 and moved and again and [a for a in v.asked if "/tx/" in a] == [] and v.dialogs == [("alert", CHANGED)]
+             and not page.evaluate("() => window._fn.finalTxHex || window._fn.lastPsbt"), f"{held} {moved} {again} {v.asked} {v.dialogs}")
+        v.txs.update(prevs)
+        v.dialogs.clear()
+        page.click("#createPsbt")
+        page.wait_for_timeout(1000)
+        to = OWN2 if what == "replaced" else PUBLIC["mainnet"]
+        test(f"{what}: the next click goes on, with the new server alone", bool(page.evaluate("() => window._fn.finalTxHex"))
+             and len([a for a in v.asked if "/tx/" in a]) == 8 and v.elsewhere(to) == [], f"{v.asked} {v.dialogs}")
+        v.close()
+
+    # A fetch looks its transactions up where it found the coins, or nowhere
+    for what in ("an address", "an xpub's nested SegWit address"):
+        v = Visit("down", {"mainnet": OWN}, quick=True)
+        page = v.page
+        page.wait_for_timeout(1000)
+        coin = v.new_key("p2pkh")
+        address, found = coin["address"], v.utxos[coin["address"]]
+        if what != "an address":
+            address = page.evaluate("""(z) => { const F = window._fn; F.openHdImport(z); F.hdState.type = 'p2sh-p2wpkh'; F.hdState.selected.add('0/0');
+              F.hdRenderList(); return F.hdDerive('p2sh-p2wpkh', 0, 0).address; }""", ZPUB)
+        v.utxos[address] = "hold"
+        if what == "an address":
+            page.fill("#fetchAddress", address)
+            page.click("#fetchUtxosBtn")
+        else:
+            page.click("#hdImportGo")
+        page.wait_for_timeout(300)
+        lookups, v.held = v.held, []
+        v.health = None
+        page.evaluate("() => { document.getElementById('backendResetBtn').click(); document.getElementById('refreshFees').click(); }")
+        page.wait_for_function("() => window._fn.networkDetected", timeout=5000)
+        for rt in lookups:
+            rt.fulfill(status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"}, body=json.dumps(found))
+        page.wait_for_timeout(800)
+        test(f"the Backend is removed while {what} is looked up: the coin is added, its txid is asked of nobody", len(lookups) == 1
+             and v.shows()[0] == "mempool.space (default)" and page.evaluate(COUNT) == 1 and [a for a in v.asked if "/tx/" in a] == [], f"{len(lookups)} {v.asked}")
         v.close()
 
     # A Backend is the user's own choice: it works whether or not the server ever answers
