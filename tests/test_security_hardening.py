@@ -2409,7 +2409,7 @@ def large_sections(browser, base):
     TOO_LARGE = "\u26a0 Too large to send: about 102,044 vB, the limit is 100,000 vB. Remove some coins."
     block = page.evaluate("""() => { const w = document.querySelector('#feeCalc .too-large'); return w && [w.textContent, getComputedStyle(w).display]; }""")
     test("the fee line says so beforehand, on a line of its own", line.startswith("Estimated fee: ") and "(102,044 vB, " in line
-         and line.endswith(TOO_LARGE + "The 31 coins with the lowest amounts hold 3,100,000 sats together.") and block == [TOO_LARGE, "block"], f"{line} {block}")
+         and line.endswith(TOO_LARGE + "The 31 smallest coins are worth 3,100,000 sats together.") and block == [TOO_LARGE, "block"], f"{line} {block}")
     test("the alert starts with what to do", text() == 'Too large for one transaction. Open Fee Rate and use "Remove the 31 smallest coins", or remove coins yourself, '
          "and sweep those in a second transaction.\n\nThe transaction would be about 102,044 vB. Nodes do not relay more than 100,000 vB.", text())
     shown = page.evaluate("""() => ['feeCalc', 'feeRateSummary'].map(id => { const el = document.getElementById(id),
@@ -3768,8 +3768,8 @@ def large_sections(browser, base):
              got["left"] is None and not got["warning"] and got["unclaimed"] == 0
              and got["note"].startswith(f"Removed {n:,} coin{'' if n == 1 else 's'} worth {got['sats']:,} sats."), f"{got}")
         test(f"{name}: the line above the button gives their sum", got["about"] == (
-             f"The coin with the lowest amount holds {got['sats']:,} sats." if n == 1
-             else f"The {n:,} coins with the lowest amounts hold {got['sats']:,} sats together."), f"{got}")
+             f"The smallest coin is worth {got['sats']:,} sats." if n == 1
+             else f"The {n:,} smallest coins are worth {got['sats']:,} sats together."), f"{got}")
         return got
 
     KINDS = "['p2wpkh', 'p2tr', 'p2pkh', 'p2sh-p2wpkh']"
@@ -3792,7 +3792,7 @@ def large_sections(browser, base):
     gone = page.evaluate("() => { const here = new Set(R.rows()); return R.all.flatMap((r, i) => here.has(r) ? [] : [i]); }")
     note = page.evaluate("() => [R.note(), document.getElementById('removedNote').getAttribute('role')]")
     test("equal in all: from the top; one coin is told in the singular", gone == [0]
-         and note == ["Removed 1 coin worth 100 sats. It is untouched: add it again to sweep it in a second transaction.", "status"], f"{gone} {note}")
+         and note == ["Removed 1 coin worth 100 sats. To sweep it too, add it again for a second transaction.", "status"], f"{gone} {note}")
 
     # Coins and rows of every sort, already too many beside 3,215 outputs. Two coins must go.
     def few(kinds="['p2wpkh', 'p2wpkh', 'p2wpkh', 'p2wpkh', 'p2wpkh', 'p2wpkh']"):
@@ -3809,6 +3809,7 @@ def large_sections(browser, base):
 
     def take():
         """Press Remove; the removed rows stay reachable for the test as GONE."""
+        page.wait_for_timeout(550)  # a click soon after the last removal or Undo is ignored
         page.evaluate("() => { R.all = R.rows(); }")
         page.click(REMOVE)
         return page.evaluate("""() => { const here = new Set(R.rows()); window.GONE = R.all.filter(r => !here.has(r));
@@ -3876,7 +3877,9 @@ def large_sections(browser, base):
         page.fill("#fetchAddress", page.evaluate("() => T.key('p2tr').address"))
         page.click("#fetchUtxosBtn")
 
-    def combine():
+    def combine(uploaded=True):
+        if uploaded:
+            page.evaluate("() => { window._fn.psbtAccumulator.push({ data: window._Buffer.from('70736274ff', 'hex'), source: 'File', label: 'a' }); }")
         page.evaluate("() => window._fn.showCard('cardBroadcast')")
         page.evaluate("() => { document.getElementById('combineSection').style.display = ''; }")
         page.click("#combinePsbt")
@@ -3889,7 +3892,7 @@ def large_sections(browser, base):
     def fits():
         page.evaluate("() => { document.querySelectorAll('.extra').forEach(e => e.remove()); window._fn.updateOutputPercentages(); }")
 
-    # The last column: the note stays. It says that the removed coins are untouched.
+    # The last column: the note stays.
     ENDS = [("+ Add Input", lambda: page.click("#addInputButton"), False),
             ("a removed row", lambda: page.locator("#utxoContainer .remove").first.click(), False),
             ("an edited row", lambda: (page.locator("#utxoContainer .wif-toggle").first.click(), page.locator("#utxoContainer .wif-key").first.type("c")), True),
@@ -3897,6 +3900,7 @@ def large_sections(browser, base):
             ("a fetch", fetch, True), ("Create", lambda: (fits(), create()), True), ("Combine", combine, False),
             ("Reset", lambda: page.locator(".step").first.click(), False),
             ("a network change", lambda: page.select_option("#network", "mainnet"), False)]
+    GONE_NOW = " Undo is no longer available."
     for name, end, stays in ENDS:
         few()
         took = take()
@@ -3908,16 +3912,63 @@ def large_sections(browser, base):
         page.wait_for_timeout(550)
         page.evaluate("() => document.getElementById('undoRemove').click()")
         test(f"{name} ends the offer: no key is left in the removed rows, and Undo does nothing", took == [2, 2, True]
-             and held == [0, 0, 0, False] and page.evaluate("() => R.rows().length") == rows_left and bool(note) == stays, f"{took} {held} {note!r}")
+             and held == [0, 0, 0, False] and page.evaluate("() => R.rows().length") == rows_left
+             and (note.startswith("Removed 2 coins worth") and note.endswith("for a second transaction." + GONE_NOW) and note.count(GONE_NOW) == 1 if stays else note == ""), f"{took} {held} {note!r}")
         if name == "a network change":
             page.select_option("#network", "testnet")
     few()
     took = take()
     second_removal()
     old = page.evaluate("() => [R.old.filter(r => window._fn.getRowWif(r)).length, R.offered(), R.rows().length]")
+    note = page.evaluate("() => R.note()")
     swap(UNDO)
     test("a second removal: Undo is for that one, and the first rows' keys are gone", took[0] == 2 and old == [0, True, 2]
          and page.evaluate("() => R.rows().length") == 4, f"{took} {old}")
+    test("its note says that these are more coins", re.match(r"Removed 2 more coins worth [\d,]+ sats\. To sweep them too, add them again for a second transaction\.$", note), note)
+
+    few()
+    took = take()
+    combine(uploaded=False)
+    page.evaluate("() => window._fn.showCard('cardCreate')")
+    held = page.evaluate(HELD)
+    note = page.evaluate("() => R.note()")
+    swap(UNDO)
+    test("Combine with nothing uploaded leaves the offer and the note", took == [2, 2, True] and held == [2, 2, 0, True] and note.startswith("Removed 2 coins")
+         and "Please upload PSBT files" in text() and page.evaluate("() => R.rows().filter(r => window._fn.getRowWif(r)).length") == 6, f"{took} {held} {note!r} {dialogs}")
+
+    # Reset with a scanner that fails to stop
+    few()
+    took = take()
+    KEYS = "() => [R.here.length, R.here.filter(r => window._fn.getRowWif(r) || r.hasAttribute('data-has-wif')).length, R.rows().length]"
+    page.evaluate("() => { R.here = R.rows(); }")
+    here = [page.evaluate(KEYS)]
+    page.evaluate("() => { Object.defineProperty(document.getElementById('qrVideo'), 'srcObject', { configurable: true, get: () => null, set() { R.threw = true; throw new Error('scanner'); } }); }")
+    page.locator(".step").first.click()
+    held = page.evaluate(HELD)
+    threw = page.evaluate("() => { delete document.getElementById('qrVideo').srcObject; return R.threw; }")
+    test("Reset while stopping a scanner fails: the removed rows' keys are gone all the same", took == [2, 2, True] and threw is True and held == [0, 0, 0, False], f"{took} {threw} {held}")
+    here.append(page.evaluate(KEYS))
+    test("and so are the rows still on the page, with theirs", here == [[4, 4, 4], [4, 0, 0]], f"{here}")
+
+    # A fetch takes empty rows away: a key typed in one goes with it.
+    few()
+    page.click("#addInputButton")
+    page.evaluate("() => { R.empty = R.rows().pop(); }")
+    page.locator("#utxoContainer .wif-toggle").last.click()
+    page.locator("#utxoContainer .wif-key").last.fill(page.evaluate("() => COINS[0].kp.toWIF()"))
+    had = page.evaluate("() => !!window._fn.getRowWif(R.empty)")
+    took = take()
+    address = page.evaluate("() => T.key('p2tr').address")
+    srv["utxo"] = {address: (200, json.dumps([{"txid": "f" * 64, "vout": 0, "value": 5000, "status": {"confirmed": True}}]))}
+    page.evaluate("() => { R.empty.querySelector('.wif-key').value = 'cHalf'; }")
+    page.fill("#fetchAddress", address)
+    page.click("#fetchUtxosBtn")
+    page.wait_for_function("() => !R.empty.isConnected")
+    test("and blanks the text in its key field", page.evaluate("() => R.empty.querySelector('.wif-key').value") == "")
+    test("a fetch that takes an empty row away drops the key typed in it, and ends the offer", had and took[0] == took[1] >= 2 and took[2]
+         and page.evaluate("() => !window._fn.getRowWif(R.empty)") and page.evaluate(HELD) == [0, 0, 0, False] and page.evaluate("() => R.note()") == "", f"{had} {took} {page.evaluate(HELD)}")
+    srv["utxo"].clear()
+
 
     # A broadcast answered while newer coins are on the page.
     for name, late in (("a confirmed broadcast", ""), ("one that is answered after its transaction left the page", "window._fn.finalTxHex = null;")):
@@ -3978,6 +4029,25 @@ def large_sections(browser, base):
         swap(UNDO)
     test("an answer from before a reset does not touch the offer on the new page", took == [2, 2, True] and held == [2, 2, 0, True] and note.startswith("Removed 2 coins")
          and "was broadcast" in text() and page.evaluate("() => R.rows().filter(r => window._fn.getRowWif(r)).length") == 6, f"{took} {held} {note!r} {dialogs}")
+
+    # A Broadcast that spends the removed coins and is refused, or has no clear answer
+    for status, answer, told in ((503, "Bad gateway", "outcome is unknown"), (400, "min relay fee not met", "REJECTED")):
+        few()
+        fits()
+        create()
+        page.evaluate("() => { window._fn.showCard('cardCreate'); R.outputs(3214); }")
+        took = take()
+        note = page.evaluate("() => R.note()")
+        broadcast_held()
+        srv["posts"].pop()[1].fulfill(status=status, content_type="text/plain", headers={"Access-Control-Allow-Origin": "*"}, body=answer)
+        page.wait_for_timeout(500)
+        srv["hold_post"] = False
+        held = page.evaluate(HELD)
+        same = page.evaluate("() => R.note()") == note
+        swap(UNDO)
+        test(f"a Broadcast answered with {status}: note and Undo stay, and Undo works", took == [2, 2, True] and held == [2, 2, 0, True] and same
+             and note.startswith("Removed 2 coins") and told in page.text_content("#broadcastResult")
+             and page.evaluate("() => [R.rows().length, R.rows().filter(r => window._fn.getRowWif(r)).length]") == [6, 6], f"{took} {held} {note!r} {dialogs}")
 
     # A lookup that was already waiting when the coins were removed
     few()
@@ -4170,14 +4240,65 @@ def large_sections(browser, base):
         take()
         page.wait_for_timeout(100)
         down = page.evaluate(TIP) - before
+        under = page.evaluate("() => { const r = document.getElementById('undoRemove').getBoundingClientRect(), n = document.getElementById('removedNote').getBoundingClientRect(); return r.top >= n.bottom && r.left === n.left; }")
         page.evaluate("() => { R.kept = R.rows()[0].querySelector('.wif-key'); R.kept.dispatchEvent(new Event('input', { bubbles: true })); }")
         page.wait_for_timeout(100)
-        moves.append((width, round(down, 1), round(page.evaluate(TIP) - before, 1), page.evaluate("() => { const r = document.getElementById('undoRemove').getBoundingClientRect(), n = document.getElementById('removedNote').getBoundingClientRect(); return r.top >= n.bottom && r.left === n.left; }")))
+        moves.append((width, round(down, 1), round(page.evaluate(TIP) - before, 1), under))
     test("Undo is under the note, and Tip does not rise to where the button was pressed", all(a > -1 and b > -1 and under for _, a, b, under in moves), f"{moves}")
+    # Tip under the last thing that can be seen, after one removal, a second one and the end of the
+    # offer. `low`: Tip from the lower edge of the button that was pressed, then how far it moved at that end.
+    GAP = """() => { const seen = ['feeCalc', 'removeSmallest', 'removedNote', 'undoRemove'].map(id => document.getElementById(id))
+        .filter(e => e.offsetHeight && getComputedStyle(e).visibility === 'visible').map(e => e.getBoundingClientRect().bottom);
+      return document.getElementById('tipToggle').getBoundingClientRect().top - Math.max(...seen); }"""
+    EDGE = "() => document.getElementById('removeSmallest').getBoundingClientRect().bottom"
+    gaps = []
+    for width in (360, 390, 820, 1280):
+        page.set_viewport_size({"width": width, "height": 900})
+        few()
+        gap, low = [], []
+        for again in (False, True):
+            if again:
+                page.evaluate("() => R.outputs(5)")
+            page.evaluate("() => { document.getElementById('removeSmallest').scrollIntoView({ block: 'center' }); }")
+            page.wait_for_timeout(600)
+            edge = page.evaluate(EDGE)
+            page.click(REMOVE)
+            page.wait_for_timeout(100)
+            gap.append(round(page.evaluate(GAP), 1))
+            low.append(round(page.evaluate(TIP) - edge, 1))
+        before = page.evaluate(TIP)
+        page.evaluate("() => { R.rows()[0].querySelector('.wif-key').dispatchEvent(new Event('input', { bubbles: true })); }")
+        gap.append(round(page.evaluate(GAP), 1))
+        low.append(round(page.evaluate(TIP) - before, 1))
+        gaps.append((width, gap, low))
+    test("the space above Tip stays small: after each removal and after the offer's end", all(12 <= g <= (50 if width == 360 else 36) for width, gap, _ in gaps for g in gap), f"{gaps}")
+    test("and Tip never rises above the button that was pressed", all(min(low[:-1]) >= 0 and abs(low[-1]) <= 1 for _, _, low in gaps), f"{gaps}")
+    print(f"    gap above Tip (removal, second, offer ended), Tip from the button's edge: {gaps}")
+    few()
+    take()
+    fits()
+    page.evaluate("() => { window._fn.clearRowWif(R.rows()[0]); document.getElementById('softwareSignerOverride').checked = true; window._fn.updateStepLayout(); }")
+    page.evaluate("() => { document.getElementById('createPsbt').scrollIntoView({ block: 'center' }); }")
+    where = "() => document.getElementById('createPsbt').getBoundingClientRect().top"
+    before = page.evaluate(where)
+    create()
+    after = page.evaluate(where)
+    test("a Create that ends the offer stays under the pointer", abs(after - before) <= 1 and made()[1] is True
+         and page.evaluate("() => [R.offered(), R.note().endsWith('no longer available.')]") == [False, True], f"{before} {after} {dialogs}")
+    # Typing in a row: that row does not move, though the section below it gets smaller.
+    few()
+    take()
+    page.locator("#utxoContainer .wif-toggle").first.click()
+    page.locator("#utxoContainer .wif-key").first.focus()
+    where = "() => R.rows()[0].getBoundingClientRect().top"
+    before = page.evaluate(where)
+    page.keyboard.type("c")
+    after = page.evaluate(where)
+    test("a row being typed in does not move when that ends the offer", after == before and not page.evaluate("() => R.offered()"), f"{before} {after}")
     page.set_viewport_size({"width": 1280, "height": 720})
     touch = open_page(viewport={"width": 820, "height": 1000}, has_touch=True, is_mobile=True)
     tall = [p.evaluate("""() => { const b = document.getElementById('removeSmallest'), u = document.getElementById('undoRemove');
-      document.getElementById('feeRateBody').style.display = b.style.display = ''; b.textContent = document.getElementById('removedNote').textContent = 'x';
+      document.getElementById('feeRateBody').style.display = b.style.display = u.style.display = ''; b.textContent = document.getElementById('removedNote').textContent = 'x';
       return [b.offsetHeight, u.offsetHeight]; }""") for p in (touch, )]
     touch.context.close()
     test("a touch screen of any width: both are 44 px high", tall == [[44, 44]], f"{tall}")

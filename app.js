@@ -32,12 +32,14 @@
     let sessionStop = new AbortController();  // aborted at the same moment
     function endPageSession() {
       pageSession++;
+      endRemovalUndo();
       sessionStop.abort();
       sessionStop = new AbortController();
-      stopQrScanner();
-      stopFetchQrScanner();
+      for (const stop of [stopQrScanner, stopFetchQrScanner]) {
+        // The caller goes on to clear keys and transactions, whatever a camera does.
+        try { stop(); } catch (e) { console.error('Stopping a scanner failed:', e && e.name); }
+      }
       outputVsizes.clear();
-      endRemovalUndo();
     }
     // The Create that is running, or null. One left behind by a reset does not
     // block the new page: see updateCreateButton().
@@ -491,8 +493,8 @@
         fetchScannerStream = null;
       }
       const video = document.getElementById('fetchQrVideo');
-      video.srcObject = null;
       blankCanvas('fetchQrScanCanvas');  // its last frame can show a private key
+      video.srcObject = null;
       document.getElementById('fetchScannerArea').style.display = 'none';
     }
 
@@ -974,9 +976,13 @@
     }
 
     function removeEmptyInputRows() {
+      endRemovalUndo();
       document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
         const txid = row.querySelector('input').value.trim();
-        if (!txid) row.remove();
+        if (txid) return;
+        clearRowWif(row);
+        row.querySelectorAll('.wif-key').forEach(field => { field.value = ''; });
+        row.remove();
       });
     }
 
@@ -3269,22 +3275,24 @@
     }
 
     // It and Undo keep their places while Create or Combine runs, so that nothing moves
-    // under the pointer. Undo does the same when its offer has ended and the note stays.
+    // under the pointer.
     function updateRemoveButton() {
       const button = document.getElementById('removeSmallest');
       button.style.display = removeOffer ? '' : 'none';
       button.style.visibility = workRunning() ? 'hidden' : '';
       if (removeOffer) button.textContent = removeLabel(removeOffer);
-      document.getElementById('undoRemove').style.visibility = removal && !workRunning() ? '' : 'hidden';
+      const undo = document.getElementById('undoRemove');
+      undo.style.display = removal ? '' : 'none';
+      undo.style.visibility = button.style.visibility;
     }
     function workRunning() {
       return [creating, combining].some(work => work && work.session === pageSession);
     }
 
-    // The fee section must not move away from under the pointer when rows above it go or
-    // come back. Not every browser takes care of that itself.
-    function withFeeSectionInPlace(change) {
-      const top = () => document.getElementById('feeRateGroup').getBoundingClientRect().top;
+    // What the user is looking at must not move away from under the pointer when something
+    // above it goes or comes back. Not every browser takes care of that itself.
+    function withInPlace(id, change) {
+      const top = () => document.getElementById(id).getBoundingClientRect().top;
       const before = top();
       change();
       window.scrollBy({ top: top() - before, behavior: 'instant' });
@@ -3303,8 +3311,11 @@
       // Never another number than the button said.
       if (!rows || rows.length !== removeOffer) return updateFeeCalc();
       const body = document.getElementById('feeRateBody');
-      const height = body.offsetHeight;
-      withFeeSectionInPlace(() => {
+      // Down to the button's lower edge: Tip does not rise to where it was pressed.
+      const height = document.getElementById('removeSmallest').getBoundingClientRect().bottom - body.getBoundingClientRect().top;
+      withInPlace('feeRateGroup', () => {
+        const note = document.getElementById('removedNote');
+        const more = note.textContent ? 'more ' : '';
         endRemovalUndo();
         const before = [...document.getElementById('utxoContainer').children];
         const totals = before.filter(el => el.matches('.utxo-source-label'))
@@ -3313,10 +3324,10 @@
         rows.forEach(row => row.remove());
         removeOrphanedSourceLabels();
         const one = rows.length === 1;
-        document.getElementById('removedNote').textContent =
-          `Removed ${rows.length.toLocaleString('en-US')} coin${one ? '' : 's'} worth ${sats.toLocaleString('en-US')} sats. ` +
-          (one ? 'It is untouched: add it again to sweep it' : 'They are untouched: add them again to sweep them') + ' in a second transaction.';
-        body.style.minHeight = `${height}px`;  // what follows does not rise to where the button was
+        note.textContent =
+          `Removed ${rows.length.toLocaleString('en-US')} ${more}coin${one ? '' : 's'} worth ${sats.toLocaleString('en-US')} sats. ` +
+          `To sweep ${one ? 'it too, add it' : 'them too, add them'} again for a second transaction.`;
+        body.style.minHeight = `${height}px`;
         inputRowsChanged();
         document.getElementById('undoRemove').focus({ preventScroll: true });
       });
@@ -3328,7 +3339,7 @@
       if (!removal || workRunning()) return;
       const { before, totals } = removal;
       removal = null;  // the keys belong to rows on the page again
-      withFeeSectionInPlace(() => {
+      withInPlace('feeRateGroup', () => {
         const container = document.getElementById('utxoContainer');
         for (let i = before.length - 1; i >= 0; i--) {
           if (!before[i].isConnected) container.insertBefore(before[i], before[i + 1] || null);
@@ -3343,9 +3354,10 @@
     // Ends the Undo offer and drops the keys of the removed coins. Every change of the
     // input rows calls it, and so do a fetch, a Create that builds something, Combine, a
     // confirmed broadcast, Reset and a network change. Outputs, tip and fee rate do not:
-    // Undo works them out again. keepNote: no row came or went and nothing that can spend
-    // the removed coins was finished or sent, so what the note says stays true.
+    // Undo works them out again. keepNote: no row came or went, so the note stays.
     function endRemovalUndo(keepNote = false) {
+      const note = document.getElementById('removedNote');
+      const offered = !!removal;
       const rows = removal ? removal.rows : [];
       removal = null;
       rows.forEach(clearRowWif);  // all keys before anything that touches a field
@@ -3353,10 +3365,16 @@
         const field = row.querySelector('.wif-key');
         if (field) field.value = '';  // text that was not accepted as a key
       }
-      document.getElementById('undoRemove').style.visibility = 'hidden';
-      if (keepNote) return;
-      document.getElementById('removedNote').textContent = '';
-      document.getElementById('feeRateBody').style.minHeight = '';
+      if (keepNote && !offered) return;
+      const change = () => {
+        note.textContent = keepNote ? `${note.textContent} Undo is no longer available.` : '';
+        document.getElementById('undoRemove').style.display = 'none';
+        document.getElementById('feeRateBody').style.minHeight = '';
+      };
+      // Whoever pressed Create or is still at the fee section keeps Tip and all below it in
+      // place. Anyone else is in the rows above, which do not move by themselves.
+      if (keepNote && (workRunning() || document.getElementById('feeRateGroup').contains(document.activeElement))) withInPlace('tipGroup', change);
+      else change();
     }
 
     function tooLargeProblem() {
@@ -5276,7 +5294,7 @@
     // Combine & Finalize: read from accumulator
     document.getElementById('combinePsbt').onclick = async () => {
       if (combining && combining.session === pageSession) return;
-      endRemovalUndo();  // the note too: the uploaded PSBT can spend the removed coins
+      if (psbtAccumulator.length) endRemovalUndo();
       const rows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
       const keys = rows.filter(row => !!getRowWif(row)).length;
       if (!psbtAccumulator.length || !keys || rows.length <= BUSY_LABEL_COINS) return combineAndFinalize();
@@ -6175,8 +6193,8 @@
             removeOffer = rows.length;
             about = document.createElement('div');
             about.className = 'smallest-coins';
-            about.textContent = removeOffer === 1 ? `The coin with the lowest amount holds ${sats(held)} sats.`
-              : `The ${sats(removeOffer)} coins with the lowest amounts hold ${sats(held)} sats together.`;
+            about.textContent = removeOffer === 1 ? `The smallest coin is worth ${sats(held)} sats.`
+              : `The ${sats(removeOffer)} smallest coins are worth ${sats(held)} sats together.`;
           }
           else if (incomplete) text += ` ${sats(incomplete)} incomplete coin${incomplete === 1 ? '' : 's'}: complete or remove ${incomplete === 1 ? 'it' : 'them'} first.`;
         }
