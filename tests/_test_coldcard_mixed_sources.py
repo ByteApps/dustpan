@@ -279,6 +279,10 @@ def sweep(browser, base, w, cli, tag, title, sources, outputs, app_js=None,
                 if not test(f"{tag} {what}", "psbt" in got, got):
                     return None
                 check_prime_view(tag, w, cli, unsigned, got)
+                own = prime_inputs(w, decode(cli, unsigned))  # not from Prime's file: key origins may be gone there
+                left = unfinished(own, decode(cli, base64.b64decode(got["psbt"]).hex()))
+                test(f"{tag} {what}: each of its own inputs is finalized, without a partial signature", own and not left,
+                     (own, left))
                 files.append(os.path.join(tmp, name))
                 with open(files[-1], "wb") as f:
                     f.write(base64.b64decode(got["psbt"]))
@@ -353,6 +357,14 @@ def prime_inputs(w, decoded):
 
 def decode(cli, psbt_hex):
     return cli.run_json("decodepsbt", base64.b64encode(bytes.fromhex(psbt_hex)).decode())
+
+
+def unfinished(numbers, decoded):
+    """Which of these inputs are not finalized, or still hold a partial signature."""
+    final, partial = ("final_scriptwitness", "final_scriptSig"), ("partial_signatures", "taproot_key_path_sig")
+    inputs = decoded["inputs"]
+    return [i for i in numbers if i >= len(inputs) or not any(inputs[i].get(f) for f in final)
+            or any(f in inputs[i] for f in partial)]
 
 
 def check_strict_refusal(tag, w, cli, unsigned):

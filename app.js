@@ -4246,7 +4246,7 @@
     }
 
     // What is wrong with finalized input i, or null. prevouts: { script, value } or
-    // null per input. Its sighash type was judged before (checkPsbtSighashes()).
+    // null per input. Judges the sighash type and refuses a high S itself.
     function finalizedInputProblem(psbt, tx, i, prevouts) {
       const inp = psbt.data.inputs[i];
       const MISSING = 'was finished by the signer, but its amount and address are not known here. ' +
@@ -4259,8 +4259,11 @@
       const scriptSig = Buffer.from(inp.finalScriptSig || []);
       const witness = inp.finalScriptWitness ? parseWitnessStack(inp.finalScriptWitness) : [];
       const ecdsa = (sig, pubkey, hashFor) => {
+        const problem = ecdsaSigProblem(sig);
+        if (problem) return problem;
         const rs = compactSignature(sig);
-        return rs && ecc.verify(hashFor(sig[sig.length - 1]), pubkey, rs) ? null : INVALID;
+        // Strict: nodes do not relay a high S.
+        return rs && ecc.verify(hashFor(0x01), pubkey, rs, true) ? null : INVALID;
       };
       const isHash = (pubkey, hash) => Buffer.from(bitcoin.crypto.hash160(pubkey)).toString('hex') === hash;
 
@@ -4268,7 +4271,8 @@
         if (scriptSig.length || witness.length !== 1) return SHAPE;  // key path only
         if (prevouts.includes(null)) return MISSING.replace('its amount and address are', 'the amount and address of every input are');
         const sig = witness[0];
-        if (sig.length !== 64 && sig.length !== 65) return SHAPE;
+        const problem = schnorrSigProblem(sig);
+        if (problem) return problem;
         const hash = tx.hashForWitnessV1(i, prevouts.map(o => o.script), prevouts.map(o => BigInt(o.value)), sig.length === 65 ? sig[64] : 0);
         return ecc.verifySchnorr(hash, script.subarray(2), sig.slice(0, 64)) ? null : INVALID;
       }
@@ -6712,7 +6716,7 @@
         outputOriginFields, knownOriginFor, setHdFingerprint, clearHdOrigins, gatherInputs, outpointsOnPage,
         // Sighash policy
         sighashName, isStrictDerSignature, checkPsbtSighashes, checkFinalTxSighashes, checkFinalTx,
-        checkPrevoutsAgree, foreignPsbtTotals,
+        checkPrevoutsAgree, foreignPsbtTotals, finalizedInputProblem,
         // Form changed after Create
         formChangedSinceCreate, formChangedQuestion,
         get createdForm() { return createdForm; },
