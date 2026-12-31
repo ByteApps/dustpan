@@ -15,7 +15,7 @@ index.html's own window.__OFFLINE_BUILD__ guards (see CLAUDE.md's "Offline
 build (Tails)" section) do the rest at runtime.
 
 What gets inlined:
-  - app.js, vendor/deps.js and qr_generator.js -> inline <script> blocks
+  - app.js, vendor/deps.js, qr_generator.js and ur_decoder.js -> inline <script> blocks
     (verbatim file contents, with any literal `</script` sequence escaped --
     see escape_script_close()).
   - index.html's strict online Content-Security-Policy meta tag -> the
@@ -68,6 +68,7 @@ ROOT = Path(__file__).resolve().parent.parent
 INDEX_HTML = ROOT / "index.html"
 APP_JS = ROOT / "app.js"
 QR_GENERATOR = ROOT / "qr_generator.js"
+UR_DECODER = ROOT / "ur_decoder.js"
 VENDOR_DEPS = ROOT / "vendor" / "deps.js"
 FAVICON = ROOT / "assets" / "favicon.svg"
 DECODER_DIR = ROOT / "psbt-decoder"
@@ -255,6 +256,10 @@ def build() -> str:
     qr_js = escape_script_close(read_text(QR_GENERATOR), "qr_generator.js")
     html = replace_exact(html, '<script src="qr_generator.js"></script>',
                           f"<script>\n{qr_js}\n</script>", "index.html")
+
+    ur_js = escape_script_close(read_text(UR_DECODER), "ur_decoder.js")
+    html = replace_exact(html, '<script src="ur_decoder.js"></script>',
+                          f"<script>\n{ur_js}\n</script>", "index.html")
 
     vendor_js = escape_script_close(read_text(VENDOR_DEPS), "vendor/deps.js")
     html = replace_exact(html, '<script src="vendor/deps.js"></script>',

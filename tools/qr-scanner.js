@@ -80,6 +80,11 @@ function scan() {
         const encoding = code.data[3];
         info += `<span class="label">BBQr type:</span> ${type} (P=PSBT, T=Transaction)\n`;
         info += `<span class="label">BBQr encoding:</span> ${encoding}\n`;
+      } else if (/^ur:[a-z0-9-]+\//i.test(code.data)) {
+        const [, type, part] = code.data.toLowerCase().match(/^ur:([a-z0-9-]+)\/(\d+-\d+(?=\/))?/);
+        info += `<span class="label">Detected:</span> UR frame\n`;
+        info += `<span class="label">UR type:</span> ${type} (crypto-psbt, psbt=PSBT)\n`;
+        info += `<span class="label">UR part:</span> ${part || 'single'}\n`;
       } else if (/^[0-9a-fA-F]+$/.test(code.data) && code.data.length % 2 === 0) {
         const hexBytes = [];
         for (let i = 0; i < code.data.length; i += 2) {

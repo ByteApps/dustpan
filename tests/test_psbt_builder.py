@@ -17,6 +17,7 @@ import http.server
 import json
 import math
 import os
+import random
 import re
 import socket
 import subprocess
@@ -24,6 +25,7 @@ import sys
 import threading
 import time
 import traceback
+import zlib
 
 from playwright.sync_api import sync_playwright
 
@@ -92,6 +94,83 @@ def start_http_server(port):
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     return httpd
+
+
+# ============================================================
+# UR codes (section 28b)
+# ============================================================
+
+def ur_vectors():
+    with open(os.path.join(_TEST_DIR, "fixtures", "ur_vectors.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def ur_words(data):
+    """Minimal bytewords with their CRC, for codes no honest encoder makes."""
+    with open(os.path.join(_PROJECT_ROOT, "ur_decoder.js"), encoding="utf-8") as f:
+        words = re.findall(r"\b[a-z]{4}\b", re.search(r"const WORDS =(.*?);", f.read(), re.S).group(1))
+    return "".join(words[b][0] + words[b][3] for b in data + zlib.crc32(data).to_bytes(4, "big"))
+
+
+def cbor_head(major, n):
+    for info, size in ((None, 0), (24, 1), (25, 2), (26, 4), (27, 8)):
+        if n < (24 if info is None else 1 << 8 * size):
+            return bytes([major << 5 | (n if info is None else info)]) + (b"" if info is None else n.to_bytes(size, "big"))
+
+
+def ur_part(seq, total, length, checksum, data, kind="crypto-psbt", url=None, tail=b""):
+    body = b"\x85" + b"".join(cbor_head(0, n) for n in (seq, total, length, checksum)) + cbor_head(2, len(data)) + data + tail
+    return f"ur:{kind}/{url or f'{seq}-{total}'}/{ur_words(body)}"
+
+
+def ur_sweep(pg, sweep, start=0):
+    """Creates the sweep of two Taproot coins, lets SeedSigner's codes be scanned, combines."""
+    pg.select_option("#network", "testnet")
+    pg.evaluate("""s => {
+        document.getElementById('utxoContainer').innerHTML = '';
+        document.getElementById('outputContainer').innerHTML = '';
+        for (const r of s.rows) window._fn.addFetchedInput(r.txid, r.vout, r.value, r.script, r.address,
+            { xfp: s.xfp, path: r.path, pubkey: r.pubkey, xpub: s.xpub });
+        window._fn.addOutput(null, s.output.address, s.output.value);
+        document.querySelectorAll('.tip-preset').forEach(b => b.classList.remove('active'));
+        document.querySelector('.tip-preset[data-pct="0"]').classList.add('active');
+        document.getElementById('tipSats').value = '';
+        document.getElementById('softwareSignerOverride').checked = false;
+        window._fn.setLocktimeMode('none');
+    }""", sweep)
+    pg.fill("#feeRate", "1")
+    pg.click("#createPsbt")
+    psbt_shown(pg)
+    unsigned = pg.evaluate("() => window._fn.lastPsbt && window._fn.lastPsbt.toBase64()")
+    if not sweep.get("frames"):
+        return {"unsigned": unsigned}
+    pg.evaluate("() => window._fn.showCard('cardBroadcast')")
+    texts = []
+    for frame in sweep["frames"][start:]:
+        texts.append(pg.evaluate("""f => {
+            window._fn.handleScannedQR(f.toUpperCase(), []);
+            return document.getElementById('qrScanProgress').textContent;
+        }""", frame))
+        if "complete" in texts[-1]:
+            break
+    items = pg.evaluate("""() => window._fn.psbtAccumulator.map(i =>
+        [i.label, i.source, window._Buffer.from(i.data).toString('base64')])""")
+    pg.click("#combinePsbt")
+    try:
+        pg.wait_for_function("() => window._fn.finalTxHex", timeout=10000)
+    except Exception:
+        pass
+    # The signatures are checked here once more, against the coins of the rows
+    final = pg.evaluate("""s => {
+        const hex = window._fn.finalTxHex;
+        if (!hex) return { said: document.getElementById('cardBroadcast').innerText.slice(0, 400) };
+        const tx = window._bitcoin.Transaction.fromHex(hex), B = window._Buffer;
+        const scripts = s.rows.map(r => B.from(r.script, 'hex')), values = s.rows.map(r => BigInt(r.value));
+        return { outs: tx.outs.map(o => Number(o.value)), signed: tx.ins.map((input, i) =>
+            input.witness.length === 1 && input.witness[0].length === 64 && window._ecc.verifySchnorr(
+                tx.hashForWitnessV1(i, scripts, values, 0), scripts[i].slice(2), input.witness[0])) };
+    }""", sweep)
+    return {"unsigned": unsigned, "texts": texts, "items": items, "final": final}
 
 
 # ============================================================
@@ -1436,6 +1515,234 @@ def run_tests(page, base_url):
     test("handleScannedQR: undecodable version-1 hex rejected",
          final_tx_v1 is None,
          f"got {final_tx_v1[:20] if final_tx_v1 else None}")
+
+    # ========================================================
+    section("28b. UR codes: SeedSigner, Passport")
+    # ========================================================
+    # The valid codes were made by SeedSigner's encoder or stand in the specification
+    # (tests/fixtures/make_ur_vectors.py); only the malformed ones are made here.
+    ur = ur_vectors()
+    spec, ten, hundred, other = ur["spec"], ur["ten"], ur["hundred"], ur["other"]
+    page.evaluate("""() => {
+        const U = window.URDecoder, hex = b => window._Buffer.from(b).toString('hex');
+        window._ur = {
+            hex, sorted: a => a.slice().sort((x, y) => x - y),
+            rng: text => U.xoshiro256(new TextEncoder().encode(text)),
+            // Each list of frames goes to a decoder of its own
+            run: lists => lists.map(frames => {
+                const decoder = U.create(), results = [];
+                for (const frame of frames) {
+                    const r = decoder.receive(frame);
+                    results.push(r.bytes ? { ...r, bytes: hex(r.bytes) } : r);
+                    if (r.state === 'complete') break;
+                }
+                return { used: results.length, last: results.at(-1), results };
+            }),
+        };
+    }""")
+
+    def ur_run(*lists):
+        return page.evaluate("lists => window._ur.run(lists)", list(lists))
+
+    got = page.evaluate("""spec => {
+        const U = window.URDecoder, { rng, sorted, hex } = window._ur;
+        const times = (n, f) => Array.from({ length: n }, (_, i) => f(i));
+        const next = rng('Wolf'), ints = rng('Wolf'), samples = rng('Wolf'), shuffles = rng('Wolf');
+        const sampler = U.aliasSampler([1, 2, 4, 8]);
+        return {
+            wolf_next_mod_100: times(100, () => Number(next.next() % 100n)),
+            wolf_int_1_10: times(100, () => ints.nextInt(1, 10)),
+            wolf_sampler_1_2_4_8: times(500, () => sampler(samples)),
+            wolf_shuffles_1_10: times(10, () => U.shuffledStart(times(10, i => i + 1), 10, shuffles)),
+            wolf_degrees_11: times(200, i => U.chooseDegree(11, rng('Wolf-' + (i + 1)))),
+            fragments_11: times(30, i => sorted(U.chooseFragments(i + 1, 11, spec.fragments_11_checksum))),
+            bytewords_hex: hex(U.decodeBytewords(spec.bytewords)),
+        };
+    }""", spec)
+    for key, value in got.items():
+        test(f"UR specification: {key}", value == spec[key], f"{str(value)[:120]}")
+    single, multi = ur_run([spec["single_ur"]], spec["multi_ur"])
+    test("UR specification: the single-part code", single["last"].get("bytes") == spec["single_hex"], f"{single['last']}")
+    test("UR specification: the code in 9 parts", multi["last"].get("bytes") == spec["multi_hex"] and multi["used"] == 9)
+
+    for checksum, expected in ur["choices"].items():
+        got = page.evaluate("""checksum => Array.from({ length: 120 }, (_, l) => window._ur.hex(window._bitcoin.crypto.sha256(
+            window._Buffer.from(Array.from({ length: 400 }, (_, s) =>
+                window._ur.sorted(window.URDecoder.chooseFragments(s + 1, l + 1, checksum)).join()).join(';')))).slice(0, 16))""",
+                            int(checksum))
+        wrong = [i + 1 for i in range(120) if got[i] != expected[i]]
+        test(f"UR: same fragments as SeedSigner, parts 1-400 of 1-120 (checksum {checksum})", wrong == [], f"seqLen {wrong[:5]}")
+
+    # --- every way a good code can be filmed ---
+    rnd = random.Random(7)
+    lossy = [f for f in hundred["frames"] if rnd.random() < 0.5]
+    mixed_up = rnd.sample(ten["frames"], len(ten["frames"]))
+    repeated = [f for f in ten["frames"] for _ in range(3)]
+    runs = ur_run([ur["single"]["frame"]], ten["frames"], [f.upper() for f in ten["frames"]], ur["ten_psbt_type"], ur["ten_bytes_type"],
+                  ten["frames"][10:], hundred["frames"], hundred["frames"][100:], lossy, mixed_up, repeated,
+                  [f for f in ten["frames"] for f in (f, ten["frames"][0])])
+    for (name, whole, most), run in zip((
+            ("one part", ur["single"], 1), ("10 parts", ten, 10), ("upper case, as in the QR code", ten, 10), ("type psbt", ten, 10),
+            ("type bytes", ten, 10), ("10 parts, only mixed ones seen", ten, 20), ("100 parts", hundred, 100),
+            ("100 parts, only mixed ones seen", hundred, 130), ("100 parts, half of the frames lost", hundred, 140),
+            ("random order", ten, 25), ("each frame three times", ten, 30), ("the first frame again and again", ten, 20)), runs):
+        test(f"UR: {name}", run["last"]["state"] == "complete" and run["last"].get("bytes") == whole["hex"] and run["used"] <= most,
+             f"{run['used']} frames, {str(run['last'])[:150]}")
+    counts = [(r["useful"], r["recovered"]) for r in runs[7]["results"][:-1]]
+    test("UR: progress never goes back, and solved parts are never more than useful ones",
+         counts == sorted(counts) and all(r <= u < 100 for u, r in counts), f"{counts[-3:]}")
+
+    # --- damaged and hostile frames, each in the middle of a good scan ---
+    frames = ten["frames"]
+    whole = bytes.fromhex(ten["hex"])
+    message = cbor_head(2, len(whole)) + whole
+    crc, size = zlib.crc32(message), len(message)
+    step = math.ceil(size / 10)
+    piece = message[4 * step:5 * step]
+    test("UR: a frame built here equals SeedSigner's (so the bad ones below are bad for one reason)",
+         ur_part(5, 10, size, crc, piece) == frames[4])
+    head = b"\x85" + b"".join(cbor_head(0, n) for n in (5, 10, size, crc))
+    bad = {
+        "one letter changed": frames[4][:60] + ("a" if frames[4][60] != "a" else "b") + frames[4][61:],
+        "two letters swapped": frames[4][:-2] + frames[4][-1] + frames[4][-2],
+        "cut short": frames[4][:-8],
+        "odd number of letters": frames[4][:-1],
+        "no content": "ur:crypto-psbt/5-10/",
+        "no words": "ur:crypto-psbt",
+        "spaces": frames[4].replace("/lp", "/ lp"),
+        "too many path parts": frames[4] + "/" + frames[4].split("/")[2],
+        "part number unlike the content": ur_part(5, 10, size, crc, piece, url="6-10"),
+        "part count unlike the content": ur_part(5, 10, size, crc, piece, url="5-11"),
+        "part 0": ur_part(0, 10, size, crc, piece),
+        "0 parts": ur_part(5, 0, size, crc, piece),
+        "part number above 32 bits": ur_part(2 ** 32, 10, size, crc, piece),
+        "count does not match the length": ur_part(5, 12, size, crc, piece),
+        "length 0": ur_part(5, 10, 0, crc, piece),
+        "empty fragment": ur_part(5, 10, size, crc, b""),
+        "bytes after the frame": ur_part(5, 10, size, crc, piece, tail=b"\x00"),
+        "array of 6": "ur:crypto-psbt/5-10/" + ur_words(b"\x86" + head[1:] + cbor_head(2, len(piece)) + piece + b"\x00"),
+        "endless array": "ur:crypto-psbt/5-10/" + ur_words(b"\x9f" + head[1:] + cbor_head(2, len(piece)) + piece + b"\xff"),
+        "nested arrays": "ur:crypto-psbt/5-10/" + ur_words(b"\x85" * 1500),
+        "endless byte string": "ur:crypto-psbt/5-10/" + ur_words(head + b"\x5f\x41\x00\xff"),
+        "byte string longer than the frame": "ur:crypto-psbt/5-10/" + ur_words(head + b"\x5a\xff\xff\xff\xff" + piece),
+        "number in a longer form": "ur:crypto-psbt/5-10/" + ur_words(
+            b"\x85\x18\x05" + head[2:] + cbor_head(2, len(piece)) + piece),
+        "negative number": "ur:crypto-psbt/5-10/" + ur_words(b"\x85\x24" + head[2:] + cbor_head(2, len(piece)) + piece),
+        "text for bytes": "ur:crypto-psbt/5-10/" + ur_words(head + cbor_head(3, len(piece)) + piece),
+        "10,000 letters": "ur:crypto-psbt/5-10/" + "ae" * 5000,
+        "one part that is no byte string": "ur:crypto-psbt/" + ur_words(b"\x81\x00"),
+        "one part, tagged": "ur:crypto-psbt/" + ur_words(b"\xd9\x01\x36" + message),
+        "one of one, wrong checksum": ur_part(1, 1, size, crc ^ 1, message),
+    }
+    too_large = {
+        "4 billion parts": ur_part(5, 2 ** 32 - 1, 2 ** 32 - 1, crc, b"\x00"),
+        "4,001 parts": ur_part(5, 4001, 4001, crc, b"\x00"),
+        "4 GB": ur_part(5, 4000, 2 ** 32 - 1, crc, piece),
+        "2 MB and 1 byte": ur_part(5, 2100, 2 * 1024 * 1024 + 6, crc, b"\x00" * 999),
+    }
+    names = [*bad, *too_large]
+    runs = ur_run(*[frames[:4] + [f] + frames[4:] for f in (bad | too_large).values()])
+    for name, run in zip(names, runs):
+        reason = "too-large" if name in too_large else "unreadable"
+        test(f"UR refused, progress kept: {name}", run["results"][4] == {"state": "refused", "reason": reason}
+             and run["used"] == 11 and run["last"].get("bytes") == ten["hex"], f"{run['used']} {str(run['results'][4])[:120]}")
+    odd = page.evaluate("""() => { const d = window.URDecoder.create();
+        return [null, undefined, 5, {}, '', 'ur:', 'UR:/', 'ur:' + 'a'.repeat(1e6)].map(x => d.receive(x).state); }""")
+    test("UR: anything that is no text of a UR is refused, nothing is thrown", odd == ["refused"] * 8, f"{odd}")
+
+    # A part with a good frame but wrong content is noticed when all are there; then it starts again.
+    poisoned = [ur_part(5, 10, size, crc, bytes(len(piece))) if i == 4 else f for i, f in enumerate(frames[:10])]
+    run = ur_run(poisoned + frames)[0]
+    test("UR: a forged part never gives a PSBT; the scan starts again and succeeds",
+         run["results"][9] == {"state": "refused", "reason": "damaged"} and run["used"] == 20
+         and run["last"].get("bytes") == ten["hex"], f"{run['used']} {str(run['results'][9])[:100]}")
+
+    # --- another code ---
+    near = {"checksum": ur_part(5, 10, size, crc ^ 1, piece), "length": ur_part(5, 10, size - 1, crc, piece),
+            "fragment length and count": ur_part(5, 5, size, crc, message[:2 * step]),
+            "type": frames[4].replace("crypto-psbt", "psbt"), "whole message": other["frames"][4]}
+    runs = ur_run(*[frames[:5] + [f, f, f] + frames[5:] for f in near.values()])
+    for name, run in zip(near, runs):
+        test(f"UR: one stray frame with another {name} changes nothing", run["used"] == 13 and run["last"].get("bytes") == ten["hex"]
+             and all(r["useful"] == 5 for r in run["results"][4:8]), f"{run['used']}")
+    switch, back, between = ur_run(
+        frames[:9] + other["frames"], frames[:9] + other["frames"][:3] + frames,
+        [f for pair in zip(frames[:10], other["frames"][:10]) for f in pair])
+    test("UR: another code is taken up at its second frame, from its first one on",
+         switch["used"] == 19 and switch["last"].get("bytes") == other["hex"] and switch["results"][10]["useful"] == 2, f"{switch['used']}")
+    test("UR: and back again", back["used"] == 22 and back["last"].get("bytes") == ten["hex"], f"{back['used']}")
+    test("UR: two codes in turn are never mixed", between["last"].get("bytes") == ten["hex"], f"{str(between['last'])[:100]}")
+    lone = page.evaluate("""([frames, single]) => { const d = window.URDecoder.create();
+        frames.slice(0, 5).forEach(d.receive);
+        return [d.receive(single).state, d.receive(frames[5]).useful]; }""", [frames, spec["single_ur"]])
+    test("UR: a complete one-part code leaves the parts of another alone", lone == ["complete", 6], f"{lone}")
+
+    # --- work per frame at the largest size; the limit is generous, the numbers are printed ---
+    cost = page.evaluate("""frames => { const d = window.URDecoder.create(); let worst = 0, state;
+        for (const f of frames) { const t = performance.now(); state = d.receive(f).state; worst = Math.max(worst, performance.now() - t); }
+        return [state, Math.round(worst * 10) / 10]; }""",
+                         [ur_part(4001 + i, 4000, 4000 * 500, 7, bytes(500)) for i in range(60)])
+    test("UR: a mixed frame of 2 MB in 4,000 parts takes under 250 ms", cost[0] == "progress" and cost[1] < 250, f"{cost}")
+    print(f"    (worst frame: {cost[1]} ms)")
+
+    # --- on the page ---
+    def scan(*texts):
+        return page.evaluate("""texts => texts.map(t => { window._fn.handleScannedQR(t, []);
+            return [document.getElementById('qrScanProgress').textContent, document.getElementById('qrProgressBar').style.width]; })""",
+                             list(texts))
+
+    page.evaluate("() => { window._fn.stopQrScanner(); window._fn.psbtAccumulator.length = 0; document.getElementById('qrProgressBar').style.width = '0%'; }")
+    test("UR page: an unreadable code says so", "could not be read" in scan("UR:CRYPTO-PSBT/1-3/AE")[0][0])
+    said = scan(*[f.upper() for f in frames[:9]])
+    test("UR page: progress in the text and in the bar", said[2] == ["Recovered 3 of 10 parts", "30%"]
+         and page.evaluate("() => document.getElementById('qrProgressBarContainer').style.display") == "", f"{said[2]}")
+    test("UR page: a damaged frame leaves the progress on the screen", scan(bad["cut short"])[0] == ["Recovered 9 of 10 parts", "90%"])
+    test("UR page: no PSBT before the last part", page.evaluate("() => window._fn.psbtAccumulator.length") == 0)
+    test("UR page: complete", scan(frames[9])[0][0] == "UR scan complete!")
+    item = page.evaluate("""() => window._fn.psbtAccumulator.map(i => [i.label, i.source, window._ur.hex(i.data)])""")
+    test("UR page: the PSBT is in the list", item == [["UR scan (10 parts, PSBT)", "qr", ten["hex"]]], f"{str(item)[:120]}")
+    test("UR page: the list shows it", "UR scan (10 parts, PSBT)" in page.text_content("#psbtList"))
+    test("UR page: the scanner is closed", page.evaluate("() => document.getElementById('qrScannerArea').style.display") == "none")
+    scan(ur["single"]["frame"])
+    test("UR page: one part", page.evaluate("() => window._fn.psbtAccumulator.at(-1).label") == "UR scan (1 part, PSBT)")
+
+    account = "UR:CRYPTO-ACCOUNT/1-4/LPADAA"
+    test("UR page: an account is named", scan(account)[0][0] == "This QR code is an account (crypto-account), not a signed PSBT")
+    test("UR page: a seed is named, its content is not", scan(f"ur:crypto-seed/{ur_words(b'secret')}")[0][0]
+         == "This QR code is a seed (crypto-seed), not a signed PSBT")
+    test("UR page: an unknown type is named", scan("ur:constructor/aeae")[0][0]
+         == "This QR code is something else (constructor), not a signed PSBT")
+    test("UR page: other data of type bytes is no PSBT", scan(*ur["text_bytes_type"])[-1]
+         == ["This QR code holds other data (bytes), not a PSBT", "0%"])
+    test("UR page: too large", "too large" in scan(too_large["4 GB"])[0][0])
+    test("UR page: none of these reached the list", page.evaluate("() => window._fn.psbtAccumulator.length") == 2)
+
+    scan(*frames[:9])
+    page.evaluate("() => window._fn.stopQrScanner()")
+    test("UR page: stopping the scanner forgets the parts", scan(frames[9])[0][0] == "Recovered 1 of 10 parts")
+    page.evaluate("() => window._fn.resetAll()")
+    test("UR page: Reset forgets the parts", scan(frames[8])[0][0] == "Recovered 1 of 10 parts")
+    # The camera button starts afresh as well
+    page.evaluate("""() => { navigator.mediaDevices.getUserMedia = () => new Promise(() => {}); window._fn.startQrScanner(); }""")
+    test("UR page: starting the scanner forgets the parts", scan(frames[7])[0] == ["Recovered 1 of 10 parts", "10%"])
+    page.evaluate("() => { delete navigator.mediaDevices.getUserMedia; window._fn.resetAll(); }")
+
+    # --- a sweep signed by SeedSigner ---
+    sweep = ur["sweep"]
+    sweep_page = page.context.new_page()
+    sweep_page.add_init_script("window.__TEST_MODE__ = true;")
+    sweep_said = []
+    on_dialog(sweep_page, lambda d: (sweep_said.append(d.message), d.accept()))
+    sweep_page.route("**/*mempool.space/**", lambda route, req: route.fulfill(status=404, body="not found"))
+    sweep_page.goto(base_url)
+    sweep_page.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
+    done = ur_sweep(sweep_page, sweep, start=2)
+    test("UR sweep: the page makes the PSBT that SeedSigner signed", done["unsigned"] == sweep["unsigned"], f"{sweep_said}")
+    test("UR sweep: scanned from the third frame on", done["items"] == [[f"UR scan ({sweep['parts']} parts, PSBT)", "qr", sweep["signed"]]],
+         f"{done['texts'][-2:]}")
+    test("UR sweep: combined into a final transaction with two valid signatures",
+         done["final"] == {"outs": [sweep["output"]["value"]], "signed": [True, True]}, f"{done['final']} {sweep_said}")
+    sweep_page.close()
 
     # ========================================================
     section("29. PSBT Accumulator List")
@@ -4528,6 +4835,12 @@ def run_tests(page, base_url):
     offline_page.click("#createPsbt")
     test("offline: a question is asked in the page, and no creates nothing", len(offline_asked) == 1 and offline_asked[0][0] == "confirm"
          and offline_asked[0][1].startswith("The fee rate is 1001 sat/vB") and not offline_page.is_visible("#psbtResult"), f"{offline_asked}")
+
+    # --- (g) SeedSigner's codes, in the one file ---
+    offline_page.evaluate("() => window._fn.resetAll()")
+    done = ur_sweep(offline_page, ur["sweep"])
+    test("offline: a sweep signed by SeedSigner is scanned as UR and combined", done["unsigned"] == ur["sweep"]["unsigned"]
+         and done["final"] == {"outs": [ur["sweep"]["output"]["value"]], "signed": [True, True]}, f"{done['texts'][-1:]} {done['final']} {offline_asked}")
 
     # Nothing above -- Create, the srcdoc assignment, or the postMessage
     # round trip -- fired a single network request.

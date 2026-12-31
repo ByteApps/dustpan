@@ -18,7 +18,7 @@ allowlisted line is safe). If you add a new dependency and the audit starts fail
 the matched line yourself before touching ALLOWLIST -- a reachable fetch()/postMessage()/etc.
 is a real problem to report, not something to allowlist away.
 
-FIRST-PARTY FILES (index.html, app.js, qr_generator.js, donate.js, tools/qr-scanner.html,
+FIRST-PARTY FILES (index.html, app.js, qr_generator.js, ur_decoder.js, donate.js, tools/qr-scanner.html,
 tools/qr-scanner.js): when scanned by name (see FIRST_PARTY_BASENAMES), a separate, much
 smaller FIRST_PARTY_PATTERNS table is used instead
 of PATTERNS -- these files legitimately call fetch/localStorage/getUserMedia/etc. themselves, so
@@ -59,6 +59,7 @@ DEFAULT_FILES = [
     ROOT / "index.html",
     ROOT / "app.js",
     ROOT / "qr_generator.js",
+    ROOT / "ur_decoder.js",
     ROOT / "donate.js",
     ROOT / "tools" / "qr-scanner.html",
     ROOT / "tools" / "qr-scanner.js",
@@ -66,7 +67,7 @@ DEFAULT_FILES = [
 
 # Basenames scanned with FIRST_PARTY_PATTERNS instead of PATTERNS -- see the module docstring.
 FIRST_PARTY_BASENAMES = {
-    "index.html", "app.js", "qr_generator.js", "donate.js",
+    "index.html", "app.js", "qr_generator.js", "ur_decoder.js", "donate.js",
     "qr-scanner.html", "qr-scanner.js",
 }
 
@@ -163,7 +164,7 @@ def is_allowlisted(label: str, line_text: str) -> bool:
 
 
 # --------------------------------------------------------------------------------------
-# first-party pattern table (index.html, qr_generator.js, tools/qr-scanner.html)
+# first-party pattern table (index.html, qr_generator.js, ur_decoder.js, tools/qr-scanner.html)
 # --------------------------------------------------------------------------------------
 # Deliberately NOT the vendor PATTERNS table: these files legitimately call fetch(),
 # localStorage, getUserMedia, WebSocket-adjacent QR-scanning code, etc. themselves, so that
