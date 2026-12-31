@@ -51,7 +51,7 @@ def has_simulator():
         return False
 
 # The security suite runs in parts side by side: see PARTS in test_security_hardening.py.
-SECURITY_PARTS = ["base", "signing", "large", "clicks", "backend"]
+SECURITY_PARTS = ["base", "signing", "large", "clicks", "backend", "dialogs"]
 SECURITY = [f"security-{part}" for part in SECURITY_PARTS]
 
 

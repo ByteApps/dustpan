@@ -91,7 +91,7 @@ jobs:
       fail-fast: false
       matrix:
         # "security" is every part of that suite; each part must be in this list
-        suites: ["unit,pages,decoder-int,security-base", "security-signing,security-clicks", security-large, security-backend]
+        suites: ["unit,pages,decoder-int,security-base", "security-signing,security-clicks,security-dialogs", security-large, security-backend]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

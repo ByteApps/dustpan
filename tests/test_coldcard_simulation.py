@@ -43,6 +43,7 @@ import shutil
 from urllib.request import urlopen, Request
 from urllib.error import URLError
 
+from _dialogs import on_dialog
 from _suite_exit import finish as suite_finish, missing_prerequisite
 
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -546,7 +547,7 @@ def run_tests():
 
                 # Create PSBT
                 dialogs = []
-                page.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
+                on_dialog(page, lambda d: (dialogs.append(d.message), d.accept()))
 
                 page.click("#createPsbt")
                 page.wait_for_selector("#psbtResult", state="visible", timeout=30000)

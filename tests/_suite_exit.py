@@ -3,6 +3,7 @@
 Every suite CI runs must:
   - exit non-zero on an uncaught exception / traceback path
   - exit non-zero when zero tests ran
+  - exit non-zero when a native dialog appeared (the page has its own, see _dialogs.py)
   - exit non-zero when a required prerequisite is missing (do not SKIP with 0)
 
 Call ``finish(pass_count, fail_count, failures=...)`` at the end of ``main``.
@@ -20,6 +21,10 @@ def missing_prerequisite(message: str, code: int = 2) -> None:
 
 
 def finish(pass_count: int, fail_count: int, failures=None, label: str = "RESULTS") -> None:
+    # Only suites with a browser load it: the others run where Playwright is not installed.
+    dialogs = sys.modules["_dialogs"].native_dialogs() if "_dialogs" in sys.modules else []
+    failures = list(failures or []) + dialogs
+    fail_count += len(dialogs)
     print(f"\n{'=' * 60}")
     print(f"  {label}: {pass_count} passed, {fail_count} failed")
     print(f"{'=' * 60}")

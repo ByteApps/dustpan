@@ -31,8 +31,9 @@ import traceback
 from urllib.request import urlopen, Request
 from urllib.error import URLError
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
+from _dialogs import on_dialog
 from _suite_exit import finish as suite_finish, missing_prerequisite
 
 # ============================================================
@@ -211,6 +212,19 @@ def clear_tip(page):
     }""")
 
 
+def click_broadcast(page):
+    """Click Broadcast and wait for the node's answer. A click that the page ignores gets none and fails the test."""
+    page.click("#broadcastTx")
+    started = time.monotonic()
+    try:
+        page.wait_for_function("() => document.getElementById('broadcastResult').textContent.trim()", timeout=30000)
+    except PlaywrightTimeoutError:
+        print("    no answer:", page.evaluate("() => { const b = document.getElementById('broadcastTx'); return [b.textContent, b.disabled]; }"))
+    if time.monotonic() - started > 3:
+        print(f"    the answer took {time.monotonic() - started:.1f} s")
+    page.wait_for_timeout(1000)  # and any dialog that follows it
+
+
 def run_tests(page, base_url, cli, server_url):
     """Run the full E2E regtest test flow."""
 
@@ -335,7 +349,7 @@ def run_tests(page, base_url, cli, server_url):
 
     # Set up a single dialog handler for the entire test
     all_dialogs = []
-    page.on("dialog", lambda d: (all_dialogs.append(d.message), d.accept()))
+    on_dialog(page, lambda d: (all_dialogs.append(d.message), d.accept()))
 
     # Click Create & Download and expect a file download
     clear_tip(page)
@@ -427,8 +441,7 @@ def run_tests(page, base_url, cli, server_url):
     # ========================================================
 
     all_dialogs.clear()
-    page.click("#broadcastTx")
-    page.wait_for_timeout(3000)
+    click_broadcast(page)
 
     test("no error dialog on broadcast", len(all_dialogs) == 0,
          f"got: {all_dialogs}")
@@ -549,7 +562,7 @@ def run_tests(page, base_url, cli, server_url):
 
     # Re-register dialog handler (page was reloaded)
     all_dialogs = []
-    page.on("dialog", lambda d: (all_dialogs.append(d.message), d.accept()))
+    on_dialog(page, lambda d: (all_dialogs.append(d.message), d.accept()))
 
     clear_tip(page)
     all_dialogs.clear()
@@ -621,8 +634,7 @@ def run_tests(page, base_url, cli, server_url):
     # ========================================================
 
     all_dialogs.clear()
-    page.click("#broadcastTx")
-    page.wait_for_timeout(3000)
+    click_broadcast(page)
 
     test("serial: no error on broadcast", len(all_dialogs) == 0,
          f"got: {all_dialogs}")
@@ -744,7 +756,7 @@ def run_tests(page, base_url, cli, server_url):
 
     # Re-register dialog handler (page was reloaded)
     all_dialogs = []
-    page.on("dialog", lambda d: (all_dialogs.append(d.message), d.accept()))
+    on_dialog(page, lambda d: (all_dialogs.append(d.message), d.accept()))
 
     clear_tip(page)
     all_dialogs.clear()
@@ -813,8 +825,7 @@ def run_tests(page, base_url, cli, server_url):
     # ========================================================
 
     all_dialogs.clear()
-    page.click("#broadcastTx")
-    page.wait_for_timeout(3000)
+    click_broadcast(page)
 
     test("taproot: no error on broadcast", len(all_dialogs) == 0,
          f"got: {all_dialogs}")
@@ -929,7 +940,7 @@ def run_tests(page, base_url, cli, server_url):
 
     # Re-register dialog handler (page was reloaded)
     all_dialogs = []
-    page.on("dialog", lambda d: (all_dialogs.append(d.message), d.accept()))
+    on_dialog(page, lambda d: (all_dialogs.append(d.message), d.accept()))
 
     clear_tip(page)
     all_dialogs.clear()
@@ -998,8 +1009,7 @@ def run_tests(page, base_url, cli, server_url):
     # ========================================================
 
     all_dialogs.clear()
-    page.click("#broadcastTx")
-    page.wait_for_timeout(3000)
+    click_broadcast(page)
 
     test("taproot serial: no error on broadcast", len(all_dialogs) == 0,
          f"got: {all_dialogs}")
@@ -1197,8 +1207,7 @@ def run_tests(page, base_url, cli, server_url):
     # ========================================================
 
     all_dialogs.clear()
-    page.click("#broadcastTx")
-    page.wait_for_timeout(3000)
+    click_broadcast(page)
 
     test("wif broadcast: no error on broadcast", len(all_dialogs) == 0,
          f"got: {all_dialogs}")
@@ -1444,8 +1453,7 @@ def run_tests(page, base_url, cli, server_url):
     # ========================================================
 
     all_dialogs.clear()
-    page.click("#broadcastTx")
-    page.wait_for_timeout(3000)
+    click_broadcast(page)
 
     test("mixed broadcast: no error", len(all_dialogs) == 0,
          f"got: {all_dialogs}")

@@ -22,6 +22,7 @@ import urllib.parse
 
 from playwright.sync_api import sync_playwright
 
+from _dialogs import on_dialog
 from _suite_exit import finish as suite_finish
 from _txid import txid_of
 
@@ -284,7 +285,7 @@ def main():
                 else None,
             )
             dialogs = []
-            page.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
+            on_dialog(page, lambda d: (dialogs.append(d.message), d.accept()))
             install_api_mocks(page)
 
             section("GitHub Pages production-like domain root (non-localhost, no __TEST_MODE__)")

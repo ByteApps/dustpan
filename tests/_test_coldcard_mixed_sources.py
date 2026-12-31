@@ -35,6 +35,7 @@ sys.path.insert(0, _TEST_DIR)
 
 import coldcard_sim as sim
 import test_regtest_e2e as e2e
+from _dialogs import on_dialog
 from _suite_exit import finish, missing_prerequisite
 
 passed, failures = 0, []
@@ -143,7 +144,9 @@ def sweep(browser, base, w, cli, tag, title, sources, outputs, app_js=None,
     page, dialogs = browser.new_page(), []
     try:
         page.set_default_timeout(15000)
-        page.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
+        # An older app.js has native dialogs.
+        listen = (lambda f: page.on("dialog", f)) if app_js else (lambda f: on_dialog(page, f))
+        listen(lambda d: (dialogs.append(d.message), d.accept()))
         if app_js:
             page.route("**/app.js", lambda r: r.fulfill(body=app_js, content_type="text/javascript"))
         page.add_init_script("window.__TEST_MODE__ = true")
@@ -239,7 +242,7 @@ def sweep(browser, base, w, cli, tag, title, sources, outputs, app_js=None,
                                    arg=len(files))
         dialogs.clear()
         page.click("#combinePsbt")
-        # Finalizing is synchronous in the click handler; a refusal is a dialog.
+        # The click handler finalizes; a refusal is a dialog.
         page.wait_for_timeout(1000)
         final = page.evaluate("() => document.getElementById('combinedResult').textContent.trim()")
         if sighash is not None:

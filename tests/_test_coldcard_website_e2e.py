@@ -33,6 +33,8 @@ import time
 import traceback
 from urllib.request import urlopen, Request
 
+from _dialogs import native_dialogs, on_dialog
+
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.dirname(_TEST_DIR)
 
@@ -224,7 +226,7 @@ def run_tests():
 
         # Auto-accept dialogs (e.g. missing XFP warning)
         _dialogs = []
-        page.on("dialog", lambda d: (_dialogs.append(d.message), d.accept()))
+        on_dialog(page, lambda d: (_dialogs.append(d.message), d.accept()))
 
         # Select testnet4 (static server auto-selects testnet4, but be explicit)
         page.select_option("#network", "testnet")
@@ -532,6 +534,8 @@ def main():
     print("=" * 60)
 
     run_tests()
+    if native_dialogs():
+        test("no native or unanswered dialog", False, "; ".join(native_dialogs()))
 
     print(f"\n{'='*60}")
     print(f"  Results: {_pass_count} passed, {_fail_count} failed")

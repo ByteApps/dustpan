@@ -46,6 +46,8 @@ from urllib.error import URLError
 
 from playwright.sync_api import sync_playwright
 
+from _dialogs import native_dialogs, on_dialog
+
 # ============================================================
 # Configuration
 # ============================================================
@@ -411,7 +413,7 @@ def recover_funds():
                 }}""")
 
                 all_dialogs = []
-                page.on("dialog", lambda d: (all_dialogs.append(d.message), d.accept()))
+                on_dialog(page, lambda d: (all_dialogs.append(d.message), d.accept()))
 
                 psbt_bin = create_and_download_psbt(page, all_dialogs)
                 psbt_b64 = base64.b64encode(psbt_bin).decode("ascii")
@@ -535,7 +537,7 @@ def run_tests(page, base_url, main_wif, main_address):
 
     # Dialog handler
     all_dialogs = []
-    page.on("dialog", lambda d: (all_dialogs.append(d.message), d.accept()))
+    on_dialog(page, lambda d: (all_dialogs.append(d.message), d.accept()))
 
     # Create & download PSBT
     fund_psbt_bin = create_and_download_psbt(page, all_dialogs)
@@ -623,7 +625,7 @@ def run_tests(page, base_url, main_wif, main_address):
 
     # Re-register dialog handler (page was reloaded)
     all_dialogs = []
-    page.on("dialog", lambda d: (all_dialogs.append(d.message), d.accept()))
+    on_dialog(page, lambda d: (all_dialogs.append(d.message), d.accept()))
 
     return_psbt_bin = create_and_download_psbt(page, all_dialogs)
     test("return: PSBT created", return_psbt_bin[:5] == b"psbt\xff")
@@ -715,7 +717,7 @@ def run_tests(page, base_url, main_wif, main_address):
 
     # Re-register dialog handler (page was reloaded)
     all_dialogs = []
-    page.on("dialog", lambda d: (all_dialogs.append(d.message), d.accept()))
+    on_dialog(page, lambda d: (all_dialogs.append(d.message), d.accept()))
 
     serial_psbt_bin = create_and_download_psbt(page, all_dialogs)
     test("serial: PSBT created", serial_psbt_bin[:5] == b"psbt\xff")
@@ -875,6 +877,8 @@ def main():
             page.add_init_script("window.__TEST_MODE__ = true;")
 
             run_tests(page, base_url, main_wif, main_address)
+            if native_dialogs():
+                test("no native or unanswered dialog", False, "; ".join(native_dialogs()))
 
             browser.close()
 
