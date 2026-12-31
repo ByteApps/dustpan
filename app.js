@@ -425,7 +425,7 @@
       const progress = document.getElementById('qrScanProgress');
       bbqrParts = [];
       urDecoder.reset();
-      document.getElementById('qrProgressBarContainer').style.display = 'none';
+      document.getElementById('qrProgressBarContainer').style.visibility = 'hidden';
       document.getElementById('qrProgressBar').style.width = '0%';
       progress.textContent = 'Starting camera...';
       const session = pageSession;
@@ -594,7 +594,7 @@
         bbqrParts.push(data);
       }
       const scannedCount = bbqrParts.length;
-      barContainer.style.display = '';
+      barContainer.style.visibility = 'visible';
       bar.style.width = `${(scannedCount / totalParts) * 100}%`;
       progress.textContent = `Scanned ${scannedCount} of ${totalParts} parts`;
       if (scannedCount === totalParts) {
@@ -634,16 +634,16 @@
       const bar = document.getElementById('qrProgressBar');
       const result = urDecoder.receive(data);
       if (result.state === 'progress') {
-        document.getElementById('qrProgressBarContainer').style.display = '';
+        document.getElementById('qrProgressBarContainer').style.visibility = 'visible';
         // Mixed parts count in the bar at once, in the text when they are solved
         bar.style.width = `${(result.useful / result.total) * 100}%`;
         progress.textContent = `Recovered ${result.recovered} of ${result.total} parts`;
       } else if (result.state === 'other-type') {
         const name = Object.hasOwn(UR_TYPE_NAMES, result.type) ? UR_TYPE_NAMES[result.type] : 'something else';
-        progress.textContent = `This QR code is ${name} (${result.type}), not a signed PSBT`;
+        progress.textContent = `This QR code is ${name}, not a signed PSBT. Show the signed transaction on the device.`;
       } else if (result.state === 'refused') {
         if (result.reason === 'too-large') {
-          progress.textContent = 'This UR code is too large (more than 2 MB or 4,000 parts)';
+          progress.textContent = 'This UR code is too large to scan. Upload the signed PSBT file instead.';
         } else if (result.reason === 'damaged') {
           bar.style.width = '0%';
           progress.textContent = 'The scanned parts do not fit together. Starting again...';
@@ -659,7 +659,7 @@
         stopQrScanner();
       } else {
         bar.style.width = '0%';
-        progress.textContent = `This QR code holds other data (${result.type}), not a PSBT`;
+        progress.textContent = 'This QR code holds other data, not a PSBT';
       }
     }
 

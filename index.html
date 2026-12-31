@@ -200,7 +200,12 @@
     .fee-presets button { width: auto; padding: 0.3rem 0.7rem; font-size: 0.9rem; }
     .qr-formats { justify-content: center; margin-top: 0; }
     @media (max-width: 480px), (pointer: coarse) { .qr-formats button { min-height: 44px; min-width: 5rem; } }
-    .qr-help { color: var(--text-secondary); font-size: 0.8rem; margin: 0 0 0.6rem; }
+    .qr-help { color: var(--text-secondary); font-size: 0.8rem; margin: 0.5rem 0 0.6rem; }
+    /* Room for the text and the bar's slot reserved, so that Cancel Scan stays where it is while messages change. */
+    #qrScanProgress { text-align: center; color: var(--text-secondary); font-size: 0.85rem; line-height: 1.4; min-height: 2.8em; margin-top: 0.4rem; }
+    @media (max-width: 480px) { #qrScanProgress { min-height: 4.2em; } }  /* the longest ones take three lines on a phone */
+    #qrProgressBarContainer { visibility: hidden; max-width: 350px; margin: 0.4rem auto 0; background: rgba(255,255,255,0.1); border-radius: 4px; height: 8px; overflow: hidden; }
+    @media (max-width: 480px), (pointer: coarse) { #cancelScanBtn { min-height: 44px; } }
     /* The same square whether it holds a code or a message, so that nothing moves on a switch. */
     .qr-box { position: relative; max-width: 350px; aspect-ratio: 1; margin: 0 auto; }
     #qrTooLarge { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 1rem; }
@@ -528,7 +533,7 @@
           <button type="button" class="qr-format btn-secondary active" data-format="bbqr" aria-pressed="true">BBQr</button>
           <button type="button" class="qr-format btn-secondary" data-format="ur" aria-pressed="false">UR</button>
         </div>
-        <p class="qr-help">BBQr for Coldcard Q. UR for Passport Prime and SeedSigner.</p>
+        <p class="qr-help">BBQr: Coldcard Q, SeedSigner. UR: Passport Prime, SeedSigner.</p>
         <div class="qr-box">
           <canvas id="psbtQrCanvas" style="display:block; margin:0 auto;"></canvas>
           <div id="qrTooLarge" role="status"></div>
@@ -561,8 +566,8 @@
           <video id="qrVideo" autoplay playsinline muted style="width:100%; display:block;"></video>
           <canvas id="qrScanCanvas" style="display:none;"></canvas>
         </div>
-        <div id="qrScanProgress" style="text-align:center; color:var(--text-secondary); font-size:0.85rem; margin-top:0.4rem;"></div>
-        <div id="qrProgressBarContainer" style="display:none; max-width:350px; margin:0.4rem auto 0; background:rgba(255,255,255,0.1); border-radius:4px; height:8px; overflow:hidden;">
+        <div id="qrScanProgress"></div>
+        <div id="qrProgressBarContainer">
           <div id="qrProgressBar" style="height:100%; background:#f7931a; width:0%; transition:width 0.3s;"></div>
         </div>
         <div style="text-align:center; margin-top:0.5rem;">

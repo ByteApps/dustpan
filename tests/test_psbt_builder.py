@@ -2021,7 +2021,7 @@ def run_tests(page, base_url):
     test("UR page: an unreadable code says so", "could not be read" in scan("UR:CRYPTO-PSBT/1-3/AE")[0][0])
     said = scan(*[f.upper() for f in frames[:9]])
     test("UR page: progress in the text and in the bar", said[2] == ["Recovered 3 of 10 parts", "30%"]
-         and page.evaluate("() => document.getElementById('qrProgressBarContainer').style.display") == "", f"{said[2]}")
+         and page.evaluate("() => document.getElementById('qrProgressBarContainer').style.visibility") == "visible", f"{said[2]}")
     test("UR page: a damaged frame leaves the progress on the screen", scan(bad["cut short"])[0] == ["Recovered 9 of 10 parts", "90%"])
     test("UR page: no PSBT before the last part", page.evaluate("() => window._fn.psbtAccumulator.length") == 0)
     test("UR page: complete", scan(frames[9])[0][0] == "UR scan complete!")
@@ -2033,13 +2033,13 @@ def run_tests(page, base_url):
     test("UR page: one part", page.evaluate("() => window._fn.psbtAccumulator.at(-1).label") == "UR scan (1 part, PSBT)")
 
     account = "UR:CRYPTO-ACCOUNT/1-4/LPADAA"
-    test("UR page: an account is named", scan(account)[0][0] == "This QR code is an account (crypto-account), not a signed PSBT")
+    test("UR page: an account is named", scan(account)[0][0] == "This QR code is an account, not a signed PSBT. Show the signed transaction on the device.")
     test("UR page: a seed is named, its content is not", scan(f"ur:crypto-seed/{ur_words(b'secret')}")[0][0]
-         == "This QR code is a seed (crypto-seed), not a signed PSBT")
+         == "This QR code is a seed, not a signed PSBT. Show the signed transaction on the device.")
     test("UR page: an unknown type is named", scan("ur:constructor/aeae")[0][0]
-         == "This QR code is something else (constructor), not a signed PSBT")
+         == "This QR code is something else, not a signed PSBT. Show the signed transaction on the device.")
     test("UR page: other data of type bytes is no PSBT", scan(*ur["text_bytes_type"])[-1]
-         == ["This QR code holds other data (bytes), not a PSBT", "0%"])
+         == ["This QR code holds other data, not a PSBT", "0%"])
     said = scan(*ur["text_bytes_type"], ur["text_bytes_type"][-1])
     test("UR page: and it still says so while the last part is filmed again", said[-1]
          == ["This QR code holds other data, not a PSBT. Starting again...", "0%"], f"{said[-2:]}")
@@ -2051,7 +2051,8 @@ def run_tests(page, base_url):
     said = scan(*poisoned, poisoned[-1])
     test("UR page: parts that do not fit together say so, and the bar goes back",
          said[9:] == [["The scanned parts do not fit together. Starting again...", "0%"]] * 2, f"{said[9:]}")
-    test("UR page: too large", "too large" in scan(too_large["4 GB"])[0][0])
+    test("UR page: too large", scan(too_large["4 GB"])[0][0]
+         == "This UR code is too large to scan. Upload the signed PSBT file instead.")
     test("UR page: none of these reached the list", page.evaluate("() => window._fn.psbtAccumulator.length") == 2)
 
     scan(*frames[:9])
@@ -2063,6 +2064,31 @@ def run_tests(page, base_url):
     page.evaluate("""() => { navigator.mediaDevices.getUserMedia = () => new Promise(() => {}); window._fn.startQrScanner(); }""")
     test("UR page: starting the scanner forgets the parts", scan(frames[7])[0] == ["Recovered 1 of 10 parts", "10%"])
     page.evaluate("() => { delete navigator.mediaDevices.getUserMedia; window._fn.resetAll(); }")
+
+    # On a phone Cancel Scan stays where it is, whatever the scanner says
+    before = page.viewport_size
+    page.set_viewport_size({"width": 360, "height": 780})
+    def cancel_box(texts):
+        return page.evaluate("""texts => { window._fn.stopQrScanner(); window._fn.showCard('cardBroadcast');
+            document.getElementById('combineSection').style.display = '';
+            document.getElementById('qrScannerArea').style.display = '';
+            document.getElementById('qrScanProgress').textContent = 'Point camera at QR code...';
+            document.getElementById('qrProgressBar').style.width = '0%';
+            document.getElementById('qrProgressBarContainer').style.visibility = 'hidden';
+            const box = () => { const r = document.getElementById('cancelScanBtn').getBoundingClientRect(),
+                area = document.getElementById('qrScannerArea').getBoundingClientRect();
+                return [Math.round(r.top - area.top), Math.round(r.height)]; };
+            const seen = [box()];
+            for (const x of texts) { window._fn.handleScannedQR(x, []); seen.push(box()); }
+            return seen; }""", texts)
+    boxes = [b for texts in (frames[:3], [account], ["ur:crypto-sskr/aeae"], ["ur:crypto-multi-accounts/aeae"], ["ur:crypto-output/aeae"], ["ur:crypto-hdkey/aeae"], ["ur:constructor/aeae"],
+                             ur["text_bytes_type"] + ur["text_bytes_type"][-1:], [too_large["4 GB"]],
+                             ["UR:CRYPTO-PSBT/1-3/AE"], poisoned, odd_frames["an array"],
+                             ["B$2P0200AAAA"], ["Hello World"]) for b in cancel_box(texts)]
+    test("Scanner at 360 px: Cancel Scan is 44 px high and never moves",
+         len({tuple(b) for b in boxes}) == 1 and boxes[0][1] >= 44, f"{sorted({tuple(b) for b in boxes})}")
+    page.set_viewport_size(before)
+    page.evaluate("() => { window._fn.resetAll(); }")
 
     # A camera that cannot be stopped
     page.evaluate("""async () => {
