@@ -2185,7 +2185,7 @@ def large_sections(browser, base):
     srv["tx"] = lambda txid, n: (200, {}, srv["txs"][txid])
     for txid, rt in srv["held"]:
         rt.fulfill(status=200, headers={"Access-Control-Allow-Origin": "*"}, body=srv["txs"][txid])
-    page.wait_for_function("() => window._fn.lastPsbt", timeout=20000)
+    page.wait_for_function("() => window._fn.lastPsbt", timeout=60000)  # 600 answers from this process
     page.wait_for_timeout(200)
     test("each is asked for once, then the PSBT is there and the button is back",
          sorted(asked()) == sorted(ids) and made() == UNSIGNED and not dialogs
@@ -5319,11 +5319,13 @@ def click_sections(browser, base):
           seen.shown = performance.now(); requestAnimationFrame(() => setTimeout(() => { seen.painted = performance.now(); }, 0));
         }).observe(document.body, { attributes: true, subtree: true, attributeFilter: ['style', 'class'] }); }); })()"""
 
-    def double_click(width, height, spot, gap, move=0, once=False):
+    # Where the Broadcast button ends up depends on the fonts, so on Linux every second click
+    # missed it. SAME holds it exactly where the Create button was, in a window that does not scroll.
+    SAME = "both buttons in one place"
+
+    def double_click(width, height, spot, gap):
         """A page with one finished form, and two clicks where its Create button is. Returns the
-        page, what the second press hit, its ms after the paint, the ms between the presses, and
-        the height of the clicks. `move` shifts the Broadcast card by so many pixels;
-        `once` leaves out the second click."""
+        page, what the second press hit, its ms after the paint and the ms between the presses."""
         key = page.evaluate("() => { const k = T.key('p2wpkh'); return [k.kp.toWIF(), k.address, T.key('p2wpkh').address]; }")
         user = browser.new_context(viewport={"width": width, "height": height}).new_page()  # no __TEST_MODE__
         user.add_init_script(WATCH)
@@ -5344,39 +5346,34 @@ def click_sections(browser, base):
         user.wait_for_timeout(300)
         box = user.locator("#createPsbt").bounding_box()
         at = [box["x"] + box["width"] / 2, box["y"] + (box["height"] / 2 if spot == "centre" else 5)]
-        user.evaluate("""(px) => { SEEN.presses.length = 0;
-          if (px) Object.assign(document.getElementById('cardBroadcast').style, { position: 'relative', top: px + 'px' }); }""", move)
+        user.evaluate("""(y) => { SEEN.presses.length = 0;
+          if (y === null) return;
+          const card = document.getElementById('cardBroadcast'), button = document.getElementById('broadcastTx');
+          let top = 0;
+          card.style.position = 'relative';
+          (function hold() {  // before every paint, whatever the preview's height is by then
+            const box = button.getBoundingClientRect();
+            if (box.height) card.style.top = (top += y - box.top - box.height / 2) + 'px';
+            requestAnimationFrame(hold);
+          })(); }""", at[1] if spot == SAME else None)
         posts.clear()
         dialogs.clear()
         user.mouse.click(*at)
         user.wait_for_timeout(gap)
-        if not once:
-            user.mouse.click(*at)
+        user.mouse.click(*at)
         # A press inside a frame is not seen here; it was made before now.
         presses, painted, now = user.evaluate("() => [SEEN.presses.slice(), SEEN.painted, performance.now()]")
         hit, made = presses[1] if len(presses) > 1 else ("", now)
-        return user, hit, made - painted if painted else 0, made - presses[0][1], at[1]
-
-    # Where the Broadcast button ends up depends on the fonts, so on Linux every second click
-    # missed it. SAME puts it exactly under the Create button, in a window that does not scroll.
-    SAME = "both buttons in one place"
-
-    def distance(width, height):
-        """How far below the Broadcast button the Create button was, once the preview has its height."""
-        user, _, _, _, y = double_click(width, height, "centre", 1300, once=True)  # a second click could fold something
-        box = user.locator("#broadcastTx").bounding_box()
-        user.context.close()
-        return y - box["y"] - box["height"] / 2
+        return user, hit, made - painted if painted else 0, made - presses[0][1]
 
     hits = []
     for width, height, spots, gaps in ((390, 844, ("centre", "top edge + 5"), (150, 300)), (1280, 900, ("centre", "top edge + 5"), (150, 300)),
                                        (390, 2400, (SAME,), (300, 450)), (1280, 2400, (SAME,), (300, 450))):
-        move = distance(width, height) if SAME in spots else 0
         for spot in spots:
             for gap in gaps:
                 late, sent = [], 0
                 for _ in range(4):
-                    user, hit, after, between, _ = double_click(width, height, spot, gap, move)
+                    user, hit, after, between = double_click(width, height, spot, gap)
                     user.wait_for_timeout(500)
                     early = len(posts)
                     times = f"second press {after:.0f} ms after the paint, {between:.0f} ms after the first"
@@ -5385,7 +5382,6 @@ def click_sections(browser, base):
                         if spot != SAME or hit == "broadcastTx":
                             break
                     # A loaded machine: that was no double-click, and the button may work by now.
-                    # Or, with SAME, the preview had not reported its height yet: a miss.
                     late.append(f"{times}, over {hit or 'nothing'}")
                     print(f"    {width} px, {spot}, {gap} ms apart: repeated, {late[-1]}")
                     if len(late) < 4:
@@ -5407,8 +5403,16 @@ def click_sections(browser, base):
     page.context.close()
 
 
+# Groups that share nothing with the rest of main(), so run_all.py runs them side by side:
+# --part <name> runs one of them, --part base everything else, no argument all of it.
+PARTS = {"signing": signing_sections, "large": large_sections, "clicks": click_sections, "backend": backend_sections}
+
+
 def main():
     global _fail
+    part = sys.argv[sys.argv.index("--part") + 1] if "--part" in sys.argv else None
+    if part not in (None, "base", *PARTS):
+        sys.exit(f"unknown part {part}; known: base, {', '.join(PARTS)}")
     port = free_port()
     os.chdir(_ROOT)
     httpd = start_http(port)
@@ -5418,6 +5422,10 @@ def main():
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
+            if part in PARTS:
+                PARTS[part](browser, base)
+                browser.close()
+                return suite_finish(_pass, _fail, _failures)
             page = browser.new_context().new_page()
             page.add_init_script("window.__TEST_MODE__ = true;")
             page.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
@@ -5889,10 +5897,14 @@ def main():
                 and ("utxo" in readme or "address" in readme),
             )
 
-            signing_sections(browser, base)
-            large_sections(browser, base)
-            click_sections(browser, base)
-            backend_sections(browser, base)
+            for run_part in PARTS.values() if part is None else ():
+                run_part(browser, base)
+
+            section("Every part of this suite runs on GitHub and in run_all.py")
+            from run_all import SECURITY_PARTS
+            ci = open(os.path.join(_ROOT, ".github/workflows/ci.yml")).read()
+            test("run_all.py has every part", set(SECURITY_PARTS) == {"base", *PARTS}, f"{SECURITY_PARTS}")
+            test("ci.yml has every part", all(f"security-{name}" in ci for name in SECURITY_PARTS))
 
             # ----------------------------------------------------------
             section("Donation / tip address: ByteApps mainnet destination")

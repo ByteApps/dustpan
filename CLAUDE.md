@@ -726,7 +726,12 @@ python3 tests/run_all.py             # everything that runs locally
 python3 tests/run_all.py --testnet4  # + the two real-testnet4 Coldcard suites
 python3 tests/run_all.py --list      # show the plan / skip reasons
 python3 tests/run_all.py --only unit,e2e
+python3 tests/run_all.py --only security         # all its parts side by side
+python3 tests/run_all.py --only security-large   # one part: base, signing, large, clicks, backend
 ```
+
+The security suite runs in parts (`PARTS` at the end of `test_security_hardening.py`, `SECURITY_PARTS` in `run_all.py`, the matrix in
+`ci.yml`); a new part must be added to all three, which the suite checks. A click-timing test that fails on a busy computer is rerun alone.
 
 Individual suites:
 

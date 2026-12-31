@@ -50,6 +50,10 @@ def has_simulator():
     except Exception:
         return False
 
+# The security suite runs in parts side by side: see PARTS in test_security_hardening.py.
+SECURITY_PARTS = ["base", "signing", "large", "clicks", "backend"]
+SECURITY = [f"security-{part}" for part in SECURITY_PARTS]
+
 
 class Suite:
     def __init__(self, name, argv, skip_reason=None, timeout=1800, needs_results=True):
@@ -150,7 +154,8 @@ def build_plan(args):
                         timeout=300, needs_results=False),
         "server": Suite("server", [py, t("test_server_hardening.py")], timeout=300),
         "sign-cli": Suite("sign-cli", [py, t("test_sign_psbt_cli.py")], timeout=180),
-        "security": Suite("security", [py, t("test_security_hardening.py")], timeout=1200),
+        **{f"security-{part}": Suite(f"security-{part}", [py, t("test_security_hardening.py"), "--part", part], timeout=1200)
+           for part in SECURITY_PARTS},
         "pages": Suite("pages", [py, t("test_pages_static.py")], timeout=600),
         "decoder-int": Suite("decoder-int", [py, t("test_decoder_integration.py")],
                              skip_reason=decoder_skip, timeout=600),
@@ -178,7 +183,7 @@ def build_plan(args):
     # phases run in order. See the module docstring for why.
     phases = [
         ("parallel: no bitcoind", ["vendor", "decoder", "server", "sign-cli"]),
-        ("parallel: Playwright static", ["unit", "comparison", "security", "pages", "decoder-int"]),
+        ("parallel: Playwright static", ["unit", "comparison", "pages", "decoder-int"] + SECURITY),
         ("offline build", ["offline"]),
         ("local bitcoind (after the comparison)", ["e2e"]),
         ("local bitcoind", ["connect"]),
@@ -190,7 +195,7 @@ def build_plan(args):
         ("Coldcard simulator + real testnet4, sequential", ["cc-website"]),
     ]
     if args.only:
-        wanted = set(args.only.split(","))
+        wanted = set(args.only)
         unknown = wanted - set(suites)
         if unknown:
             sys.exit(f"unknown suite(s): {', '.join(sorted(unknown))}; known: {', '.join(suites)}")
@@ -222,13 +227,15 @@ def main():
     args = ap.parse_args()
     if args.require and not args.only:
         ap.error("--require needs --only")
+    if args.only:  # "security" stands for all its parts
+        args.only = [n for name in args.only.split(",") for n in (SECURITY if name == "security" else [name])]
 
     suites, phases = build_plan(args)
     if args.list:
         for phase_name, names in phases:
             for n in names:
                 s = suites[n]
-                print(f"  {n:12s} {'SKIP: ' + s.skip_reason if s.skip_reason else phase_name}")
+                print(f"  {n:16s} {'SKIP: ' + s.skip_reason if s.skip_reason else phase_name}")
         return
 
     t0 = time.time()
@@ -251,7 +258,7 @@ def main():
                 show_failure(s.name)
 
     if args.require:
-        for name in args.only.split(","):
+        for name in args.only:
             if suites[name].status == "SKIP":
                 suites[name].status = "FAIL"
                 suites[name].detail = f"required, but would be skipped: {suites[name].detail}"
@@ -260,7 +267,7 @@ def main():
     worst = 0
     for name, s in suites.items():
         mark = {"PASS": "✓", "FAIL": "✗", "SKIP": "-"}.get(s.status, "?")
-        print(f"  {mark} {name:12s} {s.status:4s} {s.detail}")
+        print(f"  {mark} {name:16s} {s.status:4s} {s.detail}")
         if s.status == "FAIL":
             worst = 1
     print(f"  total {time.time() - t0:.0f}s")
