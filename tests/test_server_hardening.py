@@ -513,6 +513,21 @@ def test_broadcast_answers():
     late = "bitcoin-cli sendrawtransaction timed out after 30s"
     test("control: the node refuses: 400 with its reason", answer(no) == [(400, no)], str(answer(no)))
     test("no answer in time: 504, the outcome is open", answer(late) == [(504, late)], str(answer(late)))
+    prefix = "bitcoin-cli sendrawtransaction failed (rc=1): "
+    for code in ("-22", "-25", "-26", "-27"):
+        for start in ("", prefix):
+            error = f"{start}error code: {code}\nerror message:\nno"
+            test(f"{'with the command' if start else 'alone'}, error code {code}: 400", answer(error) == [(400, error)], str(answer(error)))
+    # -28 is what bitcoin-cli 31.1 prints while the node loads its block index
+    for what, error in (("the node is starting (-28)", "error code: -28\nerror message:\nLoading block index..."),
+                        ("another error code (-32601)", "error code: -32601\nerror message:\nMethod not found"),
+                        ("a code that starts like a refusal (-260)", "error code: -260\nerror message:\nno"),
+                        ("a refusal's code inside other text", "error: Server response: error code: -26"),
+                        ("a refusal's code in the message of another", "error code: -1\nerror message:\nerror code: -26"),
+                        ("a refusal's code on a later line", "error: no answer\nerror code: -26"),
+                        ("'timed out after' in the node's words", "error code: -1\nerror message:\nlock timed out after 5s")):
+        error = prefix + error
+        test(f"{what}: 502", answer(error) == [(502, error)], str(answer(error)))
     # What bitcoin-cli 31.1 prints when the connection is dropped before an answer, when nothing
     # listens, and when the node refuses the login or is overloaded. None has "error code:" with a colon.
     for what, error in (
@@ -530,7 +545,14 @@ case "$CLI_SAYS" in
   no) printf 'error code: -26\\nerror message:\\nmin relay fee not met, 0 < 100\\n' >&2; exit 26 ;;
   dropped) echo 'error: timeout on transient error: Could not connect to the server 127.0.0.1:1 (error code 1 - "EOF reached")' >&2; exit 1 ;;
   late) exec sleep 20 ;;
-  size) echo "$(printf '%s' "$*" | wc -c) $(wc -c) $2 $#" | tr -s ' ' ;;
+  size) echo "$(wc -c)" | tr -d ' '
+    # Every argument in order. A credential gives only its name, anything long only its length.
+    for a in "$@"; do
+      case "$a" in
+        -rpcuser=?*|-rpcpassword=?*|-rpccookiefile=?*) echo "${a%%=*}=(set)" ;;
+        *) if [ ${#a} -gt 100 ]; then echo "(${#a} characters)"; else echo "$a"; fi ;;
+      esac
+    done ;;
 esac
 """
 
@@ -569,16 +591,34 @@ def test_broadcast_error_text():
                 node._cli = real
             # Linux refuses an argument over 131,072 characters, so the transaction goes in by stdin.
             os.environ["CLI_SAYS"] = "size"
-            mod._mode = "connect"
-            for body, want in (("ab" * 400_000, (200, True)), ("abcd\n0", (400, False)), ("--help", (400, False))):
+            LOGIN = ["-rpcuser=(set)", "-rpcpassword=(set)"]
+            cookie = mod.ConnectNode("127.0.0.1", 1, "regtest", cookie_file="/MARKPATH/.cookie")
+            for who, mode, node, options in (
+                    ("password login", "connect", connect, ["-chain=regtest", "-rpcconnect=127.0.0.1", "-rpcport=1"] + LOGIN),
+                    ("cookie login", "connect", cookie, ["-chain=regtest", "-rpcconnect=127.0.0.1", "-rpcport=1", "-rpccookiefile=(set)"]),
+                    ("regtest node", "regtest", regtest, [f"-datadir={regtest.datadir}", "-regtest", f"-rpcport={regtest.rpc_port}"] + LOGIN)):
+                mod._mode, mod._connect_node, mod._regtest_node = mode, node, regtest
+                said = []
+                fake_self = type("Fake", (), {"_send_text": lambda self, text, status=200: said.append((status, text))})()
+                handler._handle_broadcast(fake_self, "ab" * 400_000)
+                status, text = said[0]
+                size, *args = text.split("\n")
+                test(f"{who}: 800,000 characters by stdin; -stdin first, the login options, sendrawtransaction last",
+                     status == 200 and size == "800000" and args == ["-stdin"] + options + ["sendrawtransaction"], f"{status} {text[:400]}")
+                test(f"{who}: the fake bitcoin-cli repeats no login", "MARK" not in text and "=test" not in text, text[:400])
+            mod._mode, mod._connect_node = "connect", connect
+            for body in ("abcd\n0", "--help"):
                 said = []
                 fake_self = type("Fake", (), {"_send_text": lambda self, text, status=200: said.append((status, text))})()
                 handler._handle_broadcast(fake_self, body)
                 status, text = said[0]
-                counts = text.split()
-                sent = status == 200 and int(counts[0]) < 1000 and counts[1] == "800000"
-                test(f"a body of {len(body)} characters: {'sent by stdin, not as an argument' if want[1] else 'not hex, never reaches bitcoin-cli'}",
-                     (status, sent) == want, f"{status} {text[:200]}")
+                test(f"a body of {len(body)} characters: not hex, never reaches bitcoin-cli",
+                     (status, text) == (400, "The transaction is not in hex"), f"{status} {text[:200]}")
+            try:
+                bare = mod._run_cli(["bitcoin-cli"], (), 5)
+            except Exception as e:
+                bare = repr(e)
+            test("bitcoin-cli without a command: no error of our own", bare == "0", bare)
     finally:
         for k, v in before.items():
             if v is None:

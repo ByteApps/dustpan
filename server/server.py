@@ -208,13 +208,32 @@ _cli_slots = threading.BoundedSemaphore(MAX_CLI_PROCESSES)
 _TX_COMMANDS = ("sendrawtransaction", "fundrawtransaction", "signrawtransactionwithwallet")
 
 
+# The node's own no to sendrawtransaction: it cannot read the transaction (-22),
+# coins are missing or spent, or the fee is above its limit (-25), its rules
+# refuse it (-26), or it is in a block already (-27).
+_TX_REFUSED = ("-22", "-25", "-26", "-27")
+
+
+def _broadcast_status(said):
+    """HTTP status for a failed sendrawtransaction. 400 only when the node itself
+    refuses. In every other case it may have accepted the transaction, and a 5xx
+    tells the page that the outcome is open. Only the start of bitcoin-cli's own
+    message counts: the rest is text from elsewhere. (A node that is still
+    starting says -28. That is a 502 too, though nothing was sent.)"""
+    code = re.match(r"(?:bitcoin-cli sendrawtransaction failed \(rc=-?\d+\): )?error code: (-?\d+)(?!\S)", said)
+    if code:
+        return 400 if code[1] in _TX_REFUSED else 502
+    return 504 if re.match(r"bitcoin-cli sendrawtransaction timed out after ", said) else 502
+
+
 def _run_cli(cmd, args, timeout):
     """Run one bitcoin-cli command and return its output. `args` is what an
     error message may show: `cmd` can hold the RPC password. The timeout does
     not include the wait for a slot."""
-    shown = args[0] if args[0] in _TX_COMMANDS else " ".join(args)
+    command = args[0] if args else ""
+    shown = command if command in _TX_COMMANDS else " ".join(args)
     stdin = None
-    if args[0] == "sendrawtransaction":
+    if command == "sendrawtransaction":
         # Linux allows 131,072 characters in one argument; the largest sweeps have
         # several times that. -stdin adds each line of the input as an argument.
         *cmd, tx_hex = cmd
@@ -904,11 +923,8 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
             txid = broadcaster(raw_hex)
             self._send_text(txid)
         except Exception as e:
-            # 400 only when the node itself refuses (bitcoin-cli then prints
-            # "error code: -26"). In every other case it may have accepted the
-            # transaction, and a 5xx tells the page that the outcome is open.
             said = str(e)
-            self._send_text(said, 400 if "error code:" in said else 504 if "timed out after" in said else 502)
+            self._send_text(said, _broadcast_status(said))
 
     def _handle_faucet(self, params):
         if _mode != "regtest":

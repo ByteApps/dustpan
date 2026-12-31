@@ -2458,6 +2458,20 @@ def run_tests(page, base_url):
     test("preview: a tall report grows the frame up to 8000px", heights == ["160px", "5000px", "8000px"], f"{heights}")
 
     # Collapse / expand via the heading; the link inside the heading does not toggle
+    # The preview grows by some 1,200 px when it has loaded: a press on Next at that moment must count
+    page.evaluate("""() => { window._fn.showCard('cardCreate'); window.wasHeight = document.querySelector('#psbtPreview .tx-preview-frame').style.height;
+      document.querySelector('#psbtPreview .tx-preview-frame').style.height = '320px'; }""")
+    page.locator("#nextToSign").scroll_into_view_if_needed()
+    page.wait_for_timeout(100)
+    aim = page.locator("#nextToSign").bounding_box()
+    page.mouse.move(aim["x"] + aim["width"] / 2, aim["y"] + aim["height"] / 2)
+    page.mouse.down()
+    page.evaluate("() => { document.querySelector('#psbtPreview .tx-preview-frame').style.height = '1540px'; }")
+    page.wait_for_timeout(100)
+    page.mouse.up()
+    test("Next works although the preview grows during the press",
+         page.locator("#nextToSign").count() == 1 and page.is_visible("#cardBroadcast") and not page.is_visible("#cardCreate"))
+    page.evaluate("""() => { window._fn.showCard('cardCreate'); document.querySelector('#psbtPreview .tx-preview-frame').style.height = window.wasHeight; }""")
     page.click("#psbtPreview .tx-preview-toggle h3")
     test("preview: heading click collapses",
          page.evaluate("() => document.querySelector('#psbtPreview .tx-preview-body').style.display") == "none")
@@ -4066,7 +4080,7 @@ def run_tests(page, base_url):
     one_click()
     fresh = ui.evaluate(state)
     test("one-click: Broadcast starts as the green button", fresh["primary"] and fresh["said"] == "", f"{fresh}")
-    for case, start in (("rejected", "Broadcast REJECTED"), ("junk", "Broadcast returned"), ("other", "TXID:")):
+    for case, start in (("junk", "TXID:"), ("rejected", "Broadcast REJECTED"), ("other", "TXID:")):
         answer["as"] = case
         ui.click("#broadcastTx")
         ui.wait_for_function("s => document.getElementById('broadcastResult').textContent.startsWith(s)", arg=start)

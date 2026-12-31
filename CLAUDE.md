@@ -230,7 +230,7 @@ addresses), every taproot input must carry it:
 pinned to a reviewed commit (run `git submodule update --init` after cloning; bump the pin
 deliberately with `git -C psbt-decoder checkout <sha>` + commit). It renders the verdict, stats
 and money-flow diagram for the transaction in a **Transaction Preview** block on both cards:
-`#psbtPreview` (Create, after "Create PSBT") and `#finalTxPreview` (Broadcast, after finalize).
+`#psbtPreview` (Create, after "Create PSBT"; below the buttons, because it grows when loaded) and `#finalTxPreview` (Broadcast, after finalize).
 
 - `renderTxPreview(containerId, hex)` builds the block: heading toggle, `N inputs → M outputs
   [· finalized]` summary (`txPreviewInfo()`), a **Full details in PSBT Decoder ↗** link
@@ -535,12 +535,20 @@ broadcast.
 - **Keys and intent are dropped only for a 200 with our own TXID.** An error in the page work after
   that is logged by name and never told as a failed broadcast; all keys go before any row is redrawn.
 - **Outcome unknown**: a 5xx or a 408 (a gateway can fail after the node got the transaction), another TXID, a
-  lost connection, no answer within 2 minutes. `#broadcastResult` says so too, in place of an older message.
+  2xx answer without a TXID, a lost connection, no answer within 2 minutes. `#broadcastResult` says so too, in place of an older message.
 - **The node already has it** (`txn-already-known`, `txn-already-in-mempool`, `already in block chain`,
   `outputs already in utxo set`): said with the TXID, not as a rejection, but not as a confirmed send either, so
   the keys stay and `broadcastConfirmed()` is false. A conflict or missing inputs stays a rejection.
-- **Missing or spent inputs** (`missingorspent`, `missing-inputs`, `Inputs missing or spent`): after an unknown outcome
-  this can mean that the first attempt was mined, so the rejection adds that and the TXID to look up.
+- **Missing or spent inputs** (`missingorspent`, `missing-inputs`, `Inputs missing or spent`): "Not accepted: the node says
+  that these coins are already spent, or it does not know them", with the TXID to look up. It says that an earlier attempt
+  may have gone through only when this page sent the same transaction before (`sentTxids`).
+- **HTTP 429 and 413** are the server's limits, not the node's answer: "Not sent", never "rejected". They do not count as an
+  earlier attempt.
+- **The TXID in the result line is a link** to its mempool.space page (`explorerTxUrl()`), only on mainnet and testnet4 with
+  no custom backend, no `serverMode` and not offline: a private node's user must not be sent to a public explorer. The text
+  of the line is the same with and without the link; code and tests read it.
+- **`server.py` answers 400 only for the node's error codes -22, -25, -26 and -27** at the start of bitcoin-cli's message
+  (`_broadcast_status()`), 504 for a timeout and 502 for anything else, -28 (still starting) included.
 - **`server.py` gives `sendrawtransaction` its transaction by `-stdin`**: Linux allows 131,072 characters in one
   argument, and a large sweep has several times that. A body that is not hex is refused first.
 - An answer over 300 characters is shown by its two ends, because the reason can be last.

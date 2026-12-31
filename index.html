@@ -123,7 +123,7 @@
     }
     .btn-secondary:hover { background: rgba(255,255,255,0.15); }
     .btn-success { background: #1b8148; color: #fff; font-weight: 600; }
-    .btn-success:hover { background: #176f3e; transform: translateY(-1px); }
+    .btn-success:hover { transform: translateY(-1px); box-shadow: 0 0 0 2px rgba(255,255,255,0.25); }
     button.remove {
       width: 50px; flex: 0 0 50px;
       background: transparent; border: 1px solid rgba(231,76,60,0.5); color: var(--danger);
@@ -133,13 +133,15 @@
     button:disabled, button:disabled:hover { opacity: 0.6; cursor: default; transform: none; box-shadow: none; }
     /* A filled button that is busy still has to be readable: its label shows the progress. */
     .btn-primary:disabled, .btn-primary:disabled:hover { opacity: 1; background: #8a5a1c; color: #fff; }
-    .btn-success:disabled, .btn-success:disabled:hover { opacity: 1; background: #17593a; color: #fff; }
+    .btn-success:disabled, .btn-success:disabled:hover { opacity: 1; background: #17593a; color: rgba(255,255,255,0.75); }
     /* Not busy: nothing to do yet, so it must not look ready. */
     .btn-primary.nothing-selected:disabled, .btn-primary.nothing-selected:disabled:hover { background: rgba(255,255,255,0.1); color: var(--text-secondary); }
     .btn-secondary:disabled:hover { background: rgba(255,255,255,0.1); }
     button.remove:disabled:hover { background: transparent; color: var(--danger); }
     .too-large { color: #ff8a80; font-weight: 600; }
     span.too-large { white-space: nowrap; }  /* in the collapsed summary it wraps as a whole */
+    /* The open section has the full warning. */
+    #feeRateGroup:has(#feeRateBody:not([style*="none"])) #feeRateSummary .too-large { display: none; }
     .not-saved { color: #ff8a80; }
     /* Lies over what follows the button, so that nothing moves when it comes and goes. */
     .busy-anchor { position: relative; height: 0; }
@@ -230,6 +232,12 @@
     }
     .psbt-list-item .psbt-source { color: var(--btc-orange); font-weight: bold; white-space: nowrap; font-size: 0.82rem; }
     .psbt-list-item .remove { width: 28px; flex: 0 0 28px; padding: 0.15rem; font-size: 0.8rem; margin-top: 0; }
+    @media (max-width: 480px) {  /* size and link on a second line, so that the file name can be read */
+      .psbt-list-item { flex-wrap: wrap; }
+      .psbt-list-item .psbt-label { flex: 1 1 calc(100% - 7rem); }
+      .psbt-list-item .remove { order: 1; }
+      .psbt-list-item .psbt-label ~ span, .psbt-list-item .psbt-inspect { order: 2; }
+    }
     .subtitle { text-align: center; color: var(--text-secondary); margin-top: -0.3rem; margin-bottom: 1.5rem; font-size: 1rem; }
     .network-bar { display: flex; align-items: center; gap: 0.8rem; margin-bottom: 1rem; justify-content: center; }
     .script-label { font-size: 0.85rem; color: var(--text-secondary); margin-top: 0.2rem; }
@@ -437,7 +445,6 @@
         <summary style="cursor:pointer; color:var(--text-secondary); font-size:0.85rem;">PSBT Hex</summary>
         <pre id="psbtHex" style="font-size:0.7rem; word-break:break-all; max-height:200px; overflow-y:auto; background:rgba(0,0,0,0.2); padding:0.5rem; border-radius:4px; user-select:all;"></pre>
       </details>
-      <div id="psbtPreview" class="tx-preview"></div>
       <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0.5rem;margin-bottom:0.5rem;">Sign this PSBT separately with each wallet (hardware wallet, Bitcoin Core, etc.), then click <strong>Next: Broadcast</strong> to upload and combine the signed copies.</p>
       <div id="psbtActions" style="display:flex; gap:0.5rem; flex-wrap:wrap;">
         <button id="downloadPsbt" class="btn-secondary">Download PSBT</button>
@@ -448,6 +455,8 @@
         <canvas id="psbtQrCanvas" style="display:block; margin:0 auto;"></canvas>
         <div id="qrPartInfo" style="color:var(--text-secondary); font-size:0.8rem; margin-top:0.3rem;"></div>
       </div>
+      <!-- Last: it grows when it has loaded and would push the buttons away from a press. -->
+      <div id="psbtPreview" class="tx-preview"></div>
     </div>
 
     <div id="wifSignResult" style="display:none; margin-top:1rem;">

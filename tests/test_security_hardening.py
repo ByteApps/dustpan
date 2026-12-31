@@ -20,7 +20,7 @@ import threading
 import time
 import traceback
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 from _suite_exit import finish as suite_finish
 from _txid import txid_of
@@ -1617,11 +1617,14 @@ def signing_sections(browser, base):
         ("network failure", None, ("unknown", "Failed to fetch"), ("was broadcast", "REJECTED")),
         ("a gateway error", (502, "Bad Gateway"), ("unknown", "HTTP 502"), ("was broadcast", "REJECTED")),
         ("already known", (400, "txn-already-known"), ("is already known to the node",), ("was broadcast", "REJECTED", "unknown")),
-        ("spent coins", (400, "bad-txns-inputs-missingorspent"), ("REJECTED", "already spent", "Look up its TXID"), ("was broadcast", "outcome")),
+        ("spent coins", (400, "bad-txns-inputs-missingorspent"), ("was not accepted: the node says that these coins are already spent, or it does not know them. Another transaction may have spent them, or this one was already sent. Look up this TXID", "HTTP 400", "missingorspent"),
+         ("was broadcast", "outcome", "REJECTED", "An earlier attempt")),
+        ("HTTP 429", (429, "slow down"), ("was not sent: the server refused the request (HTTP 429)", "slow down"),
+         ("was broadcast", "REJECTED", "unknown", "the node", "An earlier attempt")),
         ("HTTP 408", (408, "Request Timeout"), ("outcome is unknown", "HTTP 408"), ("was broadcast", "REJECTED")),
     )
     for name, leave in (("reset", reset), ("network switch", switch)):
-        for what, how, says, never in ANSWERS if leave is reset else ANSWERS[:-4]:
+        for what, how, says, never in ANSWERS if leave is reset else ANSWERS[:-5]:
             ready, txid = start_broadcast()
             test(f"setup {what}, {name}: signed transaction sent, answer pending", ready, f"{dialogs} {result()}")
             leave()
@@ -1938,6 +1941,10 @@ def signing_sections(browser, base):
         ctx = browser.new_context()
         load = ctx.new_page()
         load.add_init_script("window.__TEST_MODE__ = true;")
+        # The page gives /api/health two seconds. On a busy machine the steps below can take
+        # longer; detection then ends by itself, before the lookup or before it is answered.
+        load.add_init_script("""{ const limit = AbortSignal.timeout.bind(AbortSignal);
+          AbortSignal.timeout = ms => limit(ms === 2000 ? 60000 : ms); }""")
         health, lookups, asked = [], [], []
         load.on("dialog", lambda d: (asked.append(d.message), d.accept()))
 
@@ -1959,13 +1966,20 @@ def signing_sections(browser, base):
         load.evaluate(SIGNING_HELPERS_JS)
         load.fill("#fetchAddress", load.evaluate("() => T.key('p2wpkh').address"))
         load.click("#fetchUtxosBtn")
-        load.wait_for_timeout(200)
+        for _ in range(100):
+            if health and lookups:
+                break
+            load.wait_for_timeout(100)
         ready = len(health) == 1 and len(lookups) == 1 and not load.evaluate("() => window._fn.networkDetected")
         health[0].fulfill(status=404, body="")
         load.wait_for_function("() => window._fn.networkDetected")
         lookups[0].fulfill(status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"},
                            body=json.dumps([{"txid": "e2" * 32, "vout": 0, "value": 100000}]))
-        load.wait_for_timeout(400)
+        try:  # the lookup has ended, one way or the other
+            load.wait_for_function("() => !/^(Fetching|$)/.test(document.getElementById('fetchStatus').textContent)", timeout=10000)
+        except PlaywrightTimeoutError:
+            pass  # the checks report it
+        load.wait_for_timeout(400)  # and anything it should not do as well
         n, said = load.locator("#utxoContainer [data-utxo]").count(), load.text_content("#fetchStatus")
         ready = ready and load.input_value("#network") == "testnet" and not asked
         if early:
@@ -2388,6 +2402,13 @@ def large_sections(browser, base):
     test("collapsed summary: the warning alone is marked, after a space and without a dash",
          shown[1][0].endswith("% \u26a0 too large to send") and "\u2014" not in shown[1][0]
          and shown[1][1] == "\u26a0 too large to send", f"{shown}")
+    in_summary = "#feeRateSummary .too-large"
+    opened = [page.is_visible("#feeRateBody"), page.is_visible(in_summary), page.is_visible("#feeCalc .too-large")]
+    page.click("#feeRateToggle")
+    folded = [page.is_visible("#feeRateBody"), page.is_visible(in_summary)]
+    page.click("#feeRateToggle")
+    test("the warning shows once: in the open section, or in the summary when it is folded", opened == [True, False, True] and folded == [False, True]
+         and not page.is_visible(in_summary), f"{opened} {folded}")
     test("line and summary: the warning is in the light red", all(red for _, _, red in shown), f"{shown}")
     test("thousands separators in the collapsed summary", re.match(r"~\d{1,3}(,\d{3})+ sats \u2022 ", shown[1][0]), shown[1][0])
     left = page.evaluate("""(n) => { const F = window._fn, at = () => F.estimateVsize() <= 100000, res = [];
@@ -2462,12 +2483,10 @@ def large_sections(browser, base):
              "more than 500 coins" in status and "own node under Backend" in status and "No UTXO" not in status
              and page.locator("#utxoContainer [data-utxo]").count() == 0 and len(asked()) == 1
              and "Press Import" not in status, f"{status} {asked()}")
-        WHY = "this address has more than 500 coins, too many for this server to list; to sweep it, use your own node under Backend"
-        if what == "address":
-            test("address: the message ends with a full stop", status == f"Error: {WHY}.", status)
-        if what == "wif":
-            test("key: says which of its addresses, in words", status ==
-                 f"Could not look up this key's Native SegWit address: {WHY}. Nothing was added.", status)
+        WHY = "has more than 500 coins, too many for this server to list. To sweep it, use your own node under Backend."
+        want = {"address": f"This address {WHY}", "wif": f"This key's Native SegWit address {WHY} Nothing was added.",
+                "xpub": f"\u26a0 0/0 {WHY} Nothing was imported."}[what]
+        test(f"{what}: says so in plain sentences", status == want, status)
         if what == "xpub":
             page.click("#hdImportCancel")
     # Asking again helps only an address that failed for another reason
@@ -2483,8 +2502,21 @@ def large_sections(browser, base):
         page.wait_for_function("() => /Could not check/.test(document.getElementById('hdImportStatus').textContent)", timeout=10000)
         status = page.text_content("#hdImportStatus")
         test(f"three addresses fail, {len(crowded)} with too many coins: only the others are to be retried",
-             status.count("These may hold funds. " + says) == 1 and status.count("Press Import") == 1 and all(f"0/{i} (" in status for i in range(3)), status)
+             status.count("These may hold funds. " + says) == 1 and status.count("Press Import") == 1
+             and all((f"\u26a0 0/{i} has more than 500 coins" if i in crowded else f"0/{i} (") in status for i in range(3)), status)
         page.click("#hdImportCancel")
+    page.fill("#fetchAddress", keys["xpub"])
+    page.click("#fetchUtxosBtn")
+    page.click(".hd-type-card >> nth=0")
+    for i in range(2):
+        page.click(f"#hdAddrList input >> nth={i}")
+    srv["utxo"] = {a: many for a in keys["three"]}
+    page.click("#hdImportGo")
+    page.wait_for_function("() => /Nothing was imported/.test(document.getElementById('hdImportStatus').textContent)", timeout=10000)
+    status = page.text_content("#hdImportStatus")
+    test("two addresses with too many coins: one sentence for both, nothing to retry", status == "\u26a0 0/0, 0/1 have more than 500 coins, "
+         "too many for this server to list. To sweep them, use your own node under Backend. Nothing was imported.", status)
+    page.click("#hdImportCancel")
     srv["utxo"] = {}
 
     # ----------------------------------------------------------
@@ -3309,10 +3341,13 @@ def large_sections(browser, base):
         test(f"the node has it already ({words[-45:]}): said with the TXID, not rejected, keys and intent stay",
              said.startswith(f"The node already has this transaction.\n\nTXID:\n{txid_of(tx())}") and len(dialogs) == 1
              and "reject" not in (said + text()).lower() and "unknown" not in text() and holds() == ([True], True) and not leaked(), f"{said} {dialogs} {holds()}")
-    for status, words in ((400, "txn-mempool-conflict"), (400, "min relay fee not met"), (429, "Too Many Requests")):
+    for status, words in ((400, "txn-mempool-conflict"), (400, "min relay fee not met"), (403, "Forbidden")):
         said = attempt(status, words)
         test(f"control: HTTP {status} {words} stays a rejection, nothing about spent coins", said == f"Broadcast REJECTED (HTTP {status}):\n{words}"
              and dialogs == [("alert", f"Broadcast rejected by the node (HTTP {status}):\n\n{words}")], f"{said} {dialogs}")
+    SPENT = "Not accepted: the node says that these coins are already spent, or it does not know them. "
+    EARLIER = "An earlier attempt may have gone through."
+    LIMITS = ((429, "It gets too many requests: wait a few minutes before you try again."), (413, "The transaction is too large for it."))
     # Missing or spent inputs: the first attempt may have worked and been mined since
     MISSING = ("bad-txns-inputs-missingorspent", "missing-inputs", "Inputs missing or spent",
                'sendrawtransaction RPC error: {"code":-25,"message":"Missing inputs"}')
@@ -3320,12 +3355,88 @@ def large_sections(browser, base):
         for words in MISSING if status == 400 else MISSING[:1]:
             older = attempt(status, body)
             said = attempt(400, words)
-            more = (f"{words}\n\nCoins in this transaction are already spent (or unknown to the node), possibly by this very transaction."
-                    f" Look up its TXID before you try anything else.\n\nTXID:\n{txid_of(tx())}")
-            test(f"{words[-45:]}, {before}: rejected, perhaps because this transaction was sent, with the TXID; keys and intent stay",
-                 ("its outcome is unknown" in older) is (status != 400) and said == f"Broadcast REJECTED (HTTP 400):\n{more}"
-                 and dialogs == [("alert", f"Broadcast rejected by the node (HTTP 400):\n\n{more}")] and holds() == ([True], True)
+            more = SPENT + EARLIER + f" Look up this TXID before you try again.\n\nTXID:\n{txid_of(tx())}\n\nThe node said (HTTP 400): {words}"
+            test(f"{words[-45:]}, {before}: not accepted, perhaps because this transaction was sent, with the TXID; keys and intent stay",
+                 ("its outcome is unknown" in older) is (status != 400) and said == more
+                 and dialogs == [("alert", more)] and holds() == ([True], True)
                  and page.evaluate("() => document.getElementById('broadcastTx').classList.contains('btn-success')"), f"{older} {said} {dialogs} {holds()}")
+    # The server's limits, not the node's answer
+    for status, why in LIMITS:
+        said = attempt(status, "sorry")
+        more = (f"Not sent: the server refused the request (HTTP {status}). {why} {EARLIER} Look up this TXID before you try again."
+                f"\n\nTXID:\n{txid_of(tx())}\n\nThe server said: sorry")
+        test(f"HTTP {status} after earlier attempts: not sent, not called a rejection; the earlier attempt is not forgotten; keys and intent stay",
+             said == more and dialogs == [("alert", more)] and holds() == ([True], True), f"{said} {dialogs} {holds()}")
+    said = attempt(200, "queued")
+    told = f"TXID:\n{txid_of(tx())}\n\nThis transaction may or may not have been broadcast: its outcome is unknown."
+    test("a 200 without a TXID while the transaction is shown: an unknown outcome, with the TXID; keys and intent stay",
+         said.startswith(told) and said.endswith("The node did not return a TXID. It said: queued") and dialogs == [("alert", said)]
+         and holds() == ([True], True) and not leaked(), f"{said} {dialogs} {holds()}")
+    # The first attempt for a transaction: nothing of this page can have gone through
+    for status, why in LIMITS:
+        one_click()
+        said = attempt(status, "sorry")
+        more = f"Not sent: the server refused the request (HTTP {status}). {why}\n\nThe server said: sorry"
+        test(f"HTTP {status}, first attempt: not sent, keys and intent stay",
+             said == more and dialogs == [("alert", more)] and holds() == ([True], True), f"{said} {dialogs} {holds()}")
+        said = attempt(400, MISSING[0])
+        more = (SPENT + "Another transaction may have spent them, or this one was already sent. Look up this TXID before you try again."
+                f"\n\nTXID:\n{txid_of(tx())}\n\nThe node said (HTTP 400): {MISSING[0]}")
+        test(f"spent coins, only an HTTP {status} before: no earlier attempt is blamed",
+             said == more and dialogs == [("alert", more)] and holds() == ([True], True), f"{said} {dialogs} {holds()}")
+
+    # The TXID is a link to the public explorer, for its users only
+    def link_line():
+        """The links in the result line, and its text both ways."""
+        return page.evaluate("""() => { const line = document.getElementById('broadcastResult');
+          return [[...line.querySelectorAll('a')].map(a => [a.textContent, a.getAttribute('href'), a.target, a.rel]), line.innerText, line.textContent]; }""")
+
+    RESULTS = (("spent coins", 400, MISSING[0]), ("no TXID", 200, "queued"), ("no answer", None, None), ("sent", 200, None))
+    EXPLORER = {"testnet": "https://mempool.space/testnet4/tx/", "mainnet": "https://mempool.space/tx/"}
+    PRIVATE = (("a custom backend", "testnet", "() => window._fn.setBackendOverride('testnet', 'http://127.0.0.1:9')"),
+               ("mempool.space entered as a custom backend", "mainnet", "() => window._fn.setBackendOverride('mainnet', 'https://mempool.space/api')"),
+               ("a page served by server.py", "testnet", "() => { window._fn.serverMode = true; }"),
+               ("regtest", "regtest", "() => {}"))
+    undo = """() => { window._fn.serverMode = false; delete window.__OFFLINE_BUILD__;
+      ['mainnet', 'testnet'].forEach(n => window._fn.setBackendOverride(n, null)); }"""
+    for net, url in EXPLORER.items():
+        page.select_option("#network", net)
+        one_click()
+        for what, status, body in RESULTS:
+            attempt(status, body)
+            txid = txid_of(tx())
+            links, said, content = link_line()
+            test(f"{net}, {what}: the TXID links to its page on mempool.space, the text is as without a link",
+                 links == [[txid, url + txid, "_blank", "noopener noreferrer"]] and f"TXID:\n{txid}" in said
+                 and content == said.replace("\n", ""), f"{links} {said} {content}")
+        said = link_line()
+        attempt(400, "min relay fee not met")
+        test(f"{net}, sent and clicked again: the line and its link stay", link_line() == said and "TXID stays on the page" in text(), f"{link_line()} {dialogs}")
+    for who, net, setup in PRIVATE:
+        page.select_option("#network", net)
+        one_click()
+        page.evaluate(setup)
+        for what, status, body in RESULTS:
+            attempt(status, body)
+            txid = txid_of(tx())
+            links, said, content = link_line()
+            test(f"{who}, {what}: the TXID is not a link", links == [] and f"TXID:\n{txid}" in said
+                 and content == said.replace("\n", ""), f"{links} {said}")
+        page.evaluate(undo)
+    page.select_option("#network", "testnet")
+    for what, first, then in (("private when it was sent", PRIVATE[0][2], undo), ("private when it is answered", "() => {}", PRIVATE[0][2]),
+                              ("offline build", "() => {}", "() => { window.__OFFLINE_BUILD__ = true; }")):
+        srv["hold_post"] = True
+        one_click()
+        page.evaluate(first)
+        click(BROADCAST)
+        page.evaluate(then)
+        txid = answer_post(200)
+        links, said, _ = link_line()
+        test(f"{what}: no link", links == [] and said == f"Broadcasted TXID:\n{txid}", f"{links} {said}")
+        page.evaluate(undo)
+    srv["hold_post"] = False
+    one_click()
     for where, words in (("end", "bitcoin-cli sendrawtransaction " + "ab" * 5000 + " failed (rc=26): error code: -26\nerror message:\nmin relay fee not met"),
                          ("start", "min relay fee not met " + "ab" * 5000)):
         said = attempt(400, words)

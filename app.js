@@ -46,6 +46,7 @@
     // What holds the Broadcast button back, see updateBroadcastButton().
     let finalShown = { from: 0 };  // when it may first be used; Infinity: not yet
     const sends = new Set();       // transactions (hex) whose POST is not answered yet
+    const sentTxids = new Set();   // TXIDs this page has sent to a server, whatever it answered
     let latestLookup = 0;
     const outputVsizes = new Map();  // "network|address" -> vB, see outputVsize()
     // Call before the first await. stale(): the page was reset or the network
@@ -769,6 +770,11 @@
       return { txid, vout, value };
     }
 
+    function tooManyCoins(who, count, several) {
+      return `${who} ${several ? 'have' : 'has'} ${count} for this server to list. ` +
+        `To sweep ${several ? 'them' : 'it'}, use your own node under Backend.`;
+    }
+
     // The ONE way an address's UTXOs are read from a backend. Returns normalized
     // {txid, vout, value} rows, all validated, or throws with a readable reason
     // -- so callers never add anything from a partially valid response. Errors
@@ -782,8 +788,8 @@
         const answer = resp.status === 400 ? await resp.text().catch(() => '') : '';
         const tooMany = /too many unspent[^(]*(?:\(>\s*(\d+)\))?/i.exec(answer);
         if (tooMany) {
-          throw Object.assign(new Error(`this address has ${tooMany[1] ? `more than ${tooMany[1]} coins, too many` : 'too many coins'} ` +
-            'for this server to list; to sweep it, use your own node under Backend'), { tooMany: true });
+          const count = tooMany[1] ? `more than ${tooMany[1]} coins, too many` : 'too many coins';
+          throw Object.assign(new Error(tooManyCoins('This address', count)), { tooMany: count });
         }
         throw new Error(`API error: ${resp.status}`);
       }
@@ -1376,7 +1382,7 @@
           if (!added) lookup.cancelled(LOOKUP_CANCELLED);
           return;
         }
-        statusEl.textContent = `Error: ${err.message}${err.tooMany ? '.' : ''}`;
+        statusEl.textContent = err.tooMany ? err.message : `Error: ${err.message}`;
       }
     }
 
@@ -1673,7 +1679,7 @@
             const e = batch[j];
             const path = `${e.chain}/${e.index}`;
             if (r.status === 'rejected') {
-              failed.push({ path, reason: r.reason.message, tooMany: !!r.reason.tooMany });
+              failed.push({ path, reason: r.reason.message, tooMany: r.reason.tooMany });
               return;
             }
             const keys = r.value.map(u => `${u.txid}:${u.vout}`);
@@ -1750,11 +1756,11 @@
           : '';
         const skipNote = skippedUtxoNote(skipped);
         // Asking again cannot help an address with too many coins.
-        const retry = failed.filter(f => !f.tooMany).map(f => f.path);
-        const failNote = failed.length
-          ? `⚠ Could not check: ${failed.map(f => `${f.path} (${f.reason})`).join(', ')}. ` +
-            (retry.length ? `These may hold funds. Press Import to retry ${retry.length === failed.length ? 'them' : shortList(retry)}. ` : '')
-          : '';
+        const full = failed.filter(f => f.tooMany), retry = failed.filter(f => !f.tooMany);
+        const failNote = (failed.length ? '⚠ ' : '') +
+          (full.length ? `${tooManyCoins(full.map(f => f.path).join(', '), full[0].tooMany, full.length > 1)} ` : '') +
+          (retry.length ? `Could not check: ${retry.map(f => `${f.path} (${f.reason})`).join(', ')}. ` +
+            `These may hold funds. Press Import to retry ${full.length ? shortList(retry.map(f => f.path)) : 'them'}. ` : '');
         if (totalUtxoCount === 0) {
           let summary;
           if (skipped) summary = 'No new UTXOs added.' + skipNote;
@@ -1849,7 +1855,8 @@
             results.push({ addr, type, utxos });
           } catch (e) {
             const kind = type === 'P2TR' ? 'Taproot' : 'Native SegWit';
-            throw Object.assign(new Error(`Could not look up this key's ${kind} address: ${e.message}. Nothing was added.`),
+            throw Object.assign(new Error((e.tooMany ? tooManyCoins(`This key's ${kind} address`, e.tooMany)
+              : `Could not look up this key's ${kind} address: ${e.message}.`) + ' Nothing was added.'),
               { wholeSentence: true });
           }
         }
@@ -5026,6 +5033,15 @@
       }
     }
 
+    // The public explorer's page for a transaction, or null: a user of a private
+    // node must not be sent there, and regtest is not on it.
+    function explorerTxUrl(txid) {
+      const net = document.getElementById('network').value;
+      if (window.__OFFLINE_BUILD__ || serverMode || getBackendOverride(net)) return null;
+      return net === 'mainnet' ? `https://mempool.space/tx/${txid}`
+        : net === 'testnet' ? `https://mempool.space/testnet4/tx/${txid}` : null;
+    }
+
     const BROADCAST_TIMEOUT_MS = 120000;  // then the outcome is unknown and it can be sent again
     document.getElementById('broadcastTx').onclick = async (event) => {
       if (clickedTooEarly(event) || sends.has(finalTxHex)) return;
@@ -5076,8 +5092,25 @@
       // The TXID of a confirmed send stays, whatever a second click is answered.
       const sentBefore = () => broadcastConfirmed() &&
         document.getElementById('broadcastResult').textContent.toLowerCase().includes(sentTxid);
+      // Where it was sent, and where the page points now: a link only if both are public.
+      const explorer = explorerTxUrl(sentTxid);
+      const putResult = (message) => {
+        const line = document.getElementById('broadcastResult');
+        line.innerText = message;
+        // The TXID on its own line becomes a link; the text of the result stays the same.
+        pageWork(() => {
+          const id = [...line.childNodes].find(n => n.nodeType === Node.TEXT_NODE && n.data === sentTxid);
+          if (!id || !explorer || explorerTxUrl(sentTxid) !== explorer) return;
+          const link = document.createElement('a');
+          link.href = explorer;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.textContent = sentTxid;
+          id.replaceWith(link);
+        });
+      };
       const showResult = (message) => {
-        if (!sentBefore()) document.getElementById('broadcastResult').innerText = message;
+        if (!sentBefore()) putResult(message);
       };
       const tell = (message) => alert(message +
         (sentBefore() ? '\n\nAn earlier attempt was accepted, so its TXID stays on the page.' : ''));
@@ -5093,8 +5126,10 @@
 
       // One POST at a time for a transaction: the node rejects a second one, and
       // that answer would replace the TXID. Released before the outcome is told.
+      const triedBefore = sentTxids.has(sentTxid);
       const post = async () => {
         sends.add(sentHex);
+        sentTxids.add(sentTxid);
         pageWork(updateBroadcastButton);
         try {
           const response = await fetch(broadcastUrl, {
@@ -5133,22 +5168,30 @@
         // conflict or a missing input: then another transaction may have spent the coins.
         const known = !isTxid &&
           /txn-already-known|txn-already-in-mempool|already in block ?chain|outputs already in utxo set/i.test(body);
-        // Still a rejection, but after an unknown outcome it can mean that the first
+        // A server or gateway that did not take the request: no node has judged the transaction.
+        const refused = status === 429 || status === 413;
+        if (refused && !triedBefore) sentTxids.delete(sentTxid);
+        const mayBeOut = 'An earlier attempt may have gone through. Look up this TXID before you try again.';
+        // Not accepted, but after an unknown outcome it can mean that the first
         // attempt worked and was mined. The node cannot tell the two apart.
-        const spent = /missing-?or-?spent|missing or spent|missing[- ]inputs/i.test(body)
-          ? '\n\nCoins in this transaction are already spent (or unknown to the node), possibly by this very ' +
-            'transaction. Look up its TXID before you try anything else.' : '';
+        const spent = !refused && /missing-?or-?spent|missing or spent|missing[- ]inputs/i.test(body)
+          ? 'the node says that these coins are already spent, or it does not know them. ' + (triedBefore ? mayBeOut
+            : 'Another transaction may have spent them, or this one was already sent. Look up this TXID before you try again.') : '';
+        const refusal = `the server refused the request (HTTP ${status}). ` + (status === 429
+          ? 'It gets too many requests: wait a few minutes before you try again.' : 'The transaction is too large for it.');
         // Answers that leave open whether our transaction was sent. A 5xx or a 408 can
         // come from a gateway after the node got it. The TXID is fixed by what was sent,
         // so with another one the answer is not about our transaction.
         const open = known ? '' : status >= 500 || status === 408 ? `The server answered with an error (HTTP ${status}): ${said}`
-          : ok && isTxid && body.toLowerCase() !== sentTxid ? `The node answered with the TXID of another transaction: ${body}` : '';
+          : ok && !isTxid ? `The node did not return a TXID. It said: ${said}`
+          : ok && body.toLowerCase() !== sentTxid ? `The node answered with the TXID of another transaction: ${body}` : '';
 
         if (!stillShown()) {
           if (known) return tellLate(`is already known to the node.\n\nThe node said: ${said}`);
           if (open) return tellLate(unknownOutcome(open));
-          if (!ok) return tellLate(`was REJECTED (HTTP ${status}):\n\n${said}${spent}`);
-          if (!isTxid) return tellLate(unknownOutcome(`The node did not return a TXID. It said: ${said}`));
+          if (refused) return tellLate(`was not sent: ${refusal}${triedBefore ? ` ${mayBeOut}` : ''}\n\nThe server said: ${said}`);
+          if (spent) return tellLate(`was not accepted: ${spent}\n\nThe node said (HTTP ${status}): ${said}`);
+          if (!ok) return tellLate(`was REJECTED (HTTP ${status}):\n\n${said}`);
           confirmed = true;
           // A new PSBT leaves this one on the Broadcast card, as if unsent.
           pageWork(() => {
@@ -5177,16 +5220,12 @@
         // HTTP 400 with the node's error string ("min relay fee not met",
         // "bad-txns-inputs-missingorspent", ...). Printing that as a TXID
         // reports failure as success, so check the status AND the shape of
-        // the body: a real result is exactly 64 hex characters.
+        // the body: a real result is exactly 64 hex characters (`open` above).
         if (!ok) {
-          const lookUp = spent && `${spent}\n\nTXID:\n${sentTxid}`;
-          showResult(`Broadcast REJECTED (HTTP ${status}):\n${said}${lookUp}`);
-          return tell(`Broadcast rejected by the node (HTTP ${status}):\n\n${said}${lookUp}`);
-        }
-
-        if (!isTxid) {
-          showResult(`Broadcast returned an unexpected response:\n${said}`);
-          return tell(`Broadcast did not return a TXID. The node said:\n\n${said}`);
+          const plain = refused ? `Not sent: ${refusal}${triedBefore ? ` ${mayBeOut}\n\nTXID:\n${sentTxid}` : ''}\n\nThe server said: ${said}`
+            : spent && `Not accepted: ${spent}\n\nTXID:\n${sentTxid}\n\nThe node said (HTTP ${status}): ${said}`;
+          showResult(plain || `Broadcast REJECTED (HTTP ${status}):\n${said}`);
+          return tell(plain || `Broadcast rejected by the node (HTTP ${status}):\n\n${said}`);
         }
 
         // Drop keys only after a successful broadcast. Rows added since keep theirs.
@@ -5196,7 +5235,7 @@
         clearIntent();
         sentRows.forEach(row => pageWork(() => syncWifUi(row)));
         pageWork(updateCreateButton);
-        document.getElementById('broadcastResult').innerText = sentText;  // last: an error here ends the work
+        putResult(sentText);  // last: an error here ends the work
       } catch (e) {
         // The answer could not be shown. The transaction may be out, so never end in
         // silence. No key is dropped here, and the alert does not depend on the page.
