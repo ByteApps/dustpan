@@ -687,15 +687,14 @@ All pages use `qr_generator.js` — a custom pure-JS QR code generator shared wi
 
 **Version range**: 1–20. Versions 7+ include BCH(18,6)-encoded version information in two 6×3 blocks.
 
-### PSBT QR Code Display (BBQr)
-After creating a PSBT, results are shown in a collapsible area with PSBT hex, Download button, and a Show/Hide QR Code toggle. The QR is rendered using `qr_generator.js` on a 350×350 canvas with fixed 16px pixel margins.
+### PSBT QR Code Display (BBQr and UR)
+After creating a PSBT, results are shown in a collapsible area with PSBT hex, Download button, and a Show/Hide QR Code toggle. Above the code, a **BBQr | UR** switch (`.qr-format`): Coldcard Q reads BBQr only, Passport Prime UR only, SeedSigner both. BBQr is the default; the choice stays while the page is open and `resetAll()` returns it to BBQr (no storage). `drawPsbtQr()` is the only drawer and keeps at most one timer (`window._qrInterval`). The QR is rendered using `qr_generator.js` on a 350×350 canvas with fixed 16px pixel margins. `.qr-box` and the two-line `#qrPartInfo` keep their size, so a switch moves nothing.
 
-For large PSBTs, `bbqr` (vendored, see `vendor/`) splits the data into multiple QR parts using the BBQr protocol (Coinkite), natively supported by Coldcard Q. Key settings:
-- `splitQRs(data, 'P', { encoding: 'Z', maxVersion: 20 })` — PSBT type, zlib+base32, max QR version 20
-- `maxVersion: 20` optimized for 350px canvas: 97 modules → ~3.3px/cell → reliable camera scanning
-- Multi-part animation cycles at 250ms per frame with consistent canvas sizing
-- `renderQrToCanvas(matrix, canvas, fixedPixels)` uses fixed pixel margins (not cell-based) so the QR pattern boundary stays identical across frames with different module counts
-- `lastPsbt` stores the created PSBT; `hidePsbtResult()` clears stale results when inputs change
+- **BBQr**: `bbqr` (vendored) with `splitQRs(data, 'P', { encoding: 'Z', maxVersion: 20 })`; multi-part codes cycle every 250ms.
+- **UR**: `URDecoder.createEncoder(bytes)`; each frame is made when it is due, every 250ms, endlessly when `total > 1`. A `RangeError` (over 2 MB) shows "Too large for a UR code. Use Download PSBT." in place of the code.
+- The final transaction's QR (`#showFinalTxQr`, offline page) is BBQr only.
+- `renderQrToCanvas(matrix, canvas, fixedPixels)` uses fixed pixel margins so the pattern boundary stays identical across frames with different module counts.
+- `lastPsbt` stores the created PSBT; `hidePsbtResult()` clears stale results when inputs change.
 
 ### QR Code Scanning (Upload Signed PSBTs)
 The "Upload Signed PSBTs" section supports both file upload and camera-based QR scanning. A PSBT accumulator array collects PSBTs from both sources into a unified visual list.
