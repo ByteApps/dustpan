@@ -3681,10 +3681,11 @@ def backend_sections(browser, base):
     class Visit:
         """One page. `health` is /api/health's answer: a dict, None (404), "hold", "down" (the
         connection fails), a status, or the text of a page. `quick`: the page's limits for it
-        and the pauses between are over at once; the page is not waited for.
+        and the pauses between are over at once; the page is not waited for. `broken`: the first
+        pause throws, as an error in the page would.
         `asked` has every request that is not a static file of the page, /api/health apart."""
 
-        def __init__(self, health, saved=None, url=base, quick=False):
+        def __init__(self, health, saved=None, url=base, quick=False, broken=False):
             self.origin = url.rsplit("/", 1)[0]
             self.health, self.held, self.asked = health, [], []
             self.utxos, self.txs, self.dialogs, self.accept = {}, {}, [], True
@@ -3702,6 +3703,10 @@ def backend_sections(browser, base):
                 return limit(quick ? 300 : ms === 2000 ? 60000 : ms); };
               if (quick) window.setTimeout = (f, ms, ...args) => later.call(window, f, ms === 1000 ? 50 : ms, ...args); }"""
                                  .replace("QUICK", json.dumps(quick)))
+            if broken:
+                page.add_init_script("""{ const later = window.setTimeout; let broke = false;
+                  window.setTimeout = (f, ms, ...args) => { if (ms === 1000 && !broke) { broke = true; throw new Error('broken'); }
+                    return later.call(window, f, ms, ...args); }; }""")
             page.on("dialog", lambda d: (self.dialogs.append((d.type, d.message)), d.accept() if self.accept else d.dismiss()))
             page.route("**/*", self.route)
             page.goto(url)
@@ -3756,6 +3761,9 @@ def backend_sections(browser, base):
                 return rt.fulfill(status=200, content_type="application/json", headers=cors, body=json.dumps(self.utxos.get(address, [])))
             if url.endswith("/hex"):
                 hexed = self.txs.get(url.split("/tx/")[1].split("/")[0])
+                if hexed == "hold":
+                    self.held.append(rt)
+                    return None
                 return rt.abort() if hexed == "down" else rt.fulfill(
                     status=200 if hexed else 404, content_type="text/plain", headers=cors, body=hexed or "Transaction not found")
             if url.endswith("/blocks/tip/height"):
@@ -3776,7 +3784,7 @@ def backend_sections(browser, base):
             self.page.fill("#fetchAddress", what)
             self.page.click("#fetchUtxosBtn")
             try:
-                self.page.wait_for_function("() => /^(Added|No |Error|Could|Fetch c|This page)/.test(document.getElementById('fetchStatus').textContent)", timeout=10000)
+                self.page.wait_for_function("() => /^(Added|No |Error|Could|Fetch c|This page|This network)/.test(document.getElementById('fetchStatus').textContent)", timeout=10000)
             except PlaywrightTimeoutError:
                 pass  # the checks report it
             return self.page.text_content("#fetchStatus")
@@ -3821,7 +3829,32 @@ def backend_sections(browser, base):
 
         def shows(self):
             return self.page.evaluate("""() => [document.getElementById('backendSummary').textContent,
-              document.getElementById('broadcastTx').textContent, window._fn.utxoFetchTimeoutMs()]""")
+              document.getElementById('broadcastTx').textContent,
+              (() => { try { return window._fn.utxoFetchTimeoutMs(); } catch { return null; } })()]""")  # null: no backend yet
+
+        def posts(self):
+            return [a for a in self.asked if a.startswith("POST")]
+
+        def detections(self):
+            return self.page.evaluate("() => LIMITS.filter(ms => ms === 2000).length")
+
+        def final(self):
+            """A final transaction on the Broadcast card, by Combine."""
+            self.new_key("p2wpkh")
+            self.page.evaluate("() => { T.upload(T.sign(T.psbt(K), 0, K, 1)); window._fn.showCard('cardBroadcast'); }")
+            self.page.click("#combinePsbt")
+            self.page.wait_for_function("() => window._fn.finalTxHex", timeout=10000)
+            self.dialogs.clear()
+
+        def backend_status(self):
+            return self.page.text_content("#backendStatus")
+
+        def click_when(self, label):
+            """Clicks Broadcast in the very moment its button gets this label."""
+            self.page.evaluate("""(label) => { const b = document.getElementById('broadcastTx'); window.CLICKED = null;
+              const o = new MutationObserver(() => { if (b.textContent !== label) return;
+                o.disconnect(); CLICKED = b.disabled ? 'disabled' : 'enabled'; b.click(); });
+              o.observe(b, { childList: true, characterData: true, subtree: true }); }""", label)
 
         def silent(self):
             """Waits until the page has given up on its own server."""
@@ -4045,8 +4078,12 @@ def backend_sections(browser, base):
     section("Backend C. This page's own server does not answer: nothing is sent, and the page says so")
     # ----------------------------------------------------------
     IP = "http://192.168.77.5:8000/index.html"
-    ASK = "Nothing sent: this page's server did not answer. Ask again"
-    TOLD = "This page's own server did not answer, so nothing was sent anywhere. Try again, reload the page, or enter a server under Backend."
+    ASK = "Ask this page's own server again"
+    TOLD = ("This page's own server did not answer, so nothing was looked up. Click again, or enter a server under Backend. "
+            "Reloading may help too, but it empties this page.")
+    TOLD_HERE = TOLD.replace("under Backend", "here")  # in the Backend section
+    NOT_SENT = "This page's own server did not answer, so nothing was sent. Ask again, or download the transaction and broadcast it elsewhere."
+    SILENT, PUBLIC_NOW = "none: this page's own server did not answer", "This network uses mempool.space. Click again to go on."
     for where, url in (("localhost", base), ("IP address", IP)):
         own = url.rsplit("/", 1)[0] + "/api"
         for fault in ("down", 500, "hold"):
@@ -4055,7 +4092,8 @@ def backend_sections(browser, base):
             gave_up = v.silent()
             page.wait_for_timeout(200)
             test(f"{name}: three tries, then the Backend line and the Broadcast button say it", gave_up and page.evaluate("() => LIMITS") == [2000, 5000, 8000]
-                 and v.shows()[:2] == ["none. " + TOLD.replace("under Backend", "here"), ASK] and page.input_value("#network") == "mainnet" and v.asked == [],
+                 and v.shows()[:2] == [SILENT, ASK] and v.backend_status() == TOLD_HERE
+                 and page.text_content("#broadcastResult") == "" and page.input_value("#network") == "mainnet" and v.asked == [],
                  f"{v.shows()} {page.evaluate('() => LIMITS')} {v.asked}")
             coin = v.new_key("p2wpkh")
             said = v.fetch(coin["address"])
@@ -4076,17 +4114,20 @@ def backend_sections(browser, base):
                 page.click("#hdImportGo")
                 page.wait_for_timeout(800)
                 test(f"{name}, then it answers: Import goes on with the bridge alone", page.evaluate(COUNT) == 1 and v.elsewhere(own) == []
-                     and "GET address/*/utxo" in v.kinds() and v.shows()[0] == OURS and v.dialogs == [], f"{v.asked} {v.shows()} {v.dialogs}")
+                     and "GET address/*/utxo" in v.kinds() and v.shows()[0] == OURS and v.backend_status() == "" and v.dialogs == [], f"{v.asked} {v.shows()} {v.dialogs}")
                 v.close()
-                continue
-            page.click("#hdImportCancel")
+                v = Visit(fault, url=url, quick=True)
+                page = v.page
+                v.silent()
+            else:
+                page.click("#hdImportCancel")
 
             v.new_key("p2pkh")
             page.evaluate("() => { document.getElementById('utxoContainer').innerHTML = ''; T.addRow(K, true); }")
             v.form()
             page.click("#createPsbt")
             again = page.wait_for_timeout(300) or v.button("Create, Sign & Finalize", "#createPsbt")
-            page.wait_for_timeout(300)
+            page.wait_for_timeout(1000)  # the detection is over: a request would have gone out by now
             test(f"{name}: Create with a legacy coin makes nothing and says why", again and v.dialogs == [("alert", "Nothing was created.\n\n" + TOLD)]
                  and v.asked == [] and not page.evaluate("() => window._fn.finalTxHex || window._fn.lastPsbt"), f"{again} {v.dialogs} {v.asked}")
             v.dialogs.clear()
@@ -4100,15 +4141,12 @@ def backend_sections(browser, base):
             v = Visit(fault, url=url, quick=True)
             page = v.page
             v.silent()
-            v.new_key("p2wpkh")
-            page.evaluate("() => { T.upload(T.sign(T.psbt(K), 0, K, 1)); window._fn.showCard('cardBroadcast'); }")
-            page.click("#combinePsbt")
-            ready = v.button(ASK)
-            v.dialogs.clear()
+            v.final()
+            ready = v.button(ASK) and page.text_content("#broadcastResult") == NOT_SENT and 'btn-success' in page.get_attribute('#broadcastTx', 'class')
             page.click("#broadcastTx")
             page.wait_for_timeout(200)
-            ready = ready and v.button(ASK)
-            page.wait_for_timeout(200)
+            ready = ready and v.button(ASK) and page.text_content("#broadcastResult") == NOT_SENT
+            page.wait_for_timeout(1000)
             test(f"{name}: Broadcast sends nothing, says why and what to do, and can be pressed again", ready and len(v.dialogs) == 1
                  and v.dialogs[0][1].startswith("Not broadcast: this page's own server did not answer, so nothing was sent anywhere.")
                  and "under Backend" in v.dialogs[0][1] and "download it first" in v.dialogs[0][1] and v.asked == [], f"{ready} {v.dialogs} {v.asked}")
@@ -4117,10 +4155,10 @@ def backend_sections(browser, base):
             page.locator("#broadcastTx").scroll_into_view_if_needed()
             box = page.locator("#broadcastTx").bounding_box()
             page.mouse.dblclick(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, delay=60)
-            named = v.button("Broadcast via your node")
-            page.wait_for_timeout(300)
-            posts = [a for a in v.asked if a.startswith("POST")]
-            test(f"{name}, then it answers: a double-click on it only asks the server", named and posts == [] and v.dialogs == [], f"{named} {posts} {v.dialogs}")
+            named = v.button("Broadcast via your node") and page.text_content("#broadcastResult") == ""
+            page.wait_for_timeout(1000)
+            test(f"{name}, then it answers: a double-click on it only asks the server", named and v.posts() == [] and v.dialogs == []
+                 and v.detections() == 3, f"{named} {v.posts()} {v.dialogs} {v.detections()}")
             page.click("#broadcastTx")
             page.wait_for_timeout(400)
             test(f"{name}: the next click broadcasts, through the bridge", page.text_content("#broadcastResult").startswith("Broadcasted TXID:")
@@ -4155,18 +4193,229 @@ def backend_sections(browser, base):
         said = v.fetch(v.new_key("p2wpkh")["address"])
         v.page.wait_for_timeout(300)
         asked = len(v.dialogs) == 1 and v.dialogs[0][0] == "confirm" and "your node is on Testnet4. Switching networks will clear" in v.dialogs[0][1]
+        asked = asked and "If you stay on Mainnet, it uses mempool.space." in v.dialogs[0][1]
         where = v.elsewhere(site + "/api" if accept else PUBLIC["mainnet"])
+        looked_up = "GET address/*/utxo" in v.kinds()
         test(f"a late bridge for testnet4, {'accepted' if accept else 'declined'}: asked first, then the page does what was answered",
              asked and where == [] and v.page.input_value("#network") == ("testnet" if accept else "mainnet")
-             and said.startswith("Fetch cancelled" if accept else "Added 1") and v.page.evaluate(COUNT) == (0 if accept else 1), f"{v.dialogs} {where} {said}")
+             and (said.startswith("Fetch cancelled") if accept else said == PUBLIC_NOW) and v.page.evaluate(COUNT) == 0 and not looked_up,
+             f"{v.dialogs} {where} {said} {v.asked}")
+        if not accept:
+            v.page.click("#fetchUtxosBtn")
+            v.page.wait_for_timeout(500)
+            test("declined: the next click looks it up, at mempool.space", v.page.evaluate(COUNT) == 1 and len(v.dialogs) == 1
+                 and v.elsewhere(PUBLIC["mainnet"]) == [], f"{v.asked} {v.dialogs}")
         v.close()
+    # The late answer is a 404: a plain web server. What was clicked before that was known is not released to mempool.space
+    for start in ("down", "hold"):  # silent already, or still being asked
+        for what in ("address", "wif", "xpub", "Create"):
+            v = Visit(start, quick=True)
+            page = v.page
+            if start == "down":
+                v.silent()
+                v.health = "hold"
+            coin = v.new_key("p2pkh" if what == "Create" else "p2wpkh")
+            if what == "xpub":
+                page.evaluate("(z) => { const F = window._fn; F.openHdImport(z); F.hdState.selected.add('0/0'); F.hdRenderList(); }", ZPUB)
+                page.click("#hdImportGo")
+            elif what == "Create":
+                page.evaluate("() => { document.getElementById('utxoContainer').innerHTML = ''; T.addRow(K, true); }")
+                v.form()
+                page.click("#createPsbt")
+            else:
+                page.fill("#fetchAddress", coin[what])
+                page.click("#fetchUtxosBtn")
+            v.health = None  # not before the click, or it could be known by then
+            page.wait_for_function("() => window._fn.networkDetected", timeout=5000)
+            page.wait_for_timeout(1000)
+            sel = "#hdImportStatus" if what == "xpub" else "#fetchStatus"
+            said = v.dialogs[0][1] if what == "Create" and v.dialogs else page.text_content(sel)
+            wants = {"wif": "This network uses mempool.space. Enter the key again to go on.", "Create": "Nothing was created.\n\n" + PUBLIC_NOW}
+            test(f"a late 404, asked {'by the click' if start == 'down' else 'since the load'}, {what}: nothing is looked up, the page says that the network uses mempool.space",
+                 said == wants.get(what, PUBLIC_NOW) and len(v.dialogs) == (what == "Create") and page.input_value("#network") == "mainnet"
+                 and v.kinds() == {"GET v1/fees/recommended", "GET blocks/tip/height"}, f"{said} {v.asked} {v.dialogs}")
+            v.dialogs.clear()
+            if what == "wif":
+                page.fill("#fetchAddress", coin["wif"])
+            page.click({"xpub": "#hdImportGo", "Create": "#createPsbt"}.get(what, "#fetchUtxosBtn"))
+            page.wait_for_timeout(800)
+            done = bool(page.evaluate("() => window._fn.finalTxHex")) if what == "Create" else page.evaluate(COUNT) == 1 or what == "xpub"
+            asked = [m for _, m in v.dialogs if not m.startswith("The fee rate is 90 sat/vB")]  # the current rates are known by now
+            test(f"{what}: the next click goes on, at mempool.space", done and v.elsewhere(PUBLIC["mainnet"]) == []
+                 and ("GET tx/*/hex" if what == "Create" else "GET address/*/utxo") in v.kinds() and asked == [], f"{v.asked} {v.dialogs}")
+            v.close()
+
+    # A late answer while nobody clicked
+    v = Visit("hold", quick=True)
+    v.health = None
+    v.detected()
+    v.page.wait_for_timeout(500)
+    test("a late 404 at load, without a click: only the fees and the height, for the network shown", v.dialogs == [] and v.shows()[0] == "mempool.space (default)"
+         and v.kinds() == {"GET v1/fees/recommended", "GET blocks/tip/height"} and v.elsewhere(PUBLIC["mainnet"]) == [], f"{v.asked} {v.shows()} {v.dialogs}")
+    v.close()
+    v = Visit("hold", quick=True)
+    v.health = bridge("mainnet")
+    v.detected()
+    test("a late bridge at load, for the network shown: used without a question", v.dialogs == [] and v.shows()[0] == OURS and v.elsewhere(site + "/api") == []
+         and v.asked != [], f"{v.asked} {v.shows()} {v.dialogs}")
+    v.close()
+
+    # Which answers leave it open
+    for status in (401, 403, 407, 408, 410, 425, 429, 503):
+        v = Visit(status, quick=True)
+        v.silent()
+        v.page.wait_for_timeout(500)
+        test(f"/api/health {status}: no answer, asked three times, nothing goes out", v.shows()[:2] == [SILENT, ASK]
+             and v.page.evaluate("() => LIMITS") == [2000, 5000, 8000] and v.asked == [], f"{v.shows()} {v.asked}")
+        v.close()
+
+    # An error in the page before the verdict
+    v = Visit("down", quick=True, broken=True)
+    stuck = v.silent() and v.shows()[:2] == [SILENT, ASK] and v.page.evaluate("() => LIMITS") == [2000] and v.asked == []
+    v.health = bridge("mainnet")
+    said = v.fetch(v.new_key("p2wpkh")["address"])
+    test("an error during the detection: silent, and the next click asks again", stuck and said.startswith("Added 1") and v.elsewhere(site + "/api") == [], f"{stuck} {said} {v.asked}")
+    v.close()
+
+    # Broadcast: the button never changes where it sends to under a click
     v = Visit("down", quick=True)
     v.silent()
-    v.health = None
-    said = v.fetch(v.new_key("p2wpkh")["address"])
-    test("a late 404, so a plain web server: mempool.space, for the network that the page shows", said.startswith("Added 1") and v.dialogs == []
-         and v.page.input_value("#network") == "mainnet" and v.asked != [] and v.elsewhere(PUBLIC["mainnet"]) == [], f"{said} {v.asked} {v.dialogs}")
+    v.final()
+    ready = v.button(ASK)
+    v.page.fill("#backendUrl", OWN)
+    v.click_when("Broadcast via your node")
+    v.page.click("#backendApply")
+    named = v.button("Broadcast via your node")
+    v.page.wait_for_timeout(1000)
+    test("silent, then a Backend applied: a click in that moment sends nothing", ready and named and v.page.evaluate("() => CLICKED") == "disabled" and v.posts() == []
+         and v.dialogs == [] and v.page.text_content("#broadcastResult") == "" and v.backend_status().startswith("Connected."),
+         f"{v.page.evaluate('() => CLICKED')} {v.posts()} {v.dialogs} {v.backend_status()}")
+    v.page.click("#broadcastTx")
+    v.page.wait_for_timeout(500)
+    sent = v.page.text_content("#broadcastResult")
+    test("the click after the hold sends it once, to the Backend", v.posts() == [f"POST {OWN}/tx"] and sent.startswith("Broadcasted TXID:"), f"{v.posts()} {sent}")
+    v.page.click("#backendResetBtn")
+    test("that Backend removed: the TXID stays, and the page says what is missing", v.button(ASK) and v.page.text_content("#broadcastResult") == sent
+         and v.backend_status() == "Removed. " + TOLD_HERE, f"{v.shows()} {v.backend_status()}")
+    v.page.click("#broadcastTx")
+    v.page.wait_for_timeout(1500)
+    test("asked again without an answer: the TXID still stays", v.page.text_content("#broadcastResult") == sent and len(v.posts()) == 1 and v.detections() == 2, f"{v.posts()} {v.dialogs}")
     v.close()
+    for words in ("Broadcast REJECTED (HTTP 400):\nmin relay fee not met", "TXID:\nab\n\nThis transaction may or may not have been broadcast"):
+        v = Visit("down", quick=True)
+        v.silent()
+        v.page.evaluate("(t) => { document.getElementById('broadcastResult').innerText = t; }", words)
+        was = v.page.text_content("#broadcastResult")
+        v.final()
+        v.button(ASK)
+        test(f"silent: an earlier message stays ({words[:14]!r})", v.page.text_content("#broadcastResult") == was, v.page.text_content("#broadcastResult"))
+        v.close()
+    v = Visit(None, {"mainnet": OWN})  # the page moves to testnet4, a plain web server
+    v.page.select_option("#network", "mainnet")
+    v.final()
+    ready = v.button("Broadcast via your node")
+    v.click_when("Broadcast via mempool.space")
+    v.page.click("#backendResetBtn")
+    v.page.wait_for_timeout(1000)
+    test("a Backend removed on a page without a node: a click in that moment does not send to mempool.space", ready and v.page.evaluate("() => CLICKED") == "disabled"
+         and v.posts() == [] and v.button("Broadcast via mempool.space"), f"{ready} {v.page.evaluate('() => CLICKED')} {v.posts()}")
+    v.close()
+
+    v = Visit("down", quick=True)
+    v.silent()
+    v.final()
+    v.button(ASK)
+    v.page.locator("#broadcastTx").scroll_into_view_if_needed()
+    box = v.page.locator("#broadcastTx").bounding_box()
+    v.page.mouse.dblclick(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, delay=60)
+    v.page.wait_for_timeout(300)
+    v.button(ASK)
+    v.page.wait_for_timeout(1000)
+    test("a double-click on it, and no answer again: one detection, one message, nothing sent", v.detections() == 2 and len(v.dialogs) == 1 and v.asked == [],
+         f"{v.detections()} {v.dialogs} {v.asked}")
+    v.close()
+
+    # The page moves on while something waits
+    for how in ("a network change", "resetAll()"):
+        for what in ("Fetch", "WIF", "Create", "Broadcast"):
+            v = Visit("down", quick=True)
+            page = v.page
+            v.silent()
+            if what == "Broadcast":
+                v.final()
+                v.button(ASK)
+            coin = v.new_key("p2pkh" if what == "Create" else "p2wpkh")
+            if what == "Create":
+                page.evaluate("() => { document.getElementById('utxoContainer').innerHTML = ''; T.addRow(K, true); }")
+                v.form()
+            elif what != "Broadcast":
+                page.fill("#fetchAddress", coin["wif" if what == "WIF" else "address"])
+            v.dialogs.clear()
+            v.health = "hold"
+            page.click({"Create": "#createPsbt", "Broadcast": "#broadcastTx"}.get(what, "#fetchUtxosBtn"))
+            page.wait_for_timeout(50)
+            v.health = bridge("mainnet")  # for the next try
+            waited = page.evaluate("() => !window._fn.networkDetected")
+            if how == "resetAll()":
+                page.evaluate("() => window._fn.resetAll()")
+            else:
+                v.page.select_option("#network", "regtest")
+            page.wait_for_function("() => window._fn.networkDetected", timeout=5000)
+            page.wait_for_timeout(1000)
+            told = [m for _, m in v.dialogs if "Switching networks" not in m]
+            test(f"{how} while {what} waits: it does nothing more, and nothing is told as if it belonged to the new page", waited and told == []
+                 and page.evaluate(COUNT) == 0 and v.posts() == [] and v.kinds() <= {"GET v1/fees/recommended", "GET blocks/tip/height"}
+                 and v.elsewhere(site + "/api") == [] and not page.evaluate("() => window._fn.finalTxHex || window._fn.lastPsbt")
+                 and page.text_content("#fetchStatus")[:15] == ("Fetch cancelled" if what in ("Fetch", "WIF") else ""),
+                 f"{waited} {v.dialogs} {v.asked} {page.text_content('#fetchStatus')}")
+            v.close()
+
+    # A Backend removed while Create looks previous transactions up
+    v = Visit("down", {"mainnet": OWN}, quick=True)
+    v.page.wait_for_timeout(1000)
+    v.page.evaluate("() => { document.getElementById('utxoContainer').innerHTML = ''; }")
+    for _ in range(8):
+        v.txs[v.new_key("p2pkh")["txid"]] = "hold"
+        v.page.evaluate("() => T.addRow(K, true)")
+    v.form()
+    v.dialogs.clear()
+    v.page.click("#createPsbt")
+    v.page.wait_for_timeout(500)
+    held = len(v.held)
+    v.page.click("#backendResetBtn")
+    v.asked.clear()
+    while v.held:
+        v.held.pop().abort()
+    again = v.button("Create, Sign & Finalize", "#createPsbt")
+    v.page.wait_for_timeout(1000)
+    test("a Backend removed while Create looks transactions up: no other is asked, nothing is created, and the page says why", held == 6 and again and v.asked == []
+         and v.dialogs == [("alert", "Nothing was created.\n\n" + TOLD)] and not v.page.evaluate("() => window._fn.finalTxHex || window._fn.lastPsbt"), f"{held} {again} {v.asked} {v.dialogs}")
+    test("nothing decided: there is no base URL to use by mistake", v.page.evaluate(
+        "() => { try { return window._fn.getMempoolBaseUrl(); } catch (e) { return [e.message, e.final, e.noServer]; } }") == [TOLD, True, True])
+    v.close()
+
+    # The Backend section opens by itself, once
+    for typing in (False, True):
+        v = Visit("hold")
+        page = v.page
+        is_open = lambda: page.is_visible("#backendBody")
+        page.click("#backendToggle")  # the test mode opens it
+        closed = not is_open()
+        if typing:
+            page.focus("#fetchAddress")
+        v.health = "down"
+        v.held.pop().abort()
+        v.silent()
+        test(f"silent while {'a field has the focus: the Backend section stays closed' if typing else 'nobody types: the Backend section opens'}",
+             closed and is_open() == (not typing) and v.backend_status() == TOLD_HERE, f"{closed} {is_open()} {v.backend_status()}")
+        if not typing:
+            page.click("#backendToggle")
+            page.click("#refreshFees")
+            page.wait_for_function("() => /^looking/.test(document.getElementById('backendSummary').textContent)", timeout=5000)
+            cleared = v.backend_status() == ""
+            v.silent()
+            test("closed by the user, asked again, silent again: it stays closed", cleared and not is_open() and v.backend_status() == TOLD_HERE, f"{cleared} {is_open()}")
+        v.close()
 
     # A Backend is the user's own choice: it works whether or not the server ever answers
     for where, url in (("localhost", base), ("IP address", IP)):
@@ -4205,7 +4454,7 @@ def backend_sections(browser, base):
             v.page.evaluate("() => { window._fn.fetchTipHeight(); }")
             v.page.wait_for_timeout(300)
             test(f"{where}, /api/health {fault}: that Backend removed: nothing is asked again, its fees are gone", had and v.asked == []
-                 and v.page.text_content("#backendStatus") == "Removed." and "--" in v.page.text_content(".fee-preset")
+                 and v.backend_status() == ("Removed. " + TOLD_HERE if quick else "Removed.") and "--" in v.page.text_content(".fee-preset")
                  and v.shows()[1] == (ASK if quick else "Looking for your node…"), f"{v.asked} {v.shows()}")
             v.close()
     v = Visit("hold", {"mainnet": site + "/api"})
@@ -4213,7 +4462,7 @@ def backend_sections(browser, base):
     v.close()
 
     for what, health in (("a page instead of the health document", "<html>hello</html>"), ("a JSON null", "null"),
-                         ("mode static", {"status": "ok", "mode": "static", "regtest": False}), ("403", 403)):
+                         ("mode static", {"status": "ok", "mode": "static", "regtest": False}), ("404", None)):
         v = Visit(health)
         did = v.sweep()
         test(f"control: {what} is an answer: a plain web server, asked once, testnet4 at mempool.space", did == SWEPT + [1] and v.elsewhere(PUBLIC["testnet"]) == []

@@ -45,6 +45,8 @@
     let combining = null;
     // What holds the Broadcast button back, see updateBroadcastButton().
     let finalShown = { from: 0 };  // when it may first be used; Infinity: not yet
+    let destinationShown = null;   // the label that last said where it sends to
+    let notSentShown = false;      // #broadcastResult has the sentence about a silent server
     const sends = new Set();       // transactions (hex) whose POST is not answered yet
     // TXID -> how many POSTs of it a node may have got: every one but those the server
     // refused itself. Kept across a reset on purpose: a coin can be entered again.
@@ -559,11 +561,20 @@
     // True after every try of a detection went without an answer. Not the same as "no
     // node here": the page then asks nobody, says so, and the next click asks again.
     let serverSilent = false;
+    // True when the answer came after the first try: the user may be at work by then.
+    let serverLate = false;
+    // One silence lasts until requests may go out again, however often it is asked.
+    let silenceSeen = false;
     // The first limit is for the usual case. A second tab that holds all the browser's
     // connections, weak Wi-Fi or a busy node needs the longer ones: 17 seconds in all.
     const HEALTH_LIMITS_MS = [2000, 5000, 8000], HEALTH_PAUSE_MS = 1000;
-    const NO_SERVER_ANSWER = "This page's own server did not answer, so nothing was sent anywhere. " +
-      'Try again, reload the page, or enter a server under Backend.';
+    const NO_SERVER_ANSWER = "This page's own server did not answer, so nothing was looked up. " +
+      'Click again, or enter a server under Backend. Reloading may help too, but it empties this page.';
+    const NO_SERVER_ANSWER_BACKEND = NO_SERVER_ANSWER.replace('under Backend', 'here');
+    const NO_SERVER_ANSWER_BROADCAST = "This page's own server did not answer, so nothing was sent. " +
+      'Ask again, or download the transaction and broadcast it elsewhere.';
+    const USES_MEMPOOL_SPACE = 'This network uses mempool.space.';
+    const undecidedError = (text) => Object.assign(new Error(text), { final: true, noServer: true });
 
     // Whether requests for the selected network may go out. A Backend is the user's own
     // choice, so with one it does not matter whose page this is.
@@ -573,6 +584,8 @@
 
     // Returns when requests may go out, else throws. Await it before every request.
     // `again`: the user clicked, so ask the server again if it did not answer before.
+    // A late answer that leaves the network to mempool.space ends the wait with an error:
+    // the click was made when that was not known, so it takes another one.
     async function serverReady(again = false) {
       if (backendDecided()) return;
       if (again && serverSilent) serverDetection = detectServer(true).catch(detectFailed);
@@ -580,16 +593,21 @@
       const end = serverDetection.then(() => { over = true; });
       // A Backend applied meanwhile ends the wait too.
       while (!over && !backendDecided()) await Promise.race([end, new Promise(done => setTimeout(done, 200))]);
-      if (!backendDecided()) throw Object.assign(new Error(NO_SERVER_ANSWER), { final: true, noServer: true });
+      if (serverLate && usesMempoolSpace() && !getBackendOverride(document.getElementById('network').value)) {
+        throw Object.assign(undecidedError(`${USES_MEMPOOL_SPACE} Click again to go on.`), { nowPublic: true });
+      }
+      if (!backendDecided()) throw undecidedError(NO_SERVER_ANSWER);
     }
 
-    // /api/health's document, null for any other answer (a plain web server), or
-    // undefined when nothing answered: a timeout, a lost connection, a 5xx.
+    // /api/health's document, null from a plain web server (a 404, or a page that is not
+    // that document), or undefined when that stays open: a timeout, a lost connection,
+    // any other status. A 403 or 429, say, can come from something in front of the bridge.
     async function askHealth(limit) {
       let text;
       try {
         const resp = await fetch('/api/health', { signal: AbortSignal.timeout(limit) });
-        if (resp.status >= 500) return undefined;
+        if (resp.status === 404) return null;
+        if (resp.status !== 200) return undefined;
         text = await resp.text();
       } catch { return undefined; }
       try {
@@ -598,7 +616,12 @@
       } catch { return null; }
     }
 
-    const detectFailed = e => console.error('[detectServer]', e && e.name);
+    const detectFailed = e => {
+      console.error('[detectServer]', e && e.name);
+      if (serverKnown) return;
+      serverSilent = true;  // else no click would ask again
+      updateBackendSummary();
+    };
     let serverDetection = detectServer().catch(detectFailed);
     // `late`: the user may be at work on the page by now. Then no network is chosen for
     // them: a bridge for another one asks first, a plain web server changes nothing.
@@ -642,6 +665,7 @@
       serverConnectMode = mode === 'connect';
       if (serverMode) serverNetwork = (serverConnectMode && CONNECT_CHAIN_TO_NETWORK[chain]) || 'regtest';
       serverKnown = true;
+      serverLate = late;
 
       const networkEl = document.getElementById('network');
       const shown = networkEl.value;
@@ -665,10 +689,7 @@
         fetchFeeRates();
         fetchTipHeight();
       }
-      // The Broadcast button now says where it sends to: time to read it, also for the
-      // second click of a double-click on "Ask again".
-      if (finalTxHex) finalTransactionShown();
-      else updateBroadcastButton();
+      updateBroadcastButton();
       networkDetected = true;
     }
 
@@ -972,7 +993,7 @@
     }
 
     function usesMempoolSpace() {
-      return getMempoolBaseUrl().startsWith('https://mempool.space/');
+      return backendDecided() && getMempoolBaseUrl().startsWith('https://mempool.space/');
     }
 
     // The coins above whose amounts were not compared, or null when there is nothing
@@ -1186,10 +1207,7 @@
 
     // What the selected network uses without a saved override.
     function defaultBackendName() {
-      if (serverSilent) {
-        return "none. This page's own server did not answer, so nothing was sent anywhere. " +
-          'Try again, reload the page, or enter a server here.';
-      }
+      if (serverSilent) return "none: this page's own server did not answer";
       if (!serverKnown) return 'looking for your node…';
       return document.getElementById('network').value === serverNetwork
         ? 'your node, through server.py (default)' : 'mempool.space (default)';
@@ -1200,9 +1218,31 @@
       const override = getBackendOverride(net);
       const summaryEl = document.getElementById('backendSummary');
       updateBroadcastButton();  // it names the backend too
+      showSilence();
       if (!override) { summaryEl.textContent = defaultBackendName(); return; }
       try { summaryEl.textContent = new URL(override).host; }
       catch { summaryEl.textContent = override; }
+    }
+
+    // While this page's own server is silent, the Backend section says what to do. It
+    // opens by itself once per silence, and not while a field has the focus: that
+    // would move the page under someone who is typing.
+    function showSilence() {
+      const statusEl = document.getElementById('backendStatus'), said = statusEl.textContent;
+      if (backendDecided() || !serverSilent) {
+        if (backendDecided()) silenceSeen = false;
+        if (said.endsWith(NO_SERVER_ANSWER_BACKEND)) statusEl.textContent = '';
+        return;
+      }
+      if (!said || said === 'Removed.') statusEl.textContent = `${said} ${NO_SERVER_ANSWER_BACKEND}`.trim();
+      if (silenceSeen) return;
+      silenceSeen = true;
+      if (!document.activeElement || !document.activeElement.matches('input, select, textarea')) openBackendSection(true);
+    }
+
+    function openBackendSection(open) {
+      document.getElementById('backendBody').style.display = open ? '' : 'none';
+      document.getElementById('backendChevron').style.transform = open ? '' : 'rotate(-90deg)';
     }
 
     // Loads the saved override (if any) for the currently selected network
@@ -1268,6 +1308,7 @@
       // An explicit override always wins, also over the node behind server.py.
       const override = getBackendOverride(net);
       if (override) return override;
+      if (!backendDecided()) throw undecidedError(NO_SERVER_ANSWER);  // never a guess
       if (net === serverNetwork) return '/api';
       if (net === 'testnet') return 'https://mempool.space/testnet4/api';
       if (net === 'regtest') return 'https://mempool.space/signet/api';
@@ -1280,7 +1321,7 @@
     let feeSeq = 0, feeApplied = 0;
 
     function currentFeeKey() {
-      return `${document.getElementById('network').value}|${getMempoolBaseUrl()}`;
+      return `${document.getElementById('network').value}|${backendDecided() ? getMempoolBaseUrl() : ''}`;
     }
 
     // The fastest rate fetched for the selected network and backend, or null.
@@ -2029,7 +2070,10 @@
       } catch (err) {
         if (lookup.stale()) return lookup.cancelled(LOOKUP_CANCELLED);
         // The key was taken out of the field at the start.
-        if (err.noServer) statusEl.textContent = `${err.message} Then enter the key again.`;
+        if (err.noServer) {
+          statusEl.textContent = err.nowPublic ? `${USES_MEMPOOL_SPACE} Enter the key again to go on.`
+            : `${err.message} Then enter the key again.`;
+        }
         else statusEl.textContent = err.wholeSentence ? err.message : 'Error: ' + err.message;
       }
     }
@@ -2370,9 +2414,9 @@
     }
 
     // For a short label: a backend other than mempool.space is this computer or
-    // this page's own server.
+    // this page's own server. So is the one just removed, while the default is not known.
     function serverName() {
-      return new URL(getMempoolBaseUrl(), location.href).hostname === 'mempool.space' ? 'mempool.space' : 'Your node';
+      return backendDecided() && new URL(getMempoolBaseUrl(), location.href).hostname === 'mempool.space' ? 'mempool.space' : 'Your node';
     }
 
     // Signing freezes the page: 1,468 coins took 68 s. With more coins than this
@@ -2422,10 +2466,31 @@
 
     // The only place that sets the Broadcast button's text and whether it can be used.
     function updateBroadcastButton() {
+      // A click aimed at the old destination must not send to the new one.
+      const destination = broadcastLabel();
+      if (destination !== destinationShown) {
+        destinationShown = destination;
+        if (finalTxHex) return finalTransactionShown();  // which comes back here
+      }
       const button = document.getElementById('broadcastTx');
       const sending = sends.has(finalTxHex);
       button.disabled = sending || (!backendDecided() && !serverSilent) || performance.now() < finalShown.from;
-      button.textContent = sending ? 'Broadcasting…' : broadcastLabel();
+      button.textContent = sending ? 'Broadcasting…' : destination;
+      // Never in place of what a broadcast was answered, or for a transaction that may be out.
+      const line = document.getElementById('broadcastResult');
+      const silent = !!finalTxHex && !backendDecided() && serverSilent && !mayBeSent(finalTxHex);
+      if (silent && !line.textContent) {
+        line.textContent = NO_SERVER_ANSWER_BROADCAST;
+        notSentShown = true;
+      } else if (!silent && notSentShown) {
+        notSentShown = false;
+        if (line.textContent === NO_SERVER_ANSWER_BROADCAST) line.textContent = '';
+      }
+    }
+
+    function mayBeSent(txHex) {
+      try { return sends.has(txHex) || sentTxids.get(bitcoin.Transaction.fromHex(txHex).getId()) > 0; }
+      catch { return false; }  // not a transaction: Broadcast refuses it
     }
 
     // Behind the disabled button: an event can still be delivered late.
@@ -4749,6 +4814,8 @@
           await afterPaint();
           if (pageSession !== session) return;
         }
+        // The Backend was removed during the lookups above, so the rest was not asked for.
+        if (!backendDecided()) return alert(`Nothing was created.\n\n${NO_SERVER_ANSWER}`);
 
         const inputsProblem = inputRowsProblem() || tooLargeProblem();
         if (inputsProblem) return alert(inputsProblem);
@@ -5176,8 +5243,9 @@
       // to, the button says so and waits for a click of its own.
       if (!backendDecided()) {
         const session = pageSession;
-        const silent = serverSilent && await serverReady(true).then(() => null, e => e);
-        if (silent && pageSession === session) {
+        if (!serverSilent) return;
+        await serverReady(true).catch(() => {});
+        if (!backendDecided() && pageSession === session) {
           alert("Not broadcast: this page's own server did not answer, so nothing was sent anywhere.\n\n" +
             'Try again, or enter a server under Backend. You can also download the transaction and broadcast it ' +
             'elsewhere. Reloading the page may help too, but it removes this transaction, so download it first.');
@@ -5210,6 +5278,7 @@
         return;
       }
 
+      if (!backendDecided()) return updateBroadcastButton();  // the Backend was removed in another tab
       const broadcastUrl = getMempoolBaseUrl() + '/tx';
       // A reset or network switch does not stop the POST. Its late answer must
       // not touch the new page (rows, keys, intent, result), but money may have
@@ -5474,12 +5543,8 @@
     // Backend collapsible toggle
     const backendToggle = document.getElementById('backendToggle');
     const backendBody = document.getElementById('backendBody');
-    const backendSummaryEl = document.getElementById('backendSummary');
-    const backendChevron = document.getElementById('backendChevron');
     backendToggle.addEventListener('click', () => {
-      const isOpen = backendBody.style.display !== 'none';
-      backendBody.style.display = isOpen ? 'none' : '';
-      backendChevron.style.transform = isOpen ? 'rotate(-90deg)' : '';
+      openBackendSection(backendBody.style.display === 'none');
     });
     document.getElementById('backendApply').addEventListener('click', applyBackendOverride);
     document.getElementById('backendResetBtn').addEventListener('click', resetBackendOverride);
@@ -5772,7 +5837,7 @@
       if (window.__OFFLINE_BUILD__) return 'Copy / download & broadcast from an online device';
       const net = document.getElementById('network').value;
       if (!backendDecided()) {
-        return serverSilent ? "Nothing sent: this page's server did not answer. Ask again" : 'Looking for your node…';
+        return serverSilent ? "Ask this page's own server again" : 'Looking for your node…';
       }
       if (net === serverNetwork && !serverConnectMode && !getBackendOverride(net)) return 'Broadcast via regtest';
       if (serverName() !== 'mempool.space') return 'Broadcast via your node';
@@ -5813,7 +5878,9 @@
       const hasPsbt = !!lastPsbt || !!finalPsbt || !!finalTxHex;
       if (changed && (hasUtxos || hasPsbt || e.late)) {
         const why = e.late ? `This page's own server has answered: your node is on ${e.target.selectedOptions[0].text}. ` : '';
-        if (!confirm(why + 'Switching networks will clear all inputs, outputs, and PSBTs. Continue?')) {
+        const stay = e.late && !getBackendOverride(previousNetwork)
+          ? `If you stay on ${[...e.target.options].find(o => o.value === previousNetwork).text}, it uses mempool.space. ` : '';
+        if (!confirm(`${why}Switching networks will clear all inputs, outputs, and PSBTs. ${stay}Continue?`)) {
           e.target.value = previousNetwork;
           return;
         }

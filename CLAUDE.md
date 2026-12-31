@@ -31,7 +31,7 @@ Single-page web app (formerly Bitcoin Address Sweeper) for sweeping Bitcoin addr
 On load, the frontend detects the environment and auto-selects the network:
 - **Regtest server** (`/api/health` says `mode: "regtest"`) → selects regtest, `serverMode=true`
 - **Connect bridge** (`mode: "connect"`) → selects the bridged chain's network, `serverMode` and `serverConnectMode` true
-- **Static server** (localhost, and `/api/health` is answered below 500 with anything but a bridge's document, e.g. a 404) → selects testnet4
+- **Static server** (localhost, and `/api/health` is answered with a 404, or a 200 that is not a bridge's document) → selects testnet4
 - **GitHub Pages** (not localhost) → selects mainnet, removes regtest option from dropdown
 
 `serverNetwork` is the network behind `server.py` (null without one). Until `backendDecided()` (`serverKnown`, or
@@ -41,17 +41,22 @@ Lookups check after the wait that the network is still theirs. Only pages at loc
 `server.py` answers to; any other name (dustpan.byteapps.com, or a proxy with its own name) starts with `serverKnown = true`
 and asks `/api/health` once.
 
-**No answer is not "no bridge"**: a timeout, a lost connection or a 5xx leaves the page undecided. `detectServer()` tries three times
-(2, 5 and 8 s, 1 s between: 17 s at most), then sets `serverSilent`. The Backend line, the fetch status, Create and Broadcast say that
-nothing was sent and what to do. A click on Fetch, Import, Create, Broadcast or ↻ asks again (`serverReady(true)`); nothing else does.
+**No answer is not "no bridge"**: a timeout, a lost connection or any status but 200 and 404 (a 403 or 429 can come from something in front of the bridge) leaves the page undecided. `detectServer()` tries three times
+(2, 5 and 8 s, 1 s between: 17 s at most), then sets `serverSilent`; so does an error in it before the verdict. The Backend line, the fetch status, Create and Broadcast say so
+and what to do. A click on Fetch, Import, Create, Broadcast or ↻ asks again (`serverReady(true)`); nothing else does.
 On Broadcast that click only asks; sending takes another one. An answer after the first try is `late`: a bridge for another network
-than the one shown always asks before it switches, and a plain web server leaves the network as it is. Never fall back to mempool.space here.
+than the one shown always asks before it switches, and a plain web server leaves the network as it is. If the network shown then uses mempool.space
+(`serverLate`; also after a declined switch), every waiting lookup or Create ends with "This network uses mempool.space. Click again to go on.":
+the click was made before that was known. Never fall back to mempool.space here: `getMempoolBaseUrl()` throws while nothing is decided, so
+labels and messages (`usesMempoolSpace()`, `serverName()`, `currentFeeKey()`) check `backendDecided()` first, and Create checks it again after its last wait.
+`showSilence()` puts what to do under the Backend box and opens that section once per silence, unless a field has the focus.
+`updateBroadcastButton()` puts it into an empty `#broadcastResult`, never for a transaction that may have been sent.
 
 Detection is async and rewrites `#network` when it settles. Tests that set the network must first wait on `window._fn.networkDetected` (test mode only), or the value they set gets overwritten.
 
 ### API Routing
 `getMempoolBaseUrl()` returns a saved custom-backend override for the selected network when one
-exists, else `/api` when the network is `serverNetwork` (the one behind `server.py`, with `--regtest` or
+exists, else throws while `backendDecided()` is false, else `/api` when the network is `serverNetwork` (the one behind `server.py`, with `--regtest` or
 `--connect` on any chain), else the mempool.space URL for that network. So another network picked by hand
 on a bridged page keeps its default and never reaches the bridge. What depends on the backend is decided
 from the base URL, not from `serverMode`: `isPageServer(base)` (one lookup at a time), `scansSlowly(base)`
@@ -506,7 +511,7 @@ origin is left out entirely.
 - Create does its network waits before it reads the form; everything after them is synchronous.
 - Above 50 coins the clicked button says "Signing 60 coins…" ("Creating…" for a PSBT); above 200 `signingLabel()` adds a rough time ("Signing 1,468 coins, about a minute…"). `afterPaint()` waits for that to show, 200 ms at most: in Create as the last wait before the form is read, in Combine (`combining`) before anything is read or asked. Never wait between a question and signing. Above 200 coins being signed, a line under the clicked button (`showBusyNote()`) says the page will not respond; it lies over what follows (`.busy-anchor`), and what it covers is hidden meanwhile (without a transition), so nothing moves.
 - **Broadcast is disabled until the final transaction has been on the screen for 700 ms**, however fast the work was: otherwise the second click of a double-click on Create, or one made during a freeze, sends it. Everything that puts a final transaction on the page calls `finalTransactionShown()`; `showCard('cardBroadcast')` does too, and so do the answer to a POST, a hidden tab that is shown again, and `updateStepLayout()` when it brings back a hidden `#broadcastSection` (only then: it runs on every change of the rows). `clickedTooEarly()` is the second line of defence. Tests click with Playwright, which waits for an enabled button; `element.click()` in the page does nothing on a disabled one.
-- **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms and from `sends`, the transactions whose POST is not answered yet ("Broadcasting…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
+- **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms (which start again whenever the button names another destination: a Backend applied or removed, another network, an answer of this page's own server) and from `sends`, the transactions whose POST is not answered yet ("Broadcasting…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
 - Broadcast shows the locally computed TXID. Another TXID from the node means "outcome unknown", and
   the keys stay. If the page was reset or another transaction was created or combined during the send, the
   answer is told in an alert only and changes no key or intent. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).
