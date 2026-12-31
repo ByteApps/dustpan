@@ -4243,7 +4243,7 @@ def run_tests(page, base_url):
     test("combined, sent: the sentence says so",
          ui.evaluate(combine)["done"] == "Sent to the network. The transaction ID is below." and ui.evaluate(state)["secondary"])
     scrolled = ui.evaluate("""() => { const r = document.getElementById('broadcastResult').getBoundingClientRect();
-      return { calls: window.__scrolls, seen: r.top >= -1 && r.bottom <= innerHeight + 1, y: scrollY }; }""")
+      return { calls: window.__scrolls, seen: r.top >= -1 && r.bottom <= innerHeight + 1, y: scrollY, top: r.top, bottom: r.bottom, inner: innerHeight }; }""")
     test("sent: the transaction ID is scrolled into view, by the nearest edge",
          scrolled["calls"] == [["broadcastResult", "nearest"]] and scrolled["seen"] and scrolled["y"] > 0, f"{scrolled}")
     ui.set_viewport_size({"width": 390, "height": 844})

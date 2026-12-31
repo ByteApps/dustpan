@@ -109,7 +109,8 @@
       cursor: pointer;
       border-radius: 10px;
       border: none;
-      transition: all 0.2s ease;
+      /* Not the border: it would move what is below after the page has scrolled to it */
+      transition: background 0.2s, color 0.2s, box-shadow 0.2s, transform 0.2s, opacity 0.2s;
     }
     .btn-primary {
       background: linear-gradient(135deg, var(--btc-orange), #e8850f);
@@ -126,6 +127,7 @@
     @media (hover: hover) { .btn-success:hover { transform: translateY(-1px); box-shadow: 0 0 0 2px rgba(255,255,255,0.35); } }
     /* The offset leaves a gap, so the ring shows around the orange buttons too. */
     button:focus-visible { outline: 2px solid var(--btc-orange); outline-offset: 2px; }
+    .tx-preview-chevron:focus-visible { outline-offset: 0; }  /* close to the heading */
     button.remove {
       width: 50px; flex: 0 0 50px;
       background: transparent; border: 1px solid rgba(231,76,60,0.5); color: var(--danger);
