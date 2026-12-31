@@ -319,10 +319,13 @@ const URDecoder = (function () {
   function create() {
     let current = null;    // { id, parts }: the message being put together
     let stranger = null;   // the last frame, when it belongs to another message
+    let failed = null;     // { id, seqNum, reason }: the frame that showed that a whole message is bad
+    // The camera reads each code several times. Only frames that count are remembered: any
+    // other text can be a seed, and must not stay in memory.
     let lastText = null, lastResult = null;
 
     function reset() {
-      current = stranger = lastText = lastResult = null;
+      current = stranger = failed = lastText = lastResult = null;
     }
 
     function unwrap(type, message, total) {
@@ -341,6 +344,9 @@ const URDecoder = (function () {
         if (crc32(message) !== frame.checksum) refuse('unreadable');
         return unwrap(frame.type, message, 1);
       }
+      // Seen again: a new start would take the reason off the screen at once
+      if (failed && failed.id === frame.message && failed.seqNum === frame.seqNum) refuse(failed.reason);
+      failed = null;
       let frames = [frame];
       if (current && current.id !== frame.message) {
         // Another code is shown, or one frame went wrong: the second frame in a row tells
@@ -359,8 +365,16 @@ const URDecoder = (function () {
       if (parts.isComplete()) {
         reset();
         const message = parts.join();
-        if (!message) refuse('damaged');
-        return unwrap(frame.type, message, frame.total);
+        let reason = 'damaged';
+        if (message) {
+          try {
+            return unwrap(frame.type, message, frame.total);
+          } catch {
+            reason = 'other-content';
+          }
+        }
+        failed = { id: frame.message, seqNum: frame.seqNum, reason };
+        refuse(reason);
       }
       return { state: 'progress', type: frame.type, ...parts.progress() };
     }
@@ -370,9 +384,10 @@ const URDecoder = (function () {
      *   { state: 'progress', type, recovered, useful, total }
      *   { state: 'complete', type, bytes, total }
      *   { state: 'other-type', type }              nothing that can hold a PSBT
-     *   { state: 'refused', reason }               'unreadable' | 'damaged' | 'too-large'
-     * The parts collected so far are dropped when their message is complete, or 'damaged' (all
-     * parts are there, but the whole is wrong), and when two frames of another one come in a row.
+     *   { state: 'refused', reason }               'unreadable' | 'damaged' | 'other-content' | 'too-large'
+     * The parts collected so far are dropped when all are there, also if the whole is 'damaged'
+     * (wrong checksum) or has 'other-content' (right checksum, but not one byte string), and when
+     * two frames of another message come in a row.
      */
     function receive(text) {
       if (typeof text !== 'string' || text.length > MAX_TEXT) return { state: 'refused', reason: 'unreadable' };
@@ -387,9 +402,10 @@ const URDecoder = (function () {
       } catch (err) {
         result = { state: 'refused', reason: err instanceof Refused ? err.message : 'unreadable' };
       }
-      if (result.state === 'complete') return result;
-      lastText = text;
-      lastResult = result;
+      if (result.state === 'progress') {
+        lastText = text;
+        lastResult = result;
+      }
       return result;
     }
 

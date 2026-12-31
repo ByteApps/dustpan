@@ -1,7 +1,7 @@
 {
-"made_by":"tests/fixtures/make_ur_vectors.py, with SeedSigner's encoder",
+"made_by":"tests/fixtures/make_ur_vectors.py, with SeedSigner's encoder; its random_sampler.sum is replaced by plain adding, because sum() of floats is more exact since Python 3.12 than on the device",
 "spec":{
-"source":"github.com/BlockchainCommons/bc-ur test/test.cpp",
+"source":"test numbers copied from test/test.cpp of github.com/BlockchainCommons/bc-ur (BSD-2-Clause-Patent)",
 "wolf_next_mod_100":[
 42,
 81,
@@ -1451,6 +1451,18 @@
 "f65934590d503f45",
 "1b268c2b9829c3b8"
 ]
+},
+"large_choices":{
+"2669458849":{
+"500":"b400338a3fc2cc9e",
+"2000":"0e07dc0ffe3eb13a",
+"4000":"7e1950870673a7aa"
+},
+"7":{
+"500":"3c1e4b4b4446c6aa",
+"2000":"174335e63a100234",
+"4000":"0c7bf9dbe30ac321"
+}
 },
 "single":{
 "hex":"70736274ff0bba63fa896faca23e319e8539f3a79d9c96fb954838fa12bb6a86b677be7804a4e22b6094959636199a7b49068b1ccce0e70c0e5d0747",

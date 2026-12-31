@@ -70,6 +70,9 @@ def message(name, length):
     return data[:length]
 
 
+SPEC_SOURCE = "test numbers copied from test/test.cpp of github.com/BlockchainCommons/bc-ur (BSD-2-Clause-Patent)"
+
+
 def spec(path):
     text = open(path, encoding="utf-8").read()
 
@@ -86,7 +89,7 @@ def spec(path):
     rng = xoshiro256.Xoshiro256.from_string("Wolf")
     message_1024 = bytes(rng.next_data(1024))
     return {
-        "source": "github.com/BlockchainCommons/bc-ur test/test.cpp",
+        "source": SPEC_SOURCE,
         "wolf_next_mod_100": numbers("test_rng_1"),
         "wolf_int_1_10": numbers("test_rng_3"),
         "wolf_sampler_1_2_4_8": numbers("test_random_sampler"),
@@ -119,6 +122,14 @@ def choices():
     return out
 
 
+def large_choices():
+    """The same for the mixed parts seqLen+1 .. seqLen+100 of large messages."""
+    return {str(checksum): {str(seq_len): hashlib.sha256(";".join(
+        ",".join(map(str, sorted(fountain_utils.choose_fragments(seq_len + i, seq_len, checksum))))
+        for i in range(1, 101)).encode()).hexdigest()[:16] for seq_len in (500, 2000, 4000)}
+        for checksum in (0x9f1cb5a1, 7)}
+
+
 def sweep(page):
     """SeedSigner signs `page["unsigned"]`, the PSBT that Dustpan made from page["rows"]."""
     from embit.psbt import PSBT
@@ -137,9 +148,11 @@ def sweep(page):
 old = json.load(open(OUT)) if os.path.exists(OUT) else {}
 ten, hundred = message("ten", 290), message("hundred", 2990)
 vectors = {
-    "made_by": "tests/fixtures/make_ur_vectors.py, with SeedSigner's encoder",
-    "spec": spec(sys.argv[2]) if len(sys.argv) > 2 else old["spec"],
+    "made_by": "tests/fixtures/make_ur_vectors.py, with SeedSigner's encoder; its random_sampler.sum is replaced by "
+               "plain adding, because sum() of floats is more exact since Python 3.12 than on the device",
+    "spec": spec(sys.argv[2]) if len(sys.argv) > 2 else {**old["spec"], "source": SPEC_SOURCE},
     "choices": choices(),
+    "large_choices": large_choices(),
     "single": {"hex": message("single", 60).hex(), "frame": frames("crypto-psbt", message("single", 60), 200, 1)[0]},
     "ten": {"hex": ten.hex(), "frames": frames("crypto-psbt", ten, 30, 60)},
     "ten_psbt_type": frames("psbt", ten, 30, 10),

@@ -1573,6 +1573,14 @@ def run_tests(page, base_url):
         wrong = [i + 1 for i in range(120) if got[i] != expected[i]]
         test(f"UR: same fragments as SeedSigner, parts 1-400 of 1-120 (checksum {checksum})", wrong == [], f"seqLen {wrong[:5]}")
 
+    for checksum, expected in ur["large_choices"].items():
+        got = page.evaluate("""([checksum, lengths]) => Object.fromEntries(lengths.map(l => [l, window._ur.hex(window._bitcoin.crypto.sha256(
+            window._Buffer.from(Array.from({ length: 100 }, (_, i) =>
+                window._ur.sorted(window.URDecoder.chooseFragments(l + i + 1, l, checksum)).join()).join(';')))).slice(0, 16)]))""",
+                            [int(checksum), [int(n) for n in expected]])
+        test(f"UR: same fragments as SeedSigner, 100 mixed parts of 500, 2,000 and 4,000 (checksum {checksum})",
+             got == expected and len(got) == 3, f"{got}")
+
     # --- every way a good code can be filmed ---
     rnd = random.Random(7)
     lossy = [f for f in hundred["frames"] if rnd.random() < 0.5]
@@ -1657,6 +1665,23 @@ def run_tests(page, base_url):
          run["results"][9] == {"state": "refused", "reason": "damaged"} and run["used"] == 20
          and run["last"].get("bytes") == ten["hex"], f"{run['used']} {str(run['results'][9])[:100]}")
 
+    # The checksum is right, but the message is not one byte string
+    odd_messages = {"an array": b"\x81" + message, "a tag": b"\xd9\x01\x36" + message, "two byte strings": message + message}
+    odd_frames = {name: [ur_part(i + 1, 10, len(m), zlib.crc32(m), m[i * n:(i + 1) * n].ljust(n, b"\x00")) for i in range(10)]
+                  for name, m in odd_messages.items() for n in [math.ceil(len(m) / 10)]}
+    for name, run in zip(odd_frames, ur_run(*[f + f[-1:] + frames for f in odd_frames.values()])):
+        test(f"UR: {name} in 10 parts has its own reason, also when the last part is seen again; then a good scan succeeds",
+             run["results"][9:11] == [{"state": "refused", "reason": "other-content"}] * 2 and run["used"] == 21
+             and run["last"].get("bytes") == ten["hex"], f"{run['used']} {str(run['results'][9:11])[:120]}")
+
+    # A repeated text that is remembered gives the very same object. What is no part of a PSBT must
+    # not be remembered: it can be a seed. (That no other variable keeps it can only be read.)
+    kept = page.evaluate("""([part, ...others]) => { const d = window.URDecoder.create(), again = t => d.receive(t) === d.receive(t);
+        return [again(part), ...others.map(again)]; }""",
+                         [frames[0], f"ur:crypto-seed/{ur_words(b'secret')}", f"ur:crypto-bip39/{ur_words(b'secret')}",
+                          "abandon abandon about", bad["cut short"], bad["one part that is no byte string"]])
+    test("UR: only the text of a frame that counts is remembered, never a seed", kept == [True] + [False] * 5, f"{kept}")
+
     # --- another code ---
     near = {"checksum": ur_part(5, 10, size, crc ^ 1, piece), "length": ur_part(5, 10, size - 1, crc, piece),
             "fragment length and count": ur_part(5, 5, size, crc, message[:2 * step]),
@@ -1677,13 +1702,21 @@ def run_tests(page, base_url):
         return [d.receive(single).state, d.receive(frames[5]).useful]; }""", [frames, spec["single_ur"]])
     test("UR: a complete one-part code leaves the parts of another alone", lone == ["complete", 6], f"{lone}")
 
-    # --- work per frame at the largest size; the limit is generous, the numbers are printed ---
-    cost = page.evaluate("""frames => { const d = window.URDecoder.create(); let worst = 0, state;
-        for (const f of frames) { const t = performance.now(); state = d.receive(f).state; worst = Math.max(worst, performance.now() - t); }
-        return [state, Math.round(worst * 10) / 10]; }""",
-                         [ur_part(4001 + i, 4000, 4000 * 500, 7, bytes(500)) for i in range(60)])
-    test("UR: a mixed frame of 2 MB in 4,000 parts takes under 250 ms", cost[0] == "progress" and cost[1] < 250, f"{cost}")
-    print(f"    (worst frame: {cost[1]} ms)")
+    # --- work per frame at the largest size, when nearly all rows are there: 3,400 plain parts, to
+    # save time, then mixed ones up to the last but one (with mixed parts only: 28 ms at most) ---
+    began = time.time()
+    cost = page.evaluate("""frames => { const d = window.URDecoder.create(), times = []; let r, all = true;
+        for (const f of frames) {
+            const t = performance.now(); r = d.receive(f); times.push(performance.now() - t);
+            all = all && r.state === 'progress';
+            if (r.useful >= r.total - 1) break;
+        }
+        const late = times.slice(3400).sort((x, y) => x - y);
+        return { all, useful: r.useful, median: late[late.length >> 1], worst: late.at(-1), sum: times.reduce((x, y) => x + y) }; }""",
+                         [ur_part(i + 1 if i < 3400 else i + 601, 4000, 4000 * 500, 7, bytes(500)) for i in range(4200)])
+    print(f"    (dense frames: {cost}, {time.time() - began:.1f} s in all)")
+    test("UR: a mixed frame of 2 MB in 4,000 parts takes under 250 ms", cost["all"] and cost["useful"] >= 3990
+         and cost["worst"] < 250, f"{cost}")
 
     # --- on the page ---
     def scan(*texts):
@@ -1714,6 +1747,14 @@ def run_tests(page, base_url):
          == "This QR code is something else (constructor), not a signed PSBT")
     test("UR page: other data of type bytes is no PSBT", scan(*ur["text_bytes_type"])[-1]
          == ["This QR code holds other data (bytes), not a PSBT", "0%"])
+    last_part = odd_frames["an array"][-1].upper()
+    said = scan(*odd_frames["an array"], last_part, last_part)
+    test("UR page: a whole message that is no byte string says so, and the bar goes back; it stays while the last part is filmed",
+         said[8] == ["Recovered 9 of 10 parts", "90%"]
+         and said[9:] == [["This QR code holds other data, not a PSBT. Starting again...", "0%"]] * 3, f"{said[8:]}")
+    said = scan(*poisoned, poisoned[-1])
+    test("UR page: parts that do not fit together say so, and the bar goes back",
+         said[9:] == [["The scanned parts do not fit together. Starting again...", "0%"]] * 2, f"{said[9:]}")
     test("UR page: too large", "too large" in scan(too_large["4 GB"])[0][0])
     test("UR page: none of these reached the list", page.evaluate("() => window._fn.psbtAccumulator.length") == 2)
 
@@ -1726,6 +1767,26 @@ def run_tests(page, base_url):
     page.evaluate("""() => { navigator.mediaDevices.getUserMedia = () => new Promise(() => {}); window._fn.startQrScanner(); }""")
     test("UR page: starting the scanner forgets the parts", scan(frames[7])[0] == ["Recovered 1 of 10 parts", "10%"])
     page.evaluate("() => { delete navigator.mediaDevices.getUserMedia; window._fn.resetAll(); }")
+
+    # A camera that cannot be stopped
+    page.evaluate("""async () => {
+        const canvas = document.createElement('canvas'); canvas.getContext('2d');
+        const stream = canvas.captureStream();
+        window._track = stream.getTracks()[0];
+        window._track.stop = () => { throw new Error('camera'); };
+        navigator.mediaDevices.getUserMedia = async () => stream;
+        window._fn.startQrScanner();
+        await new Promise(done => setTimeout(done, 100));
+    }""")
+    scan(*frames[:9])
+    page.evaluate("() => window._fn.handleScannedQR('B$ZP0300AAAA', [])")
+    threw = page.evaluate("() => { try { window._fn.stopQrScanner(); return ''; } catch (e) { return e.message; } finally { delete window._track.stop; } }")
+    # BBQr first: a UR scan that completes would clear its parts
+    said = scan("B$ZP0301AAAA")[0][0]
+    test("BBQr: the parts are forgotten even if the camera cannot be stopped", said == "Scanned 1 of 3 parts", said)
+    test("UR page: the parts are forgotten even if the camera cannot be stopped",
+         threw == "camera" and scan(frames[9])[0][0] == "Recovered 1 of 10 parts", f"{threw}")
+    page.evaluate("() => { delete navigator.mediaDevices.getUserMedia; window._fn.stopQrScanner(); window._fn.resetAll(); }")
 
     # --- a sweep signed by SeedSigner ---
     sweep = ur["sweep"]

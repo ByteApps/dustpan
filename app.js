@@ -453,6 +453,9 @@
     }
 
     function stopQrScanner() {
+      // First, so that the parts go even if the camera cannot be stopped
+      bbqrParts = [];
+      urDecoder.reset();
       if (scannerAnimFrame) {
         cancelAnimationFrame(scannerAnimFrame);
         scannerAnimFrame = null;
@@ -466,8 +469,6 @@
       document.getElementById('qrScannerArea').style.display = 'none';
       blankCanvas('qrScanCanvas');
       document.getElementById('scanQrBtn').textContent = '\u{1F4F7} Scan QR Code';
-      bbqrParts = [];
-      urDecoder.reset();
     }
 
     function scanFrame() {
@@ -646,6 +647,9 @@
         } else if (result.reason === 'damaged') {
           bar.style.width = '0%';
           progress.textContent = 'The scanned parts do not fit together. Starting again...';
+        } else if (result.reason === 'other-content') {
+          bar.style.width = '0%';
+          progress.textContent = 'This QR code holds other data, not a PSBT. Starting again...';
         } else if (bar.style.width === '0%' || !bar.style.width) {
           progress.textContent = 'This UR code could not be read. Hold the camera still...';
         }
