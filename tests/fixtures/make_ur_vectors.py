@@ -145,6 +145,15 @@ def sweep(page):
             "frames": [encoder.next_part() for _ in range(3 * encoder.seq_len())]}
 
 
+def encoded(name, length, fragment, mixed):
+    """SHA-256 of all plain and the first `mixed` mixed frames of message(name, length), one per line."""
+    encoder = UREncoder(UR("crypto-psbt", cbor_bytes(message(name, length))), fragment)
+    total = encoder.fountain_encoder.seq_len()
+    made = [encoder.next_part() for _ in range(total + mixed)]
+    return {"name": name, "length": length, "max_fragment": fragment, "total": total, "frames": len(made),
+            "sha256": hashlib.sha256("\n".join(made).encode()).hexdigest()}
+
+
 old = json.load(open(OUT)) if os.path.exists(OUT) else {}
 ten, hundred = message("ten", 290), message("hundred", 2990)
 vectors = {
@@ -153,13 +162,20 @@ vectors = {
     "spec": spec(sys.argv[2]) if len(sys.argv) > 2 else {**old["spec"], "source": SPEC_SOURCE},
     "choices": choices(),
     "large_choices": large_choices(),
-    "single": {"hex": message("single", 60).hex(), "frame": frames("crypto-psbt", message("single", 60), 200, 1)[0]},
-    "ten": {"hex": ten.hex(), "frames": frames("crypto-psbt", ten, 30, 60)},
+    "single": {"hex": message("single", 60).hex(), "max_fragment": 200,
+               "frame": frames("crypto-psbt", message("single", 60), 200, 1)[0]},
+    "ten": {"hex": ten.hex(), "max_fragment": 30, "frames": frames("crypto-psbt", ten, 30, 60)},
     "ten_psbt_type": frames("psbt", ten, 30, 10),
     "ten_bytes_type": frames("bytes", ten, 30, 10),
     "text_bytes_type": frames("bytes", b"hello, this is no transaction at all", 10, 3),
-    "other": {"hex": message("other", 290).hex(), "frames": frames("crypto-psbt", message("other", 290), 30, 20)},
-    "hundred": {"hex": hundred.hex(), "frames": frames("crypto-psbt", hundred, 30, 400)},
+    "other": {"hex": message("other", 290).hex(), "max_fragment": 30,
+              "frames": frames("crypto-psbt", message("other", 290), 30, 20)},
+    "hundred": {"hex": hundred.hex(), "max_fragment": 30, "frames": frames("crypto-psbt", hundred, 30, 400)},
+    # The fragment lengths that Dustpan's encoder must choose by itself: 200 bytes, more above 100
+    # parts (25,003 / 100 -> 251), 500 at most. The lengths give each form of a CBOR number.
+    "encoded": [encoded("encoded", length, fragment, mixed) for length, fragment, mixed in (
+        (198, 200, 1), (199, 200, 50), (5000, 200, 50), (19997, 200, 50), (19998, 201, 50), (25000, 251, 50),
+        (49997, 500, 50), (49998, 500, 50), (70000, 500, 50), (2 * 1024 * 1024, 500, 20))],
 }
 source = os.environ.get("UR_SWEEP")  # a file with {"rows": …, "outputs": …, "unsigned": base64}
 vectors["sweep"] = sweep(json.load(open(source))) if source else old.get("sweep")

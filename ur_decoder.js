@@ -1,6 +1,6 @@
 /**
- * Pure JavaScript decoder for UR codes, the animated QR codes in which SeedSigner,
- * Passport and others show a signed PSBT. Zero external dependencies.
+ * Pure JavaScript decoder and encoder for UR codes, the animated QR codes in which SeedSigner,
+ * Passport and others show a signed PSBT and scan an unsigned one. Zero external dependencies.
  *
  * Written from the specifications of Blockchain Commons:
  *   BCR-2020-005  Uniform Resources (ur:type/... and ur:type/seq-len/...)
@@ -8,9 +8,9 @@
  *   BCR-2024-001  Multipart UR (fountain codes)
  *   BCR-2020-006  crypto-psbt (a CBOR byte string)
  * The random numbers and the order of the draws follow their reference bc-ur (BSD-2-Clause-Patent),
- * as every decoder must; no code was copied from it or from its ports.
+ * as every decoder and encoder must; no code was copied from it or from its ports.
  *
- * What arrives here comes from a camera and is not trusted. receive() never throws,
+ * What the decoder gets comes from a camera and is not trusted. receive() never throws,
  * holds at most `total` parts of one message, and does a bounded amount of work per
  * frame. It never puts scanned data into a message, except the type (a-z, 0-9, -).
  */
@@ -49,6 +49,7 @@ const URDecoder = (function () {
     'what when whiz wolf work yank yawn yell yoga yurt zaps zero zest zinc zone zoom';
 
   const BYTE_OF = new Int16Array(26 * 26).fill(-1);
+  const LETTERS_OF = WORDS.split(' ').map(word => (word[0] + word[3]).toUpperCase());
   WORDS.split(' ').forEach((word, byte) => {
     BYTE_OF[(word.charCodeAt(0) - 97) * 26 + word.charCodeAt(3) - 97] = byte;
   });
@@ -78,6 +79,16 @@ const URDecoder = (function () {
     const body = bytes.subarray(0, end);
     if (crc32(body) !== new DataView(bytes.buffer).getUint32(end)) refuse('unreadable');
     return body;
+  }
+
+  // Bytes and their CRC-32 to minimal bytewords, in upper case for the alphanumeric mode of QR codes
+  function encodeBytewords(bytes) {
+    const crc = new DataView(new ArrayBuffer(4));
+    crc.setUint32(0, crc32(bytes));
+    let text = '';
+    for (const byte of bytes) text += LETTERS_OF[byte];
+    for (let i = 0; i < 4; i++) text += LETTERS_OF[crc.getUint8(i)];
+    return text;
   }
 
   // ============================================================
@@ -112,6 +123,23 @@ const URDecoder = (function () {
       },
       end() { if (pos !== bytes.length) refuse('unreadable'); },
     };
+  }
+
+  // The head of an item, in the shortest form, for numbers below 2^32
+  function cborHead(major, value) {
+    const type = major << 5;
+    if (value < 24) return [type | value];
+    if (value < 0x100) return [type | 24, value];
+    if (value < 0x10000) return [type | 25, value >>> 8, value & 0xff];
+    return [type | 26, value >>> 24, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff];
+  }
+
+  function cborBytes(before, bytes) {
+    const head = [...before, ...cborHead(BYTES, bytes.length)];
+    const out = new Uint8Array(head.length + bytes.length);
+    out.set(head);
+    out.set(bytes, head.length);
+    return out;
   }
 
   // ============================================================
@@ -417,12 +445,75 @@ const URDecoder = (function () {
     return Object.freeze({ receive, reset });
   }
 
+  // ============================================================
+  // The encoder
+  // ============================================================
+
+  // Both SeedSigner and Passport Prime read this type; SeedSigner does not know the newer 'psbt'.
+  const FRAME_START = 'UR:CRYPTO-PSBT/';
+  // Bytes of the message per frame. Small frames are easier to film; a long message gets larger
+  // ones, so that it does not take too many. The largest frame (part 4294967295 with 500 bytes) has
+  // fewer than the 1249 characters that a QR code of version 20 and level L holds.
+  const FRAGMENT = 200, FRAGMENT_LARGEST = 500, PARTS_WANTED = 100;
+
+  // Each frame of the message by its number, from 1
+  function createFrames(bytes, maxFragment) {
+    if (!(bytes instanceof Uint8Array)) throw new RangeError('The PSBT must be a Uint8Array');
+    if (!bytes.length) throw new RangeError('The PSBT is empty');
+    if (bytes.length > MAX_BYTES) throw new RangeError('The PSBT is too large for a UR code');
+    if (maxFragment !== undefined && !(Number.isInteger(maxFragment) && maxFragment > 0)) {
+      throw new RangeError('The fragment length must be a whole number above 0');
+    }
+    const message = cborBytes([], bytes);  // a copy
+    const most = maxFragment ||
+      Math.min(FRAGMENT_LARGEST, Math.max(FRAGMENT, Math.ceil(message.length / PARTS_WANTED)));
+    const total = Math.ceil(message.length / most);
+    const fragmentLength = Math.ceil(message.length / total);
+    const checksum = crc32(message);
+
+    function frame(seqNum) {
+      if (total === 1) return FRAME_START + encodeBytewords(message);
+      const data = new Uint8Array(fragmentLength);  // zeros, which also pad the last fragment
+      for (const i of chooseFragments(seqNum, total, checksum)) {
+        const start = i * fragmentLength, length = Math.min(fragmentLength, message.length - start);
+        for (let k = 0; k < length; k++) data[k] ^= message[start + k];
+      }
+      const numbers = [seqNum, total, message.length, checksum].flatMap(n => cborHead(UINT, n));
+      return `${FRAME_START}${seqNum}-${total}/${encodeBytewords(cborBytes([...cborHead(ARRAY, 5), ...numbers], data))}`;
+    }
+    return { total, frame };
+  }
+
+  // Part numbers have 32 bits. After the last one the plain parts come again.
+  const seqNumAfter = seqNum => (seqNum < 0xffffffff ? seqNum + 1 : 1);
+
+  /**
+   * The frames that show a PSBT, for ever: next() gives each in upper case. With total 1 it is
+   * always the same one; otherwise the plain parts 1 to total, then mixed ones, any of which can
+   * stand in for a frame that the camera missed.
+   * Throws a RangeError for anything but 1 to MAX_BYTES bytes. maxFragment is for the tests.
+   */
+  function createEncoder(bytes, maxFragment) {
+    const { total, frame } = createFrames(bytes, maxFragment);
+    let seqNum = 1;
+    return Object.freeze({
+      total,
+      next() {
+        const text = frame(seqNum);
+        seqNum = seqNumAfter(seqNum);
+        return text;
+      },
+    });
+  }
+
   return Object.freeze({
     create,
+    createEncoder,
     isUR: text => typeof text === 'string' && /^ur:/i.test(text),
     MAX_PARTS, MAX_BYTES,
     // For the tests
     crc32, decodeBytewords, xoshiro256, aliasSampler, chooseDegree, shuffledStart, chooseFragments,
+    createFrames, seqNumAfter,
   });
 })();
 

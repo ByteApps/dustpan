@@ -2824,6 +2824,7 @@
       clearIntent();
       clearHdOrigins();
       hidePsbtResult();
+      setPsbtQrFormat('bbqr');
       document.getElementById('psbtHex').textContent = '';
       // Clear accumulator and list
       psbtAccumulator.length = 0;
@@ -5310,6 +5311,77 @@
       blankCanvas('psbtQrCanvas');
     }
 
+    // Which animated QR code shows the unsigned PSBT: 'bbqr' or 'ur'. Kept while the
+    // page is open; resetAll() goes back to BBQr.
+    let psbtQrFormat = 'bbqr';
+
+    function setPsbtQrFormat(format) {
+      psbtQrFormat = format;
+      document.querySelectorAll('.qr-format').forEach(b => {
+        const on = b.dataset.format === format;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', String(on));
+      });
+    }
+
+    // Draws lastPsbt in the chosen format. Stops the running animation first, so
+    // there is never more than one timer.
+    function drawPsbtQr() {
+      if (window._qrInterval) { clearInterval(window._qrInterval); window._qrInterval = null; }
+      const canvas = document.getElementById('psbtQrCanvas');
+      const info = document.getElementById('qrPartInfo');
+      const tooLarge = document.getElementById('qrTooLarge');
+      const raw = new Uint8Array(lastPsbt.toBuffer());
+      canvas.style.visibility = '';
+      tooLarge.textContent = '';
+      info.textContent = '';
+
+      if (psbtQrFormat === 'ur') {
+        let encoder;
+        try {
+          encoder = URDecoder.createEncoder(raw);
+        } catch (e) {
+          if (!(e instanceof RangeError)) throw e;
+          blankCanvas('psbtQrCanvas');
+          canvas.style.visibility = 'hidden';
+          tooLarge.textContent = 'Too large for a UR code. Use Download PSBT.';
+          return;
+        }
+        // One frame at a time, when it is due: with more than one part they never end.
+        const showNext = () => renderQrToCanvas(QRGenerator.generateQR(encoder.next(), QRGenerator.EC_L), canvas, 350);
+        showNext();
+        if (encoder.total > 1) {
+          info.textContent = `UR code, ${encoder.total.toLocaleString('en-US')} parts. Keep scanning until the device has them all.`;
+          window._qrInterval = setInterval(showNext, 250);
+        }
+        return;
+      }
+
+      const { parts } = splitQRs(raw, 'P', { encoding: 'Z', maxVersion: 20 });
+      const qrMatrices = parts.map(data => QRGenerator.generateQR(data, QRGenerator.EC_L));
+
+      if (parts.length === 1) {
+        renderQrToCanvas(qrMatrices[0], canvas, 350);
+      } else {
+        let idx = 0;
+        function showNext() {
+          renderQrToCanvas(qrMatrices[idx], canvas, 350);
+          info.textContent = `Part ${idx + 1} of ${parts.length}`;
+          idx = (idx + 1) % parts.length;
+        }
+        showNext();
+        window._qrInterval = setInterval(showNext, 250);
+      }
+    }
+
+    document.querySelectorAll('.qr-format').forEach(button => {
+      button.addEventListener('click', () => {
+        if (button.dataset.format === psbtQrFormat) return;
+        setPsbtQrFormat(button.dataset.format);
+        if (lastPsbt && document.getElementById('qrDisplay').style.display !== 'none') drawPsbtQr();
+      });
+    });
+
     document.getElementById('downloadPsbt').onclick = () => {
       if (lastPsbt) downloadPsbt(lastPsbt);
     };
@@ -5327,32 +5399,9 @@
         return;
       }
 
-      const qrPsbt = lastPsbt;
-      const raw = qrPsbt.toBuffer();
-      const { parts } = splitQRs(new Uint8Array(raw), 'P', { encoding: 'Z', maxVersion: 20 });
-
-      const qrMatrices = parts.map(data => QRGenerator.generateQR(data, QRGenerator.EC_L));
-
       qrDiv.style.display = '';
       btn.textContent = 'Hide QR Code';
-      if (window._qrInterval) { clearInterval(window._qrInterval); window._qrInterval = null; }
-
-      const canvas = document.getElementById('psbtQrCanvas');
-      const info = document.getElementById('qrPartInfo');
-
-      if (parts.length === 1) {
-        renderQrToCanvas(qrMatrices[0], canvas, 350);
-        info.textContent = '';
-      } else {
-        let idx = 0;
-        function showNext() {
-          renderQrToCanvas(qrMatrices[idx], canvas, 350);
-          info.textContent = `Part ${idx + 1} of ${parts.length}`;
-          idx = (idx + 1) % parts.length;
-        }
-        showNext();
-        window._qrInterval = setInterval(showNext, 250);
-      }
+      drawPsbtQr();
     };
 
     // The largest PSBT a Coldcard Mk4 or Q takes (MAX_TXN_LEN_MK4 in its firmware).

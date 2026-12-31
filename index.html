@@ -198,6 +198,15 @@
     .card.hidden { display: none; }
     .fee-presets { display: flex; gap: 0.4rem; margin-top: 0.4rem; margin-bottom: 0.3rem; }
     .fee-presets button { width: auto; padding: 0.3rem 0.7rem; font-size: 0.9rem; }
+    .qr-formats { justify-content: center; margin-top: 0; }
+    @media (max-width: 480px), (pointer: coarse) { .qr-formats button { min-height: 44px; min-width: 5rem; } }
+    .qr-help { color: var(--text-secondary); font-size: 0.8rem; margin: 0 0 0.6rem; }
+    /* The same square whether it holds a code or a message, so that nothing moves on a switch. */
+    .qr-box { position: relative; max-width: 350px; aspect-ratio: 1; margin: 0 auto; }
+    #qrTooLarge { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 1rem; }
+    #qrTooLarge:empty { display: none; }
+    /* Two lines reserved: the UR sentence wraps on a phone. */
+    #qrPartInfo { color: var(--text-secondary); font-size: 0.8rem; line-height: 1.4; min-height: 2.8em; margin-top: 0.3rem; }
     .tx-preview { display: none; margin: 0.8rem 0; }
     #psbtPreview { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid rgba(255,255,255,0.1); }
     .tx-preview-toggle { display: flex; align-items: center; gap: 0.5rem; cursor: pointer; flex-wrap: wrap; }
@@ -207,7 +216,7 @@
     .tx-preview-link { margin-left: auto; font-size: 0.85rem; white-space: nowrap; }
     .tx-preview-frame { display: block; width: 100%; height: 320px; border: 1px solid rgba(255,255,255,0.12); border-radius: 8px; background: #0d1117; margin-top: 0.5rem; }
     .tx-preview-note { font-size: 0.75rem; color: var(--text-secondary); margin: 0.3rem 0 0; }
-    .fee-preset.active, .tip-preset.active, .locktime-preset.active { background: var(--btc-orange); color: var(--on-orange); border-color: #e8850f; }
+    .fee-preset.active, .tip-preset.active, .locktime-preset.active, .qr-format.active { background: var(--btc-orange); color: var(--on-orange); border-color: #e8850f; }
     .utxo-source-label {
       font-size: 0.85rem; color: var(--text-secondary);
       background: rgba(247,147,26,0.08); padding: 0.3rem 0.6rem;
@@ -515,8 +524,16 @@
         <button id="nextToSign" class="btn-primary" style="width:auto;">Next: Broadcast &rarr;</button>
       </div>
       <div id="qrDisplay" style="display:none; text-align:center; margin-top:1rem;">
-        <canvas id="psbtQrCanvas" style="display:block; margin:0 auto;"></canvas>
-        <div id="qrPartInfo" style="color:var(--text-secondary); font-size:0.8rem; margin-top:0.3rem;"></div>
+        <div class="fee-presets qr-formats" role="group" aria-label="QR code type">
+          <button type="button" class="qr-format btn-secondary active" data-format="bbqr" aria-pressed="true">BBQr</button>
+          <button type="button" class="qr-format btn-secondary" data-format="ur" aria-pressed="false">UR</button>
+        </div>
+        <p class="qr-help">BBQr for Coldcard Q. UR for Passport Prime and SeedSigner.</p>
+        <div class="qr-box">
+          <canvas id="psbtQrCanvas" style="display:block; margin:0 auto;"></canvas>
+          <div id="qrTooLarge" role="status"></div>
+        </div>
+        <div id="qrPartInfo"></div>
       </div>
       <!-- Last: it grows when it has loaded and would push the buttons away from a press. -->
       <div id="psbtPreview" class="tx-preview"></div>

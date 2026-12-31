@@ -13,6 +13,7 @@ Usage:
     python3 tests/test_psbt_builder.py --headed      # visible browser
 """
 
+import hashlib
 import http.server
 import json
 import math
@@ -1385,6 +1386,145 @@ def run_tests(page, base_url):
          f"got '{qr_btn}'")
 
     # ========================================================
+    section("27b. PSBT QR code: BBQr or UR")
+    # ========================================================
+    # A page of its own: resetAll() and a network change would disturb later sections.
+    qr = page.context.new_page()
+    qr.add_init_script("""window.__TEST_MODE__ = true;
+        window._live = new Set();  // the intervals that are running
+        const set = window.setInterval.bind(window), clear = window.clearInterval.bind(window);
+        window.setInterval = (...a) => { const id = set(...a); window._live.add(id); return id; };
+        window.clearInterval = id => { window._live.delete(id); clear(id); };""")
+    qr.route("**/blocks/tip/height", lambda route, req: route.fulfill(status=200, content_type="text/plain", body="900000"))
+    qr.route("**/api/tx/*/hex", lambda route, req: route.fulfill(status=404, body="Transaction not found"))
+    qr.route("**/v1/fees/recommended", lambda route, req: route.fulfill(
+        status=200, content_type="application/json",
+        body='{"fastestFee":3,"halfHourFee":2,"hourFee":1,"economyFee":1,"minimumFee":1}'))
+    on_dialog(qr, lambda d: d.accept())
+    qr.goto(base_url)
+    qr.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
+
+    def qr_psbt(coins):
+        qr.select_option("#network", "mainnet")
+        qr.evaluate(f"""n => {{
+            document.getElementById('utxoContainer').innerHTML = '';
+            document.getElementById('outputContainer').innerHTML = '';
+            // Scripts that do not compress, so that BBQr needs several parts too
+            const script = i => '0014' + window._Buffer.from(window._bitcoin.crypto.sha256(window._Buffer.from('coin ' + i))).toString('hex').slice(0, 40);
+            for (let i = 0; i < n; i++) window._fn.addInput(null, "{FAKE_TXID}", i, 100000, script(i));
+            window._fn.addOutput(null, "{MAINNET_P2WPKH}", 90000);
+        }}""", coins)
+        qr.fill("#feeRate", "1")
+        qr.click("#createPsbt")
+        psbt_shown(qr)
+
+    def qr_timers():
+        return qr.evaluate("() => window._live.size")
+
+    def qr_state():
+        return qr.evaluate("""() => ({
+            shown: document.getElementById('qrDisplay').style.display !== 'none',
+            pressed: [...document.querySelectorAll('.qr-format')].filter(b => b.getAttribute('aria-pressed') === 'true')
+                .map(b => b.dataset.format).join(),
+            width: document.getElementById('psbtQrCanvas').width,
+            info: document.getElementById('qrPartInfo').textContent })""")
+
+    # Reads the canvas as a camera would, until `until` UR parts have completed
+    read_qr = """async () => {
+        const canvas = document.getElementById('psbtQrCanvas'), decoder = window.URDecoder.create(), seen = [];
+        const end = Date.now() + 30000;
+        while (Date.now() < end) {
+            const image = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+            const code = window.__vendor.jsQR(image.data, image.width, image.height);
+            if (code && code.data !== seen.at(-1)) {
+                seen.push(code.data);
+                if (code.data.startsWith('B$')) return { first: code.data };
+                const r = decoder.receive(code.data);
+                if (r.state === 'complete') return { first: seen[0], frames: seen.length,
+                    bytes: window._Buffer.from(r.bytes).toString('hex'),
+                    psbt: window._Buffer.from(window._fn.lastPsbt.toBuffer()).toString('hex') };
+            }
+            await new Promise(done => setTimeout(done, 40));
+        }
+        return { first: seen[0] || null, frames: seen.length };
+    }"""
+
+    def qr_layout():
+        return qr.evaluate("""() => ['#qrDisplay', '.qr-format[data-format="bbqr"]', '.qr-format[data-format="ur"]',
+            '.qr-box', '#qrPartInfo'].map(s => { const r = document.querySelector(s).getBoundingClientRect();
+            return [r.x, r.y + scrollY, r.width, r.height].map(Math.round).join(); })""")
+
+    qr.set_viewport_size({"width": 360, "height": 800})
+    for coins, kind in ((1, "one part"), (40, "many parts")):
+        qr.evaluate("() => window._fn.resetAll()")  # back to the default
+        qr_psbt(coins)
+        qr.click("#showQrPsbt")
+        first = qr.evaluate(read_qr)["first"]
+        test(f"PSBT QR ({kind}): BBQr is the default", qr_state()["pressed"] == "bbqr" and (first or "").startswith("B$"),
+             f"{qr_state()} {str(first)[:30]}")
+        before = qr_layout()
+        qr.click('.qr-format[data-format="ur"]')
+        got = qr.evaluate(read_qr)
+        test(f"PSBT QR ({kind}): UR frames", (got["first"] or "").startswith("UR:CRYPTO-PSBT/") and qr_state()["pressed"] == "ur",
+             f"{str(got['first'])[:40]}")
+        test(f"PSBT QR ({kind}): the UR code read from the canvas is the PSBT", got.get("bytes") is not None
+             and got.get("bytes") == got.get("psbt"), f"{got.get('frames')} frames")
+        test(f"PSBT QR ({kind}): switching moves nothing", qr_layout() == before, f"{before} -> {qr_layout()}")
+        for fmt in ("bbqr", "ur", "bbqr", "ur"):
+            qr.click(f'.qr-format[data-format="{fmt}"]')
+        expected = 0 if coins == 1 else 1
+        test(f"PSBT QR ({kind}): {expected} timer after switching several times", qr_timers() == expected, f"{qr_timers()}")
+        info = qr_state()["info"]
+        qr.click('.qr-format[data-format="bbqr"]')
+        test(f"PSBT QR ({kind}): {expected} timer back in BBQr", qr_timers() == expected, f"{qr_timers()}")
+        qr.click('.qr-format[data-format="ur"]')
+        test(f"PSBT QR ({kind}): UR info line", info == "" if coins == 1 else re.fullmatch(
+            r"UR code, \d+ parts\. Keep scanning until the device has them all\.", info) is not None, info)
+        qr.click("#showQrPsbt")
+        test(f"PSBT QR ({kind}): hiding stops the timer", qr_timers() == 0 and not qr_state()["shown"], f"{qr_timers()}")
+
+    # A form edit hides and blanks; the next PSBT keeps the choice
+    qr.click("#showQrPsbt")
+    qr.fill("#feeRate", "2")
+    test("PSBT QR: a form edit stops the timer and blanks the code",
+         qr_timers() == 0 and not qr_state()["shown"] and qr_state()["width"] == 0, f"{qr_timers()} {qr_state()}")
+    qr_psbt(40)
+    qr.click("#showQrPsbt")
+    got = qr.evaluate(read_qr)
+    test("PSBT QR: UR is kept for the next PSBT", got.get("bytes") is not None and got.get("bytes") == got.get("psbt")
+         and qr_state()["pressed"] == "ur")
+
+    # Too large for UR: only the length is looked at, so a stand-in of 2 MB + 1 byte will do
+    before = qr_layout()
+    qr.click('.qr-format[data-format="bbqr"]')
+    qr.evaluate("""() => { const p = window._fn.lastPsbt; p._real = p.toBuffer;
+        p.toBuffer = () => window._Buffer.alloc(2 * 1024 * 1024 + 1); }""")
+    qr.click('.qr-format[data-format="ur"]')
+    said = qr.text_content("#qrTooLarge")
+    test("PSBT QR: too large for UR says so", said == "Too large for a UR code. Use Download PSBT."
+         and qr.is_visible("#qrTooLarge") and not qr.is_visible("#psbtQrCanvas") and qr_timers() == 0, f"{said!r}")
+    test("PSBT QR: too large moves nothing", qr_layout() == before, f"{before} -> {qr_layout()}")
+    qr.evaluate("() => { const p = window._fn.lastPsbt; p.toBuffer = p._real; }")
+    qr.click('.qr-format[data-format="bbqr"]')
+    test("PSBT QR: BBQr works again after too large", (qr.evaluate(read_qr)["first"] or "").startswith("B$")
+         and qr.is_visible("#psbtQrCanvas") and qr.text_content("#qrTooLarge") == "" and qr_timers() == 1)
+
+    qr.click('.qr-format[data-format="ur"]')
+    qr.evaluate("() => window._fn.resetAll()")
+    test("PSBT QR: reset stops the timer, blanks the code and goes back to BBQr",
+         qr_timers() == 0 and not qr_state()["shown"] and qr_state()["width"] == 0 and qr_state()["pressed"] == "bbqr",
+         f"{qr_timers()} {qr_state()}")
+    qr_psbt(40)
+    qr.click("#showQrPsbt")
+    qr.select_option("#network", "testnet")
+    qr.wait_for_function("() => document.getElementById('qrDisplay').style.display === 'none'")
+    test("PSBT QR: a network change stops the timer and blanks the code", qr_timers() == 0 and qr_state()["width"] == 0)
+    test("PSBT QR: the final transaction's code has no switch",
+         qr.evaluate("() => document.querySelectorAll('#finalTxQrDisplay button').length") == 0
+         and qr.evaluate("() => document.querySelectorAll('.qr-format').length") == 2)
+    qr.close()
+
+    # ========================================================
     section("28. handleScannedQR format detection")
     # ========================================================
 
@@ -1722,6 +1862,117 @@ def run_tests(page, base_url):
     print(f"    (dense frames: {cost}, {time.time() - began:.1f} s in all)")
     test("UR: a mixed frame of 2 MB in 4,000 parts takes under 250 ms", cost["all"] and cost["useful"] >= 3990
          and cost["worst"] < 250, f"{cost}")
+
+    # --- the encoder: its frames must be those of SeedSigner's encoder, letter for letter ---
+    page.evaluate("""() => {
+        window._ur.encode = (hexText, count, max) => {
+            const encoder = window.URDecoder.createEncoder(new Uint8Array(window._Buffer.from(hexText, 'hex')), max);
+            return { total: encoder.total, frames: Array.from({ length: count }, () => encoder.next()) };
+        };
+    }""")
+
+    def ur_encode(data, count, most=None):
+        return page.evaluate("([data, count, most]) => window._ur.encode(data, count, most ?? undefined)", [data.hex(), count, most])
+
+    for name, total, count in (("single", 1, 1), ("ten", 10, 60), ("other", 10, 20), ("hundred", 100, 400)):
+        vector = ur[name]
+        expected = [f.upper() for f in vector.get("frames", [vector.get("frame")])]
+        made = ur_encode(bytes.fromhex(vector["hex"]), count, vector["max_fragment"])
+        test(f"UR encoder: the same {count} frames as SeedSigner ({name})",
+             len(expected) == count and made == {"total": total, "frames": expected},
+             f"{made['total']} {next((i for i, (a, b) in enumerate(zip(made['frames'], expected)) if a != b), None)}")
+
+    def ur_message(length):
+        """message("encoded", length) of make_ur_vectors.py"""
+        data = b"".join(hashlib.sha256(f"encoded{i}".encode()).digest() for i in range(length // 32 + 1))
+        return (bytes.fromhex("70736274ff") + data)[:length]
+
+    # The page chooses the fragment length itself here; SeedSigner was told the expected one
+    test("UR encoder: the vectors cover one part, more than 100 parts and the largest PSBT",
+         {1, 100, 101, 4195} <= {v["total"] for v in ur["encoded"]} and max(v["length"] for v in ur["encoded"]) == 2 * 1024 * 1024)
+    for vector in ur["encoded"]:
+        made = ur_encode(ur_message(vector["length"]), vector["frames"])
+        digest = hashlib.sha256("\n".join(made["frames"]).lower().encode()).hexdigest()
+        test(f"UR encoder: {vector['length']:,} bytes give SeedSigner's {vector['total']:,} parts and mixed ones",
+             made["total"] == vector["total"] and digest == vector["sha256"]
+             and all(f == f.upper() for f in made["frames"]), f"{made['total']} {digest[:16]}")
+
+    # Plain frames built here from the standard, at the borders of each length form
+    borders = (1, 23, 24, 197, 198, 199, 200, 201, 255, 256, 20100, 65535, 65536)
+    for length in borders:
+        data = ur_message(length)
+        wrapped = cbor_head(2, length) + data
+        most = min(500, max(200, math.ceil(len(wrapped) / 100)))
+        total = math.ceil(len(wrapped) / most)
+        n = math.ceil(len(wrapped) / total)
+        expected = [f"ur:crypto-psbt/{ur_words(wrapped)}"] if total == 1 else [
+            ur_part(i + 1, total, len(wrapped), zlib.crc32(wrapped), wrapped[i * n:(i + 1) * n].ljust(n, b"\x00")) for i in range(total)]
+        made = ur_encode(data, 3 * total + 30)
+        frames_ = made["frames"]
+        whole_run, mixed_run, lossy_run = ur_run(frames_, frames_[total:] if total > 1 else frames_,
+                                                 rnd.sample(frames_, len(frames_))[len(frames_) // 4:])
+        test(f"UR encoder: {length:,} bytes in {total} parts: plain frames as the standard says, and any mix gives the PSBT back",
+             made["total"] == total and frames_[:total] == [f.upper() for f in expected] and whole_run["used"] == total
+             and all(r["last"].get("bytes") == data.hex() for r in (whole_run, mixed_run, lossy_run)),
+             f"{made['total']} {[r['used'] for r in (whole_run, mixed_run, lossy_run)]}")
+    test("UR encoder: one part is the same frame again and again", len(set(ur_encode(b"psbt", 5)["frames"])) == 1)
+
+    # QR codes: the longest frame there can be has the highest part number and the most parts
+    fits = page.evaluate("""() => {
+        const U = window.URDecoder;
+        const level = text => { try { return QRGenerator.generateQR(text, QRGenerator.EC_L).length; } catch (e) { return 0; } };
+        const sizes = [1, 198, 199, 5000, 25000, 49998, 70000, U.MAX_BYTES].map(n => {
+            const { total, frame } = U.createFrames(new Uint8Array(n).fill(255));
+            const texts = [1, total, total + 1, 0xffffffff].map(frame);
+            return { n, longest: Math.max(...texts.map(t => t.length)), qr: texts.map(level), clean: texts.every(t => /^[A-Z0-9:/-]+$/.test(t)) };
+        });
+        return { level: QRGenerator.EC_L, full: level('A'.repeat(1249)), over: level('A'.repeat(1250)), sizes };
+    }""")
+    test("UR encoder: setup: a QR code of level L holds 1,249 characters and no more", fits["full"] == 97 and fits["over"] == 0, f"{fits}")
+    test("UR encoder: every frame fits a QR code, also the last part number of the largest PSBT",
+         all(0 < q <= 97 for s in fits["sizes"] for q in s["qr"]) and all(s["clean"] for s in fits["sizes"])
+         and 1000 < max(s["longest"] for s in fits["sizes"]) <= 1249, f"{fits['sizes']}")
+    longest = page.evaluate("() => window.URDecoder.createFrames(new Uint8Array(window.URDecoder.MAX_BYTES)).frame(0xffffffff)")
+    test("UR encoder: that frame carries the number 4294967295", longest.startswith("UR:CRYPTO-PSBT/4294967295-4195/LP"), longest[:50])
+    test("UR encoder: part numbers stay within 32 bits", page.evaluate(
+        "() => [1, 0xfffffffe, 0xffffffff].map(window.URDecoder.seqNumAfter)") == [2, 0xffffffff, 1])
+
+    kept = page.evaluate("""data => {
+        const bytes = new Uint8Array(window._Buffer.from(data, 'hex')), U = window.URDecoder;
+        const before = bytes.slice(), a = U.createEncoder(bytes, 30), b = U.createEncoder(before, 30);
+        bytes.fill(0);
+        const same = Array.from({ length: 40 }, () => a.next() === b.next());
+        return { changed: bytes.every(x => x === 0) && before.some(x => x), same: same.every(Boolean), frozen: Object.isFrozen(a),
+            keys: Object.keys(a).join(), other: U.createEncoder(bytes, 30).next() !== U.createEncoder(before, 30).next() };
+    }""", ten["hex"])
+    test("UR encoder: changing the PSBT afterwards changes no frame",
+         kept == {"changed": True, "same": True, "frozen": True, "keys": "total,next", "other": True}, f"{kept}")
+
+    errors = page.evaluate("""() => {
+        const U = window.URDecoder, secret = 'SECRET', max = U.MAX_BYTES;
+        const cases = [[secret], [[7, 7, 7]], [undefined], [null], [{ length: 3 }], [new ArrayBuffer(3)], [new Uint16Array(3)],
+            [new Uint8Array(0)], [new Uint8Array(max + 1).fill(83)], [new Uint8Array(3), 0], [new Uint8Array(3), 1.5], [new Uint8Array(3), secret]];
+        return { good: U.createEncoder(new Uint8Array(max)).total, errors: cases.map(args => {
+            try { U.createEncoder(...args); return null; } catch (e) { return [e instanceof RangeError, e.message]; } }) };
+    }""")
+    said = [e and e[1] for e in errors["errors"]]
+    test("UR encoder: anything but 1 byte to 2 MB is refused with a RangeError; 2 MB is not", errors["good"] == 4195
+         and all(e and e[0] for e in errors["errors"]), f"{errors}")
+    test("UR encoder: the errors hold none of the data", set(said) == {
+        "The PSBT must be a Uint8Array", "The PSBT is empty", "The PSBT is too large for a UR code",
+        "The fragment length must be a whole number above 0"}, f"{said}")
+
+    cost = page.evaluate("""() => {
+        const U = window.URDecoder, start = performance.now();
+        const encoder = U.createEncoder(new Uint8Array(U.MAX_BYTES).fill(1)), created = performance.now() - start, times = [];
+        for (let i = 0; i < encoder.total + 300; i++) { const t = performance.now(); encoder.next(); times.push(performance.now() - t); }
+        const mixed = times.slice(encoder.total).sort((x, y) => x - y);
+        return { created, count: mixed.length, median: mixed[150], p95: mixed[285], worst: mixed[299] };
+    }""")
+    print(f"    (encoder at 2 MB, ms: {cost})")
+    # The target is 20 ms; the limit leaves room for a busy computer
+    test("UR encoder: a mixed frame of 2 MB takes under 20 ms (median)", cost["count"] == 300 and cost["median"] < 20
+         and cost["p95"] < 100, f"{cost}")
 
     # --- on the page ---
     def scan(*texts):
