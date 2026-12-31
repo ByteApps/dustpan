@@ -142,6 +142,7 @@ dist
 .claude/
 
 # Test scratch
+.coldcard-sim/
 tests/__pycache__/
 tests/_tmp_cc/
 tests/_logs/

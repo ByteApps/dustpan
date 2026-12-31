@@ -4137,6 +4137,9 @@ def run_tests(page, base_url):
         ui.evaluate("() => { document.getElementById('psbtHex').textContent = ''; }")  # the previous one
         ui.click("#createPsbt")
         ui.wait_for_function("() => document.getElementById('psbtHex').textContent !== ''")
+        # The preview grows from 320 to some 1,500 px when it has loaded and pushes
+        # the button down: a press at that moment misses it.
+        ui.wait_for_function("() => parseInt(document.querySelector('#psbtPreview iframe').style.height) > 400")
         ui.click("#nextToSign")
 
     def broadcast_card():
