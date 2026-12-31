@@ -9,10 +9,10 @@ failure detection that otherwise have to be remembered by hand.
     python3 tests/run_all.py --only unit,e2e
 
 Encoded knowledge:
-- "unit" and "comparison" may run in parallel (static server vs Pi node).
-- "e2e" and "cc-sim" spawn a local bitcoind and must NOT overlap
-  "comparison": a hiccup in the SSH tunnel while both run has let the local
-  node grab port 18443 and fail the comparison suite with an auth error.
+- "comparison" starts its own throwaway node on free ports. With --pi it uses
+  the Pi's node through node-env.sh and an SSH tunnel on port 18443. It never
+  overlaps "e2e" and "cc-sim": during a hiccup of the tunnel their node could
+  grab that port and fail it with an auth error.
 - The Coldcard suites share one simulator socket and switch its chain, so
   they run strictly sequentially; the testnet4 ones also spend (and return)
   the same WIF UTXOs.
@@ -110,9 +110,11 @@ def build_plan(args):
     def t(rel):
         return os.path.join("tests", rel)
 
-    comparison_skip = None
-    if not os.path.isfile(NODE_ENV):
-        comparison_skip = f"node-env.sh not found at {NODE_ENV}"
+    comparison, comparison_skip = [py, t("test_core_tx_comparison.py")], None
+    if args.pi:
+        comparison = ["bash", NODE_ENV, "regtest", *comparison]
+        if not os.path.isfile(NODE_ENV):
+            comparison_skip = f"node-env.sh not found at {NODE_ENV}"
     cc_skip = None if has_simulator() else \
         "no Coldcard simulator (set COLDCARD_FIRMWARE) and COLDCARD_PHYSICAL not set"
     t4_only_skip = None  # needs no simulator
@@ -133,7 +135,7 @@ def build_plan(args):
 
     suites = {
         "unit": Suite("unit", [py, t("test_psbt_builder.py")], timeout=900),
-        "comparison": Suite("comparison", ["bash", NODE_ENV, "regtest", py, t("test_core_tx_comparison.py")],
+        "comparison": Suite("comparison", comparison,
                             skip_reason=comparison_skip, timeout=600),
         # Prefer test/run-unit.js when the pin ships it (exits 1 if any file
         # fails). Fall back to the for-loop so older pins still run. Either
@@ -178,7 +180,7 @@ def build_plan(args):
         ("parallel: no bitcoind", ["vendor", "decoder", "server", "sign-cli"]),
         ("parallel: Playwright static", ["unit", "comparison", "security", "pages", "decoder-int"]),
         ("offline build", ["offline"]),
-        ("local bitcoind (after the Pi comparison)", ["e2e"]),
+        ("local bitcoind (after the comparison)", ["e2e"]),
         ("local bitcoind", ["connect"]),
         ("local bitcoind", ["cc-sim"]),
         ("Coldcard simulator, sequential", ["cc-regtest"]),
@@ -211,6 +213,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--testnet4", action="store_true",
                     help="include the suites that broadcast on real testnet4 (funds return to the WIF)")
+    ap.add_argument("--pi", action="store_true",
+                    help="comparison: use the Pi's node (node-env.sh and its tunnel), not a throwaway one")
     ap.add_argument("--only", help="comma-separated suite names to run")
     ap.add_argument("--require", action="store_true",
                     help="with --only: a selected suite that would be skipped fails instead (for CI)")

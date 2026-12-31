@@ -22,7 +22,7 @@ Single-page web app (formerly Bitcoin Address Sweeper) for sweeping Bitcoin addr
 - **`tests/test_server_hardening.py`**, **`tests/test_security_hardening.py`**, **`tests/test_pages_static.py`** — `server.py` access rules; signing, key-origin, sighash and reset behaviour through the real page; the production-like static site with mocked APIs.
 - **`tests/_test_coldcard_testnet4.py`** — tests on testnet4 with a Coldcard (simulator by default). Builds a 2-input PSBT (CC + WIF), pre-signs WIF via embit, sends to Coldcard via `ckcc sign`, finalizes, broadcasts to testnet4 mempool.space, verifies tx in mempool and funds returned. Requires Coldcard MK4 + ckcc-protocol + embit + TESTNET4_WIF/TESTNET4_ADDRESS env vars.
 - **`tests/_test_coldcard_website_e2e.py`** — tests for the full browser + Coldcard E2E flow on testnet4. Playwright drives the actual sweeper website: fetches WIF UTXOs and CC UTXOs by account tpub (`ckcc xpub`), types the fingerprint once in the source label, creates & partially signs PSBT via the website, signs with Coldcard via `ckcc sign`, uploads CC-signed PSBT back, combines & finalizes in browser, broadcasts to testnet4. Requires Coldcard MK4 + ckcc-protocol + Playwright + TESTNET4_WIF/TESTNET4_ADDRESS env vars.
-- **`tests/test_core_tx_comparison.py`** — 85 tests asserting the serialized unsigned transaction is byte-for-byte identical to Bitcoin Core's `createrawtransaction` for the same inputs/outputs. Covers 1-in/1-out, 3-in/3-out, mixed script types (P2WPKH / P2SH-P2WPKH / P2TR / P2PKH on both sides), 21-in/21-out native segwit, varint boundaries at 252/253/254 inputs and outputs, nLockTime variants (current height, date, edge values, non-final enforcement), plus funded end-to-end sweeps validated with `testmempoolaccept`. Accepted sweeps are broadcast back to `testwallet` so a run costs only fees. Runs against the **Pi's persistent regtest node** (single `testwallet`, no per-run wallets) and never spawns a local bitcoind. Requires `../prime/ui-automation/node-env.sh` for credentials.
+- **`tests/test_core_tx_comparison.py`** — 85 tests asserting the serialized unsigned transaction is byte-for-byte identical to Bitcoin Core's `createrawtransaction` for the same inputs/outputs. Covers 1-in/1-out, 3-in/3-out, mixed script types (P2WPKH / P2SH-P2WPKH / P2TR / P2PKH on both sides), 21-in/21-out native segwit, varint boundaries at 252/253/254 inputs and outputs, nLockTime variants (current height, date, edge values, non-final enforcement), plus funded end-to-end sweeps validated with `testmempoolaccept`. Accepted sweeps are broadcast back to `testwallet` so a run costs only fees. Starts its own throwaway regtest node on free ports; with `CORE_RPC_USER`/`CORE_RPC_PASS` set (`run_all.py --pi`: the Pi's node, through `../prime/ui-automation/node-env.sh`) it uses that node and spawns nothing.
 - **`tests/test_testnet4_e2e.py`** — 27 E2E tests on real testnet4. Parallel + serial signing with browser-based ECPair signing, funds return to main wallet. Requires a pre-funded testnet4 wallet (credentials via env vars, CLI args, or settings.json).
 
 ## Key Patterns
@@ -651,8 +651,8 @@ physical device, via `tests/coldcard_sim.py`:
 ## Running Tests
 
 **Preferred: the orchestrating runner.** It encodes the ordering and collision rules
-(unit ∥ Pi comparison ∥ decoder tests, then the local-bitcoind suites — never concurrent with
-the Pi comparison — then the Coldcard-simulator suites strictly sequentially), detects
+(unit ∥ comparison ∥ decoder tests, then the local-bitcoind suites — never concurrent with
+the comparison, which may use the Pi — then the Coldcard-simulator suites strictly sequentially), detects
 aborted-but-green runs (exit code + results line + Traceback scan), writes per-suite logs to
 `tests/_logs/`, and prints a summary table:
 
@@ -669,9 +669,9 @@ Individual suites:
 # Unit tests — index.html (no bitcoind needed, ~15s)
 python3 tests/test_psbt_builder.py
 
-# Byte-for-byte comparison against Bitcoin Core (Pi regtest node, ~60s)
-# NOTE: uses the Pi node; does NOT spawn a local bitcoind.
-../prime/ui-automation/node-env.sh regtest python3 tests/test_core_tx_comparison.py
+# Byte-for-byte comparison against Bitcoin Core (own throwaway regtest node, ~60s)
+# On the Pi's node instead: python3 tests/run_all.py --only comparison --pi
+python3 tests/test_core_tx_comparison.py
 
 # E2E regtest tests (needs bitcoind + bitcoin-cli, ~120s)
 python3 tests/test_regtest_e2e.py

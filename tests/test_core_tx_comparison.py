@@ -22,23 +22,29 @@ Coverage, in the order the shapes were requested:
      Accepted sweeps are then broadcast back to the funding wallet, so a run
      costs only fees; nothing is stranded at the throwaway in-page keys.
 
-Node: the persistent regtest node on the Pi. This suite NEVER spawns a local
-bitcoind (see prime/PLAN-one-regtest-node.md) -- server/server.py would bind
-18443 and collide with the SSH tunnel.
+Node: a throwaway regtest node on free ports, started and removed by this suite.
+With CORE_RPC_USER and CORE_RPC_PASS set (CN_NODE_HOST, CN_NODE_PORT optional) it
+uses that node instead, and spawns nothing: that is how the Pi's node is used.
 
 Usage:
+    python3 tests/test_core_tx_comparison.py
     ../prime/ui-automation/node-env.sh regtest python3 tests/test_core_tx_comparison.py
     ... --headed        # visible browser
 """
 
+import contextlib
 import hashlib
 import http.server
 import json
 import os
+import secrets
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import traceback
 
 from playwright.sync_api import sync_playwright
@@ -52,25 +58,21 @@ DUST_LIMIT = 294
 
 
 # ============================================================
-# Node access -- the shared contract from PLAN-one-regtest-node.md
+# Node access
 # ============================================================
-
-def _require_env(name):
-    val = os.environ.get(name)
-    if not val:
-        sys.exit(
-            f"{name} is not set.\n\n"
-            "Run this suite through the credential wrapper:\n"
-            "  ../prime/ui-automation/node-env.sh regtest "
-            "python3 tests/test_core_tx_comparison.py"
-        )
-    return val
-
 
 NODE_HOST = os.environ.get("CN_NODE_HOST", "127.0.0.1")
 NODE_PORT = os.environ.get("CN_NODE_PORT", "18443")
-RPC_USER = _require_env("CORE_RPC_USER")
-RPC_PASS = _require_env("CORE_RPC_PASS")
+RPC_USER = os.environ.get("CORE_RPC_USER")
+RPC_PASS = os.environ.get("CORE_RPC_PASS")
+OWN_NODE = not RPC_USER and not RPC_PASS
+if not OWN_NODE and not (RPC_USER and RPC_PASS):
+    sys.exit("Set both CORE_RPC_USER and CORE_RPC_PASS, or neither for a throwaway node.")
+if OWN_NODE:
+    NODE_HOST, RPC_USER, RPC_PASS = "127.0.0.1", "test", secrets.token_hex(16)
+    with socket.socket() as _s:
+        _s.bind(("127.0.0.1", 0))
+        NODE_PORT = str(_s.getsockname()[1])
 
 _BASE_CLI = [
     "bitcoin-cli", "-regtest",
@@ -81,7 +83,41 @@ _BASE_CLI = [
 ]
 
 
-# The node's persistent funding wallet. All addresses come from it, so every
+@contextlib.contextmanager
+def own_node():
+    """A regtest node with a funded testwallet. Removed at the end."""
+    if not shutil.which("bitcoind") or not shutil.which("bitcoin-cli"):
+        sys.exit("bitcoind and bitcoin-cli are needed (Bitcoin Core).")
+    with tempfile.TemporaryDirectory(prefix="dustpan-comparison-") as datadir:
+        node = subprocess.Popen(
+            ["bitcoind", "-regtest", f"-datadir={datadir}", "-listen=0", "-server", "-txindex=1",
+             "-fallbackfee=0.00001", f"-rpcport={NODE_PORT}", f"-rpcuser={RPC_USER}",
+             f"-rpcpassword={RPC_PASS}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(120):
+                try:
+                    rpc("getblockcount")
+                    break
+                except RuntimeError:
+                    if node.poll() is not None:
+                        sys.exit(f"bitcoind stopped with exit code {node.returncode}")
+                    time.sleep(0.5)
+            else:
+                sys.exit("bitcoind did not answer within a minute")
+            rpc("createwallet", FUNDING_WALLET)
+            rpc("generatetoaddress", 150, rpc("getnewaddress", wallet=FUNDING_WALLET))
+            yield
+        finally:
+            node.terminate()
+            try:
+                node.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                node.kill()
+                node.wait()
+
+
+# The node's funding wallet. All addresses come from it, so every
 # broadcast sweep returns its coins here -- no per-run wallets are created.
 FUNDING_WALLET = "testwallet"
 
@@ -697,7 +733,7 @@ def main():
                 run_tests(page, base_url, wallet)
                 bal = rpc("getbalance", wallet=wallet)
                 if float(bal) < 1:
-                    print(f"  ! {wallet} balance too low, skipping funded sweep")
+                    test(f"{wallet} has the balance for the funded sweeps", False, f"{bal} BTC")
                 else:
                     run_funded_sweep(page, base_url, wallet)
                     run_taproot_sweep(page, wallet)
@@ -719,7 +755,9 @@ def main():
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        with own_node() if OWN_NODE else contextlib.nullcontext():
+            code = main()
+        sys.exit(code)
     except Exception:
         traceback.print_exc()
         sys.exit(2)

@@ -168,8 +168,8 @@ jobs:
           tar -xzf "${TARBALL}"
           sudo cp "bitcoin-${VER}/bin/bitcoind" "bitcoin-${VER}/bin/bitcoin-cli" /usr/local/bin/
           bitcoind --version | head -1
-      - name: E2E + connect + cc-sim via run_all
-        run: python3 tests/run_all.py --only e2e,connect,cc-sim
+      - name: Comparison with Bitcoin Core + E2E + connect + cc-sim via run_all
+        run: python3 tests/run_all.py --only comparison,e2e,connect,cc-sim --require
 
   coldcard:
     name: Coldcard firmware simulator (Mk4 + Q)
