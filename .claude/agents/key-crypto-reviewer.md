@@ -1,6 +1,6 @@
 ---
 name: key-crypto-reviewer
-description: Read-only security reviewer. Use it on every change that touches keys or signing, before it merges. In Dustpan that is: WIF entry, storage and clearing (setRowWif, clearRowWif, resetAll), HD derivation and key origin, PSBT creation, signing, sighash and amount checks, combine and finalize, the broadcast answer handling that decides when keys are dropped, server.py's credentials, vendor/, and the CSP. Runs on its pinned model only; if that is unavailable, stop and report that the review is waiting.
+description: "Read-only security reviewer. Use it on every change that touches keys or signing, before it merges. In Dustpan that is: WIF entry, storage and clearing (setRowWif, clearRowWif, resetAll), HD derivation and key origin, PSBT creation, signing, sighash and amount checks, combine and finalize, the broadcast answer handling that decides when keys are dropped, server.py's credentials, vendor/, and the CSP. Runs on its pinned model only; if that is unavailable, stop and report that the review is waiting."
 tools: Read, Grep, Glob, Bash
 model: claude-fable-5-2
 ---

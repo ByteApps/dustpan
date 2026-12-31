@@ -1,6 +1,6 @@
 ---
 name: key-crypto-implementer
-description: Implements every change to code that creates, derives, stores, uses or reveals keys, or that signs, however small. In Dustpan that is: WIF entry, storage and clearing (setRowWif, clearRowWif, resetAll), HD derivation and key origin, PSBT creation, signing, sighash and amount checks, combine and finalize, the broadcast answer handling that decides when keys are dropped, server.py's credentials, vendor/, and the CSP. Its work is always reviewed by key-crypto-reviewer.
+description: "Implements every change to code that creates, derives, stores, uses or reveals keys, or that signs, however small. In Dustpan that is: WIF entry, storage and clearing (setRowWif, clearRowWif, resetAll), HD derivation and key origin, PSBT creation, signing, sighash and amount checks, combine and finalize, the broadcast answer handling that decides when keys are dropped, server.py's credentials, vendor/, and the CSP. Its work is always reviewed by key-crypto-reviewer."
 tools: Read, Grep, Glob, Bash, Edit, Write
 model: opus
 ---

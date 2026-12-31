@@ -661,6 +661,8 @@ physical device, via `tests/coldcard_sim.py`:
 - **Never** put links to Claude sessions or artifacts in commits, pull requests or releases. Never print a key or a credential.
 - **Say what was measured**, and label a guess as a guess. Test in Chrome only; Firefox and Tor are out of scope.
 - **Keep tool output short**: long runs go to a file, then read the verdict lines.
+- **Cloud sessions** are set up by `ci/cloud-session.sh` when they start. In a thread of a claude.ai Project, or with several
+  repositories, that does not run: if `bitcoind` is missing, run `ci/cloud-setup.sh --simulator` first.
 
 ## Running Tests
 
