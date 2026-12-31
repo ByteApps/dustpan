@@ -149,11 +149,10 @@
     .not-saved { color: #ff8a80; }
     #removeSmallest { width: auto; margin-top: 0.5rem; }
     #removeSmallest, #undoRemove { transition: none; }  /* gone at once, not after a fade */
-    .smallest-coins { margin-top: 0.3rem; color: var(--text-secondary); font-size: 0.85rem; }
-    #removedCoins { display: flex; flex-direction: column; align-items: flex-start; gap: 0.5rem; margin-top: 0.5rem; }
-    #removedCoins:has(#removedNote:empty) { margin: 0; }
+    .smallest-coins { margin-top: 0.3rem; color: var(--text-primary); font-size: 1em; }
+    #removedCoins { display: flex; flex-direction: column; align-items: flex-start; gap: 0.5rem; }
+    #removedNote:not(:empty) { margin-top: 0.5rem; }
     #undoRemove { width: auto; flex: none; margin: 0; }
-    #removedNote:empty + #undoRemove { display: none; }
     @media (max-width: 480px), (pointer: coarse) { #removeSmallest, #undoRemove { min-height: 44px; } }
     /* Lies over what follows the button, so that nothing moves when it comes and goes. */
     .busy-anchor { position: relative; height: 0; }
@@ -400,7 +399,7 @@
         <input type="number" id="feeRate" placeholder="or enter custom sat/vB" style="max-width:280px;">
         <div id="feeCalc" style="margin-top:0.5rem;color:var(--text-secondary);"></div>
         <button type="button" id="removeSmallest" class="btn-secondary" style="display:none;"></button>
-        <div id="removedCoins"><span id="removedNote" role="status"></span><button type="button" id="undoRemove" class="btn-secondary">Undo</button></div>
+        <div id="removedCoins"><span id="removedNote" role="status"></span><button type="button" id="undoRemove" class="btn-secondary" style="display:none;">Undo</button></div>
       </div>
     </div>
 

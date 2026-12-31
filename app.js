@@ -32,12 +32,14 @@
     let sessionStop = new AbortController();  // aborted at the same moment
     function endPageSession() {
       pageSession++;
+      endRemovalUndo();
       sessionStop.abort();
       sessionStop = new AbortController();
-      stopQrScanner();
-      stopFetchQrScanner();
+      for (const stop of [stopQrScanner, stopFetchQrScanner]) {
+        // The caller goes on to clear keys and transactions, whatever a camera does.
+        try { stop(); } catch (e) { console.error('Stopping a scanner failed:', e && e.name); }
+      }
       outputVsizes.clear();
-      endRemovalUndo();
     }
     // The Create that is running, or null. One left behind by a reset does not
     // block the new page: see updateCreateButton().
@@ -51,7 +53,7 @@
     let removalSwappedAt = 0;  // when it and Undo last took each other's place
     // What holds the Broadcast button back, see updateBroadcastButton().
     let finalShown = { from: 0 };  // when it may first be used; Infinity: not yet
-    let destinationShown = null;   // the label that last said where it sends to
+    let destinationShown = null;   // the broadcastDestination() it was last set for
     let notSentShown = false;      // #broadcastResult has the sentence about a silent server
     const sends = new Set();       // transactions (hex) whose POST is not answered yet
     // TXID -> how many POSTs of it a node may have got: every one but those the server
@@ -491,8 +493,8 @@
         fetchScannerStream = null;
       }
       const video = document.getElementById('fetchQrVideo');
-      video.srcObject = null;
       blankCanvas('fetchQrScanCanvas');  // its last frame can show a private key
+      video.srcObject = null;
       document.getElementById('fetchScannerArea').style.display = 'none';
     }
 
@@ -569,16 +571,19 @@
     let serverSilent = false;
     // True when the answer came after the first try: the user may be at work by then.
     let serverLate = false;
-    // One silence lasts until requests may go out again, however often it is asked.
-    let silenceSeen = false;
     // The first limit is for the usual case. A second tab that holds all the browser's
     // connections, weak Wi-Fi or a busy node needs the longer ones: 17 seconds in all.
     const HEALTH_LIMITS_MS = [2000, 5000, 8000], HEALTH_PAUSE_MS = 1000;
     const NO_SERVER_ANSWER = "This page's own server did not answer, so nothing was looked up. " +
       'Click again, or enter a server under Backend. Reloading may help too, but it empties this page.';
-    const NO_SERVER_ANSWER_BACKEND = NO_SERVER_ANSWER.replace('under Backend', 'here');
+    const NO_SERVER_ANSWER_BACKEND = "This page's own server did not answer, so nothing is looked up. " +
+      'Enter a server here, or use Fetch Unspent or Create to ask it again. Reloading may help too, but it empties this page.';
+    const NO_SERVER_ANSWER_WIF = "This page's own server did not answer, so nothing was looked up and the key was taken " +
+      'out of the field. Enter the key again and click Fetch Unspent, or enter a server under Backend first. ' +
+      'Reloading may help too, but it empties this page.';
     const NO_SERVER_ANSWER_BROADCAST = "This page's own server did not answer, so nothing was sent. " +
       'Ask again, or download the transaction and broadcast it elsewhere.';
+    const NOTHING_SENT_CHANGED = 'Nothing was sent, because the server changed meanwhile: check the button, then click it again.';
     const USES_MEMPOOL_SPACE = 'This network uses mempool.space.';
     const undecidedError = (text) => Object.assign(new Error(text), { final: true, noServer: true });
 
@@ -769,16 +774,19 @@
       hdFingerprints.clear();
     }
 
-    async function fetchRawTx(txid) {
+    // `base`: the one its run began with, see fetchPrevTxs(). Without it, the current one.
+    async function fetchRawTx(txid, base = null) {
       const want = String(txid || '').trim().toLowerCase();
       if (!/^[0-9a-f]{64}$/.test(want)) throw new Error('Invalid txid');
       if (rawTxCache.has(want)) return rawTxCache.get(want);
       if (window.__OFFLINE_BUILD__) throw new Error('Offline build: no network lookups');
       const stop = sessionStop.signal;
-      await serverReady();
-      // The network changed meanwhile: this transaction is not the new backend's business.
-      if (stop.aborted) throw new Error('Cancelled');
-      const base = getMempoolBaseUrl();
+      if (!base) {
+        await serverReady();
+        // The network changed meanwhile: this transaction is not the new backend's business.
+        if (stop.aborted) throw new Error('Cancelled');
+        base = getMempoolBaseUrl();
+      }
       const wrongAnswer = (why) => Object.assign(new Error(why), { final: true });
       // Bounded: this is awaited inside the Create click; a stalled
       // mempool.space response used to hang creation with no feedback.
@@ -824,8 +832,13 @@
     // one that was fetched or given up. After TX_PARALLEL failures in a row the
     // server is taken to be down, and the rest is not asked for. onStall(true) after
     // the third failed attempt in a row, onStall(false) at the next answer; a 429 is
-    // an answer.
-    async function fetchPrevTxs(txids, stopped, { retries = TX_RETRIES, onDone = () => {}, onStall = () => {} } = {}) {
+    // an answer. All of them are asked of `base`, the backend that knows of these coins
+    // already. When the page's backend changes, the run ends: the new one is not told.
+    // It stays ended if the backend changes back, and the result is then true: some of
+    // the transactions were not asked for.
+    async function fetchPrevTxs(txids, cancelled, { base = currentBase(), retries = TX_RETRIES, onDone = () => {}, onStall = () => {} } = {}) {
+      let left = !base;
+      const stopped = () => cancelled() || (left ||= currentBase() !== base);
       const waiting = [...new Set(txids)].filter(txid => !rawTxCache.has(txid));
       const { signal } = sessionStop;
       const pause = (ms) => new Promise(resolve => {
@@ -841,7 +854,7 @@
             while (Date.now() < resumeAt && !stopped()) await pause(resumeAt - Date.now());
             if (stopped()) return;
             try {
-              await fetchRawTx(txid);
+              await fetchRawTx(txid, base);
               failedInARow = 0;
               if (unanswered >= 3) onStall(false);
               unanswered = 0;
@@ -865,6 +878,7 @@
         }
       };
       await Promise.all(Array.from({ length: TX_PARALLEL }, worker));
+      return left;
     }
 
     function validateUtxoShape(u, expectAddress) {
@@ -962,9 +976,13 @@
     }
 
     function removeEmptyInputRows() {
+      endRemovalUndo();
       document.querySelectorAll('#utxoContainer [data-utxo]').forEach(row => {
         const txid = row.querySelector('input').value.trim();
-        if (!txid) row.remove();
+        if (txid) return;
+        clearRowWif(row);
+        row.querySelectorAll('.wif-key').forEach(field => { field.value = ''; });
+        row.remove();
       });
     }
 
@@ -1073,7 +1091,8 @@
         isEditableRow(rows[i]) || !isWitnessScript(u.scriptPubKey) || crossChecked.has(u.txid)).map(u => u.txid);
     }
 
-    async function fetchAllNonWitnessUtxos(onProgress = () => {}) {
+    // True when the backend changed and stopped it, see fetchPrevTxs().
+    async function fetchAllNonWitnessUtxos(onProgress = () => {}, base = currentBase()) {
       const session = pageSession;
       const asked = new Set();
       for (;;) {  // again for rows added during the wait
@@ -1081,19 +1100,20 @@
         const inputs = gatherInputs();
         const coins = lookedUpTxids(inputs, rows);
         const missing = coins.filter(txid => txid.length === 64 && !rawTxCache.has(txid) && !asked.has(txid));
-        if (!missing.length) return;
+        if (!missing.length) return false;
         missing.forEach(txid => asked.add(txid));
         let checked = coins.length - missing.length, stalled = false;
         const report = () => onProgress(checked, coins.length, stalled);
         report();
-        await fetchPrevTxs(missing, () => pageSession !== session, {
+        const left = await fetchPrevTxs(missing, () => pageSession !== session, {
+          base,
           onDone: (txid) => {
             checked += missing.filter(t => t === txid).length;
             report();
           },
           onStall: (now) => { stalled = now; report(); },
         });
-        if (pageSession !== session) return;
+        if (left || pageSession !== session) return left;
       }
     }
 
@@ -1231,25 +1251,29 @@
     }
 
     // While this page's own server is silent, the Backend section says what to do. It
-    // opens by itself once per silence, and not while a field has the focus: that
-    // would move the page under someone who is typing.
+    // does not open by itself: that would move the page.
     function showSilence() {
       const statusEl = document.getElementById('backendStatus'), said = statusEl.textContent;
       if (backendDecided() || !serverSilent) {
-        if (backendDecided()) silenceSeen = false;
         if (said.endsWith(NO_SERVER_ANSWER_BACKEND)) statusEl.textContent = '';
         return;
       }
       if (!said || said === 'Removed.') statusEl.textContent = `${said} ${NO_SERVER_ANSWER_BACKEND}`.trim();
-      if (silenceSeen) return;
-      silenceSeen = true;
-      if (!document.activeElement || !document.activeElement.matches('input, select, textarea')) openBackendSection(true);
     }
 
-    function openBackendSection(open) {
-      document.getElementById('backendBody').style.display = open ? '' : 'none';
-      document.getElementById('backendChevron').style.transform = open ? '' : 'rotate(-90deg)';
-    }
+    const CHECKING_BACKEND = 'Checking backend...';
+    // Another tab applied or removed a Backend (key null: it cleared everything).
+    window.addEventListener('storage', (e) => {
+      const net = document.getElementById('network').value;
+      if (window.__OFFLINE_BUILD__ || (e.key !== null && e.key !== backendStorageKey(net))) return;
+      const input = document.getElementById('backendUrl'), statusEl = document.getElementById('backendStatus');
+      if (statusEl.textContent !== CHECKING_BACKEND) {  // an Apply in this tab still says how it went
+        statusEl.textContent = '';  // it was about the server before
+        if (document.activeElement !== input) input.value = getBackendOverride(net) || '';
+      }
+      updateBackendSummary();
+      fetchFeeRates();
+    });
 
     // Loads the saved override (if any) for the currently selected network
     // into the input -- called at init and on every network switch.
@@ -1280,7 +1304,7 @@
       const validated = validateBackendOrigin(raw);
       if (validated.error) { statusEl.textContent = validated.error; return; }
 
-      statusEl.textContent = 'Checking backend...';
+      statusEl.textContent = CHECKING_BACKEND;
       const probe = await probeBackendUrl(validated.url);
       if (attempt !== backendAttempt) return;
       if (probe.error) {
@@ -1319,6 +1343,11 @@
       if (net === 'testnet') return 'https://mempool.space/testnet4/api';
       if (net === 'regtest') return 'https://mempool.space/signet/api';
       return 'https://mempool.space/api';
+    }
+
+    // The same, or null while nothing is decided.
+    function currentBase() {
+      try { return getMempoolBaseUrl(); } catch { return null; }
     }
 
     // Fee rates belong to one network and backend. feeKey is the pair last asked;
@@ -1523,7 +1552,7 @@
         // A head start for Create, which retries what fails here.
         if (!isWitnessScript(scriptPubKey)) {
           statusEl.textContent = `Added ${utxos.length} UTXO(s). Fetching full transactions...` + skipNote;
-          await fetchPrevTxs(utxos.map(u => u.txid), lookup.stale, { retries: 0 });
+          await fetchPrevTxs(utxos.map(u => u.txid), lookup.stale, { base, retries: 0 });
           if (lookup.stale()) return;  // the rows added above are already gone
         }
 
@@ -1715,7 +1744,7 @@
 
     const HD_RETRIES = 2;
     const HD_RETRY_DELAY = 400;
-    async function lookupWithRetry(base, address) {
+    async function lookupWithRetry(base, address, moved) {
       for (let attempt = 0; ; attempt++) {
         try {
           return await fetchAddressUtxos(base, address);
@@ -1724,6 +1753,7 @@
           const slowScan = scansSlowly(base) && err.name === 'TimeoutError';
           if (err.malformed || err.tooMany || slowScan || attempt >= HD_RETRIES) throw err;
           await new Promise(r => setTimeout(r, HD_RETRY_DELAY));
+          if (moved()) throw err;
         }
       }
     }
@@ -1824,16 +1854,20 @@
           await serverReady(true);  // the loop below does not start if stopped()
         }
         const base = getMempoolBaseUrl();
+        // Once the Backend has changed, the old one is asked for nothing more.
+        let left = false;
+        const moved = () => left ||= currentBase() !== base;
         // server.py looks UTXOs up with bitcoind's scantxoutset, which
         // allows only one scan at a time.
         const BATCH = isPageServer(base) ? 1 : 5, DELAY = 200;
         const found = [], empty = [], failed = [];
         const seen = new Set();
-        for (let i = 0; i < entries.length && !stopped(); i += BATCH) {
+        let i = 0;
+        for (; i < entries.length && !stopped() && !moved(); i += BATCH) {
           go.textContent = `Checking ${Math.min(i + BATCH, entries.length)}/${entries.length}…`
             + scanStatusHint(base);
           const batch = entries.slice(i, i + BATCH);
-          const responses = await Promise.allSettled(batch.map(e => lookupWithRetry(base, e.address)));
+          const responses = await Promise.allSettled(batch.map(e => lookupWithRetry(base, e.address, moved)));
           responses.forEach((r, j) => {
             const e = batch[j];
             const path = `${e.chain}/${e.index}`;
@@ -1853,11 +1887,13 @@
           });
           if (i + BATCH < entries.length) await new Promise(r => setTimeout(r, DELAY));
         }
+        const notAsked = entries.slice(i).map(e => ({ path: `${e.chain}/${e.index}`, notAsked: true }));
+        failed.push(...notAsked);  // stays ticked, like the others
         // Previous transactions, before any row is added: this is the last
         // await, so an import is either cancelled whole or added whole.
         // Only nested SegWit uses them, and Create retries what fails here.
         if (!stopped() && hd.type === 'p2sh-p2wpkh') {
-          await fetchPrevTxs(found.flatMap(f => f.utxos.map(u => u.txid)), stopped, { retries: 0 });
+          await fetchPrevTxs(found.flatMap(f => f.utxos.map(u => u.txid)), stopped, { base, retries: 0 });
         }
         // Rows are labelled from `hd` (key, type, path) and the selected
         // network. If either changed during the lookups, these results belong
@@ -1915,11 +1951,13 @@
           : '';
         const skipNote = skippedUtxoNote(skipped);
         // Asking again cannot help an address with too many coins.
-        const full = failed.filter(f => f.tooMany), retry = failed.filter(f => !f.tooMany);
+        const full = failed.filter(f => f.tooMany), retry = failed.filter(f => !f.tooMany && !f.notAsked);
         const failNote = (failed.length ? '⚠ ' : '') +
           (full.length ? `${tooManyCoins(full.map(f => f.path).join(', '), full[0].tooMany, full.length > 1)} ` : '') +
           (retry.length ? `Could not check: ${retry.map(f => `${f.path} (${f.reason})`).join(', ')}. ` +
-            `These may hold funds. Press Import to retry ${full.length ? shortList(retry.map(f => f.path)) : 'them'}. ` : '');
+            `These may hold funds. Press Import to retry ${full.length ? shortList(retry.map(f => f.path)) : 'them'}. ` : '') +
+          (notAsked.length ? `Not looked up, because the server under Backend changed meanwhile: ${shortList(notAsked.map(f => f.path))}. ` +
+            'These may hold funds. Press Import again to look them up. ' : '');
         if (totalUtxoCount === 0) {
           let summary;
           if (skipped) summary = 'No new UTXOs added.' + skipNote;
@@ -2008,6 +2046,10 @@
         const results = [];
         const seen = new Set();
         for (const { addr, type } of addresses) {
+          if (currentBase() !== base) {  // the old server is asked for nothing more
+            throw Object.assign(new Error("This key's Taproot address was not looked up, because the server under Backend " +
+              'changed meanwhile. Nothing was added. Enter the key again and click Fetch Unspent.'), { wholeSentence: true });
+          }
           statusEl.textContent = `Fetching ${type} UTXOs...` + scanStatusHint(base);
           try {
             const utxos = await fetchAddressUtxos(base, addr);
@@ -2078,8 +2120,7 @@
         if (lookup.stale()) return lookup.cancelled(LOOKUP_CANCELLED);
         // The key was taken out of the field at the start.
         if (err.noServer) {
-          statusEl.textContent = err.nowPublic ? `${USES_MEMPOOL_SPACE} Enter the key again to go on.`
-            : `${err.message} Then enter the key again.`;
+          statusEl.textContent = err.nowPublic ? `${USES_MEMPOOL_SPACE} Enter the key again to go on.` : NO_SERVER_ANSWER_WIF;
         }
         else statusEl.textContent = err.wholeSentence ? err.message : 'Error: ' + err.message;
       }
@@ -2425,8 +2466,8 @@
 
     // For a short label: a backend other than mempool.space is this computer or
     // this page's own server. So is the one just removed, while the default is not known.
-    function serverName() {
-      return backendDecided() && new URL(getMempoolBaseUrl(), location.href).hostname === 'mempool.space' ? 'mempool.space' : 'Your node';
+    function serverName(base = currentBase()) {
+      return base && new URL(base, location.href).hostname === 'mempool.space' ? 'mempool.space' : 'Your node';
     }
 
     // Signing freezes the page: 1,468 coins took 68 s. With more coins than this
@@ -2477,7 +2518,7 @@
     // The only place that sets the Broadcast button's text and whether it can be used.
     function updateBroadcastButton() {
       // A click aimed at the old destination must not send to the new one.
-      const destination = broadcastLabel();
+      const destination = broadcastDestination();
       if (destination !== destinationShown) {
         destinationShown = destination;
         if (finalTxHex) return finalTransactionShown();  // which comes back here
@@ -2485,7 +2526,7 @@
       const button = document.getElementById('broadcastTx');
       const sending = sends.has(finalTxHex);
       button.disabled = sending || (!backendDecided() && !serverSilent) || performance.now() < finalShown.from;
-      button.textContent = sending ? 'Broadcasting…' : destination;
+      button.textContent = sending ? 'Broadcasting…' : broadcastLabel();
       // Never in place of what a broadcast was answered, or for a transaction that may be out.
       const line = document.getElementById('broadcastResult');
       const silent = !!finalTxHex && !backendDecided() && serverSilent && !mayBeSent(finalTxHex);
@@ -3234,22 +3275,24 @@
     }
 
     // It and Undo keep their places while Create or Combine runs, so that nothing moves
-    // under the pointer. Undo does the same when its offer has ended and the note stays.
+    // under the pointer.
     function updateRemoveButton() {
       const button = document.getElementById('removeSmallest');
       button.style.display = removeOffer ? '' : 'none';
       button.style.visibility = workRunning() ? 'hidden' : '';
       if (removeOffer) button.textContent = removeLabel(removeOffer);
-      document.getElementById('undoRemove').style.visibility = removal && !workRunning() ? '' : 'hidden';
+      const undo = document.getElementById('undoRemove');
+      undo.style.display = removal ? '' : 'none';
+      undo.style.visibility = button.style.visibility;
     }
     function workRunning() {
       return [creating, combining].some(work => work && work.session === pageSession);
     }
 
-    // The fee section must not move away from under the pointer when rows above it go or
-    // come back. Not every browser takes care of that itself.
-    function withFeeSectionInPlace(change) {
-      const top = () => document.getElementById('feeRateGroup').getBoundingClientRect().top;
+    // What the user is looking at must not move away from under the pointer when something
+    // above it goes or comes back. Not every browser takes care of that itself.
+    function withInPlace(id, change) {
+      const top = () => document.getElementById(id).getBoundingClientRect().top;
       const before = top();
       change();
       window.scrollBy({ top: top() - before, behavior: 'instant' });
@@ -3268,8 +3311,11 @@
       // Never another number than the button said.
       if (!rows || rows.length !== removeOffer) return updateFeeCalc();
       const body = document.getElementById('feeRateBody');
-      const height = body.offsetHeight;
-      withFeeSectionInPlace(() => {
+      // Down to the button's lower edge: Tip does not rise to where it was pressed.
+      const height = document.getElementById('removeSmallest').getBoundingClientRect().bottom - body.getBoundingClientRect().top;
+      withInPlace('feeRateGroup', () => {
+        const note = document.getElementById('removedNote');
+        const more = note.textContent ? 'more ' : '';
         endRemovalUndo();
         const before = [...document.getElementById('utxoContainer').children];
         const totals = before.filter(el => el.matches('.utxo-source-label'))
@@ -3278,10 +3324,10 @@
         rows.forEach(row => row.remove());
         removeOrphanedSourceLabels();
         const one = rows.length === 1;
-        document.getElementById('removedNote').textContent =
-          `Removed ${rows.length.toLocaleString('en-US')} coin${one ? '' : 's'} worth ${sats.toLocaleString('en-US')} sats. ` +
-          (one ? 'It is untouched: add it again to sweep it' : 'They are untouched: add them again to sweep them') + ' in a second transaction.';
-        body.style.minHeight = `${height}px`;  // what follows does not rise to where the button was
+        note.textContent =
+          `Removed ${rows.length.toLocaleString('en-US')} ${more}coin${one ? '' : 's'} worth ${sats.toLocaleString('en-US')} sats. ` +
+          `To sweep ${one ? 'it too, add it' : 'them too, add them'} again for a second transaction.`;
+        body.style.minHeight = `${height}px`;
         inputRowsChanged();
         document.getElementById('undoRemove').focus({ preventScroll: true });
       });
@@ -3293,7 +3339,7 @@
       if (!removal || workRunning()) return;
       const { before, totals } = removal;
       removal = null;  // the keys belong to rows on the page again
-      withFeeSectionInPlace(() => {
+      withInPlace('feeRateGroup', () => {
         const container = document.getElementById('utxoContainer');
         for (let i = before.length - 1; i >= 0; i--) {
           if (!before[i].isConnected) container.insertBefore(before[i], before[i + 1] || null);
@@ -3308,9 +3354,10 @@
     // Ends the Undo offer and drops the keys of the removed coins. Every change of the
     // input rows calls it, and so do a fetch, a Create that builds something, Combine, a
     // confirmed broadcast, Reset and a network change. Outputs, tip and fee rate do not:
-    // Undo works them out again. keepNote: no row came or went and nothing that can spend
-    // the removed coins was finished or sent, so what the note says stays true.
+    // Undo works them out again. keepNote: no row came or went, so the note stays.
     function endRemovalUndo(keepNote = false) {
+      const note = document.getElementById('removedNote');
+      const offered = !!removal;
       const rows = removal ? removal.rows : [];
       removal = null;
       rows.forEach(clearRowWif);  // all keys before anything that touches a field
@@ -3318,10 +3365,16 @@
         const field = row.querySelector('.wif-key');
         if (field) field.value = '';  // text that was not accepted as a key
       }
-      document.getElementById('undoRemove').style.visibility = 'hidden';
-      if (keepNote) return;
-      document.getElementById('removedNote').textContent = '';
-      document.getElementById('feeRateBody').style.minHeight = '';
+      if (keepNote && !offered) return;
+      const change = () => {
+        note.textContent = keepNote ? `${note.textContent} Undo is no longer available.` : '';
+        document.getElementById('undoRemove').style.display = 'none';
+        document.getElementById('feeRateBody').style.minHeight = '';
+      };
+      // Whoever pressed Create or is still at the fee section keeps Tip and all below it in
+      // place. Anyone else is in the rows above, which do not move by themselves.
+      if (keepNote && (workRunning() || document.getElementById('feeRateGroup').contains(document.activeElement))) withInPlace('tipGroup', change);
+      else change();
     }
 
     function tooLargeProblem() {
@@ -4946,6 +4999,8 @@
       // create, or even sign, a transaction nobody asked for.
       const session = pageSession;
       let kept = false;  // this click has replaced lastPsbt
+      let base = null;   // the backend its lookups go to
+      let left = false;  // that changed while they ran, perhaps back again by now
       try {
         // Before the waits only to answer at once; the check after them decides.
         const typo = inputRowsProblem() || tooLargeProblem();
@@ -4961,8 +5016,9 @@
             if (pageSession !== session) return;
             if (silent) return alert(`Nothing was created.\n\n${silent.message}`);
           }
-          await fetchAllNonWitnessUtxos((checked, total, stalled) => showProgress(
-            stalled ? `${serverName()}: no answer, retrying…` : `Checking coins: ${checked.toLocaleString('en-US')} of ${total.toLocaleString('en-US')}`)).catch(() => {});
+          base = currentBase();
+          left = await fetchAllNonWitnessUtxos((checked, total, stalled) => showProgress(
+            stalled ? `${serverName(base)}: no answer, retrying…` : `Checking coins: ${checked.toLocaleString('en-US')} of ${total.toLocaleString('en-US')}`), base).catch(() => {});
           if (pageSession !== session) return;
         }
         await refreshTipHeightIfStale();
@@ -4973,8 +5029,10 @@
           await afterPaint();
           if (pageSession !== session) return;
         }
-        // The Backend was removed during the lookups above, so the rest was not asked for.
-        if (!backendDecided()) return alert(`Nothing was created.\n\n${NO_SERVER_ANSWER}`);
+        // Then the lookups above stopped, see fetchPrevTxs().
+        if (!window.__OFFLINE_BUILD__ && (left || !base || currentBase() !== base)) {
+          return alert('Nothing was created.\n\nThe server under Backend changed meanwhile. Click again to go on.');
+        }
 
         const inputsProblem = inputRowsProblem() || tooLargeProblem();
         if (inputsProblem) return alert(inputsProblem);
@@ -5236,7 +5294,7 @@
     // Combine & Finalize: read from accumulator
     document.getElementById('combinePsbt').onclick = async () => {
       if (combining && combining.session === pageSession) return;
-      endRemovalUndo();  // the note too: the uploaded PSBT can spend the removed coins
+      if (psbtAccumulator.length) endRemovalUndo();
       const rows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
       const keys = rows.filter(row => !!getRowWif(row)).length;
       if (!psbtAccumulator.length || !keys || rows.length <= BUSY_LABEL_COINS) return combineAndFinalize();
@@ -5400,6 +5458,8 @@
     document.getElementById('broadcastTx').onclick = async (event) => {
       if (clickedTooEarly(event) || sends.has(finalTxHex)) return;
       if (!finalTxHex) return alert("No finalized transaction available");
+      // Another tab changed the Backend, and the button does not say so yet.
+      if (broadcastDestination() !== destinationShown) return updateBroadcastButton();
       // This click only asks the server again. Once it is known where the button sends
       // to, the button says so and waits for a click of its own.
       if (!backendDecided()) {
@@ -5407,8 +5467,8 @@
         if (!serverSilent) return;
         await serverReady(true).catch(() => {});
         if (!backendDecided() && pageSession === session) {
-          alert("Not broadcast: this page's own server did not answer, so nothing was sent anywhere.\n\n" +
-            'Try again, or enter a server under Backend. You can also download the transaction and broadcast it ' +
+          alert("Not broadcast: this page's own server did not answer, so this click sent nothing.\n\n" +
+            'Ask again, or enter a server under Backend. You can also download the transaction and broadcast it ' +
             'elsewhere. Reloading the page may help too, but it removes this transaction, so download it first.');
         }
         return;
@@ -5439,7 +5499,13 @@
         return;
       }
 
-      if (!backendDecided()) return updateBroadcastButton();  // the Backend was removed in another tab
+      if (broadcastDestination() !== destinationShown) {  // changed during a question
+        updateBroadcastButton();
+        const line = document.getElementById('broadcastResult');
+        // The same rule as there: never in place of an earlier message.
+        if (!line.textContent && !mayBeSent(finalTxHex)) line.textContent = NOTHING_SENT_CHANGED;
+        return;
+      }
       const broadcastUrl = getMempoolBaseUrl() + '/tx';
       // A reset or network switch does not stop the POST. Its late answer must
       // not touch the new page (rows, keys, intent, result), but money may have
@@ -5708,7 +5774,9 @@
     const backendToggle = document.getElementById('backendToggle');
     const backendBody = document.getElementById('backendBody');
     backendToggle.addEventListener('click', () => {
-      openBackendSection(backendBody.style.display === 'none');
+      const open = backendBody.style.display === 'none';
+      backendBody.style.display = open ? '' : 'none';
+      document.getElementById('backendChevron').style.transform = open ? '' : 'rotate(-90deg)';
     });
     document.getElementById('backendApply').addEventListener('click', applyBackendOverride);
     document.getElementById('backendResetBtn').addEventListener('click', resetBackendOverride);
@@ -6009,6 +6077,9 @@
       if (net === 'regtest') return 'Broadcast via mempool.space (signet)';
       return 'Broadcast via mempool.space';
     }
+
+    // Where Broadcast sends to: two servers can have the same label.
+    function broadcastDestination() { return `${broadcastLabel()} ${currentBase() || ''}`; }
     updateBroadcastButton();
 
     const TIP_ADDRESSES = {
@@ -6122,8 +6193,8 @@
             removeOffer = rows.length;
             about = document.createElement('div');
             about.className = 'smallest-coins';
-            about.textContent = removeOffer === 1 ? `The coin with the lowest amount holds ${sats(held)} sats.`
-              : `The ${sats(removeOffer)} coins with the lowest amounts hold ${sats(held)} sats together.`;
+            about.textContent = removeOffer === 1 ? `The smallest coin is worth ${sats(held)} sats.`
+              : `The ${sats(removeOffer)} smallest coins are worth ${sats(held)} sats together.`;
           }
           else if (incomplete) text += ` ${sats(incomplete)} incomplete coin${incomplete === 1 ? '' : 's'}: complete or remove ${incomplete === 1 ? 'it' : 'them'} first.`;
         }

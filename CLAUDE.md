@@ -48,8 +48,8 @@ On Broadcast that click only asks; sending takes another one. An answer after th
 than the one shown always asks before it switches, and a plain web server leaves the network as it is. If the network shown then uses mempool.space
 (`serverLate`; also after a declined switch), every waiting lookup or Create ends with "This network uses mempool.space. Click again to go on.":
 the click was made before that was known. Never fall back to mempool.space here: `getMempoolBaseUrl()` throws while nothing is decided, so
-labels and messages (`usesMempoolSpace()`, `serverName()`, `currentFeeKey()`) check `backendDecided()` first, and Create checks it again after its last wait.
-`showSilence()` puts what to do under the Backend box and opens that section once per silence, unless a field has the focus.
+labels and messages (`usesMempoolSpace()`, `serverName()`, `currentFeeKey()`) check `backendDecided()` first, or use `currentBase()` (null then).
+`showSilence()` puts what to do under the Backend box; the section does not open by itself, because that moves the page.
 `updateBroadcastButton()` puts it into an empty `#broadcastResult`, never for a transaction that may have been sent.
 
 Detection is async and rewrites `#network` when it settles. Tests that set the network must first wait on `window._fn.networkDetected` (test mode only), or the value they set gets overwritten.
@@ -99,6 +99,8 @@ pattern as Fee Rate/Tip/Lock Time) sits near the network dropdown.
   backend.
 - **Fee rates belong to one network and backend** (`feeKey`): switching either clears them (and a rate
   set by a preset, which is applied again when the new rates arrive), and a late answer is dropped.
+- **Another tab changes the Backend** (`storage` event, for the selected network or `localStorage.clear()`): this tab updates
+  the summary, the fee rates and `#backendUrl`, but not the box while it has the focus or an Apply here is running. Nothing happens offline.
 - **A slower tier never costs more than a faster one**: `fetchFeeRates()` clamps Med to Fast and Slow to
   Med, whichever endpoint answered. Slow is applied at load, so {300, 300, 900} must give Slow 300.
 - **Too many coins**: mempool.space answers 400 "Too many unspent transaction outputs (>500)" for a busy address.
@@ -153,7 +155,9 @@ unlimited addresses and **only the ticked ones are ever queried**.
 - **Import** (`importHdAddresses`): fetches `${base}/address/<addr>/utxo` for exactly the selected
   addresses (batches of 5, 200 ms apart; one at a time against `server.py`, whose bitcoind allows a
   single `scantxoutset`). `lookupWithRetry()` retries failures, and an address that still fails is
-  reported as failed, never as empty. Rows get full key origin via
+  reported as failed, never as empty. When the Backend changes meanwhile, nothing more is asked (retries included):
+  the rest is reported as not looked up and stays ticked, and what was found is added. (A WIF fetch then adds
+  nothing and asks for the key again.) Rows get full key origin via
   `addFetchedInput(..., { xpub, path, pubkey })`; `hdFullPath()` builds
   `m/{purpose}'/{coin}'/{account}'/{chain}/{index}` for account keys (depth 3), with the account
   read from the key itself (`node.index`), `m/{chain}/{index}` for a master key (depth 0), and a
@@ -470,6 +474,10 @@ origin is left out entirely.
   the browser can read it (30 s at most). 404 and undecodable answers are not retried. Six failures in a row end
   the lookups. A bump of `pageSession` aborts them (`endPageSession()`). The lookup after a fetch of legacy or
   nested coins does not retry; Create does. Tests set `window._fn.txRetryUnit = 1`.
+- **One backend per run**: the base URL is fixed when a run starts (for a fetch, with its address lookup) and
+  every txid goes to that one. When `currentBase()` differs, the run stops for good, even if the Backend changes back
+  (`fetchPrevTxs()` then returns true: some txids were not asked for), and Create says "Nothing was created. … The
+  server under Backend changed meanwhile. Click again to go on.", also when the change came during its later waits.
 - **One Create at a time** (`creating`): the button is disabled and reads "Checking coins: 120 of 670",
   or "mempool.space: no answer, retrying…" ("Your node: …" for any other backend) after three failed attempts in a row (a 404 or 429 is an answer).
 - **Refusal** (`missingPrevTxProblem()`): a coin that is neither SegWit nor nested SegWit with a known
@@ -485,16 +493,19 @@ origin is left out entirely.
 ### Size Limits
 - **100,000 vB** (`tooLargeProblem()`): nodes relay nothing larger, so Create refuses, before any lookup, and says
   how many coins to remove. The fee line then has a second line, "⚠ Too large to send: about … vB, the limit is 100,000 vB. Remove some coins." (or "outputs", when the outputs alone are too many; `overRelaySize()`), and the collapsed summary ends in "⚠ too large to send" (`.too-large`), with ": open to fix" when the button below is offered; Create's refusal names that button then. No override.
-- **"Remove the N smallest coins"** (`#removeSmallest`, `smallestCoinsToRemove()`), under that line and a grey one with their sum
+- **"Remove the N smallest coins"** (`#removeSmallest`, `smallestCoinsToRemove()`), under that line and one with their sum
   (`.smallest-coins`): by amount, of equal amounts the larger input first, then page order, and the fewest that make `estimateVsize()` fit,
   a percentage tip that falls below dust included. Incomplete or invalid rows are never picked; if the rest is not enough there is no
   button, and the line counts them. The click works it out again and removes nothing if the number is no longer the button's.
 - **Undo** (`undoRemoval()`) puts the same row and label elements back. Until then the removed rows' keys stay in `wifByRow`, nowhere else.
   Both buttons are hidden, in their place, and do nothing while Create or Combine runs, and ignore a click made within 500 ms of their
-  swap, so tests wait. The fee section keeps its height after a removal (`min-height`), so that Tip does not rise under the finger.
-- **`endRemovalUndo()`** ends the offer and drops those keys. The note ("They are untouched") goes too when a row is added or removed, at
-  Combine, a confirmed broadcast and `endPageSession()` (Reset, network change). It stays (`keepNote`) after typing in a row or source
-  label, "Clear key", the start of a fetch, and a Create that built something; a refused Create leaves the offer. Outputs, tip and fee
+  swap, so tests wait. After a removal the fee section stays as high as down to the pressed button's lower edge (`min-height`), so that
+  Tip does not rise under the finger.
+- **`endRemovalUndo()`** ends the offer and drops those keys. The note goes too when a row is added or removed, at
+  Combine with something uploaded, a confirmed broadcast and `endPageSession()` (Reset, network change). It stays (`keepNote`) after typing in a row or source
+  label, "Clear key", the start of a fetch, and a Create that built something; a refused Create leaves the offer. A note that stays then ends in
+  "Undo is no longer available.", and Undo and the `min-height` go: `withInPlace()` scrolls so that nothing moves for whoever pressed
+  Create. A refused or unclear Broadcast changes neither note nor offer, so the note must claim nothing about the coins' state. Outputs, tip and fee
   rate do not end it, because they are recalculated. **New code that changes the input rows must call it.**
 - **A confirmed broadcast** also drops the keys of the coins that Undo could still put back when Broadcast was pressed (`sentRows`), so
   Undo during the POST brings back no key of a spent coin. An answer from before a reset or network change leaves the new page's offer alone.
@@ -524,7 +535,7 @@ origin is left out entirely.
 - Create does its network waits before it reads the form; everything after them is synchronous.
 - Above 50 coins the clicked button says "Signing 60 coins…" ("Creating…" for a PSBT); above 200 `signingLabel()` adds a rough time ("Signing 1,468 coins, about a minute…"). `afterPaint()` waits for that to show, 200 ms at most: in Create as the last wait before the form is read, in Combine (`combining`) before anything is read or asked. Never wait between a question and signing. Above 200 coins being signed, a line under the clicked button (`showBusyNote()`) says the page will not respond; it lies over what follows (`.busy-anchor`), and what it covers is hidden meanwhile (without a transition), so nothing moves.
 - **Broadcast is disabled until the final transaction has been on the screen for 700 ms**, however fast the work was: otherwise the second click of a double-click on Create, or one made during a freeze, sends it. Everything that puts a final transaction on the page calls `finalTransactionShown()`; `showCard('cardBroadcast')` does too, and so do the answer to a POST, a hidden tab that is shown again, and `updateStepLayout()` when it brings back a hidden `#broadcastSection` (only then: it runs on every change of the rows). `clickedTooEarly()` is the second line of defence. Tests click with Playwright, which waits for an enabled button; `element.click()` in the page does nothing on a disabled one.
-- **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms (which start again whenever the button names another destination: a Backend applied or removed, another network, an answer of this page's own server) and from `sends`, the transactions whose POST is not answered yet ("Broadcasting…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
+- **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms (which start again whenever `broadcastDestination()`, the label plus the base URL, changes: a Backend applied or removed, also in another tab (`storage` event), another network, an answer of this page's own server; the click handler compares it with `destinationShown` before anything else and again right before the POST, and sends nothing if it differs; the second time an empty `#broadcastResult` says so, unless the transaction may be out) and from `sends`, the transactions whose POST is not answered yet ("Broadcasting…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
 - Broadcast shows the locally computed TXID. Another TXID from the node means "outcome unknown", and
   the keys stay. If the page was reset or another transaction was created or combined during the send, the
   answer is told in an alert only and changes no key or intent. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).
