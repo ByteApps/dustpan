@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Install what tests/run_all.py needs on a fresh Ubuntu 24.04 x86_64 machine: a
 # Claude cloud session or a CI runner. Safe to run again; finished parts are skipped.
-# Usage: ci/cloud-setup.sh [--simulator]   (also builds the Coldcard simulator, minutes)
+# Usage: ci/cloud-setup.sh [--simulator]   (also builds the Coldcard simulator and
+#        Passport Prime's signer, minutes)
 #
 # Hosts it needs: pypi.org, files.pythonhosted.org, github.com, the Ubuntu archive,
 # bitcoincore.org, and Playwright's download hosts (cdn.playwright.dev,
 # playwright.download.prss.microsoft.com). In a Claude cloud environment, add the last three.
+# Prime's signer also needs Rust (see ci/build-prime-signer.sh), index.crates.io and static.crates.io.
 # The tests themselves mock mempool.space; only the testnet4 suites reach it.
 # It never reads or stores a key.
 set -euo pipefail
@@ -49,6 +51,10 @@ if [ "${1:-}" = "--simulator" ]; then
     ci/build-coldcard-sim.sh "$out"
   fi
   echo "simulator: export COLDCARD_FIRMWARE=$out"
+  signer="${PRIME_SIGNER:-$PWD/.prime-signer}"
+  # Everything else works without it, and "run_all.py --require" (CI) fails when it is missing.
+  [ -e "$signer" ] || ci/build-prime-signer.sh "$signer" \
+    || echo "Passport Prime's signer was not built (see above): cc-mixed leaves its scenarios out" >&2
 fi
 bitcoind --version | head -1
 python3 tests/run_all.py --list

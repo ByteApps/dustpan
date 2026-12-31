@@ -94,6 +94,8 @@ class Suite:
         if rc == 0 and results_ok and not traceback:
             self.status = "PASS"
             self.detail = f"{self.passed} passed" if m else f"exit 0 ({out.count(chr(10))} lines)"
+            # A suite that left a part out for want of a program says so in a line of its own.
+            self.detail += "".join(f"; {line}" for line in re.findall(r"^SKIPPED .*", out, re.M))
         else:
             self.status = "FAIL"
             why = []
@@ -170,7 +172,8 @@ def build_plan(args):
         "cc-sim": Suite("cc-sim", [py, t("test_coldcard_simulation.py")], timeout=900),
         "cc-regtest": Suite("cc-regtest", [py, t("_test_coldcard_regtest.py")],
                             skip_reason=cc_skip, timeout=900),
-        "cc-mixed": Suite("cc-mixed", [py, t("_test_coldcard_mixed_sources.py")],
+        # Without Passport Prime's signer it leaves those scenarios out, or fails with --require.
+        "cc-mixed": Suite("cc-mixed", [py, t("_test_coldcard_mixed_sources.py")] + ["--require"] * args.require,
                           skip_reason=cc_skip, timeout=1200),
         "cc-testnet4": Suite("cc-testnet4", [py, t("_test_coldcard_testnet4.py")],
                              skip_reason=t4_skip, timeout=1200),
