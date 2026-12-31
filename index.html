@@ -23,6 +23,7 @@
   <style>
     :root {
       --btc-orange: #f7931a;
+      --on-orange: #1a1a2e;  /* text on solid orange; white is only 2.3:1 there */
       --btc-dark: #1a1a2e;
       --btc-blue: #16213e;
       --btc-accent: #0f3460;
@@ -114,7 +115,7 @@
     }
     .btn-primary {
       background: linear-gradient(135deg, var(--btc-orange), #e8850f);
-      color: #fff; font-weight: 600;
+      color: var(--on-orange); font-weight: 600;
     }
     .btn-primary:hover { transform: translateY(-1px); box-shadow: 0 6px 20px rgba(247,147,26,0.3); }
     .btn-secondary {
@@ -206,7 +207,7 @@
     .tx-preview-link { margin-left: auto; font-size: 0.85rem; white-space: nowrap; }
     .tx-preview-frame { display: block; width: 100%; height: 320px; border: 1px solid rgba(255,255,255,0.12); border-radius: 8px; background: #0d1117; margin-top: 0.5rem; }
     .tx-preview-note { font-size: 0.75rem; color: var(--text-secondary); margin: 0.3rem 0 0; }
-    .fee-preset.active, .tip-preset.active, .locktime-preset.active { background: var(--btc-orange); color: #fff; border-color: #e8850f; }
+    .fee-preset.active, .tip-preset.active, .locktime-preset.active { background: var(--btc-orange); color: var(--on-orange); border-color: #e8850f; }
     .utxo-source-label {
       font-size: 0.85rem; color: var(--text-secondary);
       background: rgba(247,147,26,0.08); padding: 0.3rem 0.6rem;
