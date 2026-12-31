@@ -51,6 +51,29 @@ Both approaches work through the same Combine & Finalize step.
 - **Regtest mode** with a local Python server for development and testing
 - **Connect-bridge mode** -- point `server/server.py --connect` at a bitcoind you already run (any chain) with no address index required, so node-runners without electrs can still fetch UTXOs, fees, and broadcast without leaving their own node (see [Bridge a bare bitcoind](#bridge-a-bare-bitcoind) above)
 
+## Limits
+
+Bitcoin nodes don't relay transactions above 100,000 vB. Dustpan can go right up to that, and refuses anything larger before signing.
+
+| Coins in one sweep, to one address | About |
+|---|---|
+| Native SegWit (`bc1q…`) | 1,465 |
+| Nested SegWit (`3…`) | 1,095 |
+| Taproot (`bc1p…`) | 1,730 |
+| Legacy (`1…`) | 670 |
+
+With only a few coins, one transaction can pay about 3,150 outputs.
+
+**I have more coins than that.** Sweep them in several transactions.
+
+**I use a Coldcard.** Keep legacy coins well under 200 per sweep: 670 took 52 minutes on the simulator, and a real device is slower. Files over 2 MB are refused. Standard firmware can't sign Taproot inputs. For big sweeps, use a file or USB instead of QR.
+
+**The page stops responding while it signs.** That's normal with many private keys: 1,468 coins took about a minute on a Mac. Leave the tab open.
+
+**My address has more than 500 coins.** mempool.space may refuse to list them. Use [your own node](#use-your-own-node) under Backend.
+
+How this was measured: [benchmark report](reports/BENCHMARK-2026-12-30-maximum-sweep-sizes.md).
+
 ## Usage
 
 ### GitHub Pages (Mainnet / Testnet)
@@ -200,7 +223,7 @@ python3 tests/test_psbt_builder.py
 
 # Byte-for-byte comparison against Bitcoin Core -- 85 tests
 # Asserts the unsigned tx is identical to createrawtransaction output;
-# needs an existing regtest node (CN_NODE_HOST/CN_NODE_PORT + RPC credentials via env)
+# starts a throwaway regtest node, or uses the one named by CORE_RPC_USER/CORE_RPC_PASS (+ CN_NODE_HOST/CN_NODE_PORT)
 python3 tests/test_core_tx_comparison.py
 
 # E2E regtest tests -- requires bitcoind + bitcoin-cli (~120s)
@@ -311,21 +334,20 @@ Every pull request and push to `main` runs GitHub Actions (`.github/workflows/ci
 | Server hardening + sign-psbt CLI | Localhost bind/CORS/allowlist; WIF via env/`--wif-file` |
 | Playwright (unit + security + pages) | Browser unit suite, security hardening, domain-root static hosting (`dustpan.byteapps.com`) with mocked APIs, decoder embed/signature integration |
 | Offline build | `tools/build-offline.py` + CSP/`__OFFLINE_BUILD__` checks |
-| Regtest E2E + connect + Coldcard sim | Bitcoin Core (sha256-verified download), `server.py --regtest` / `--connect`, bitcoin-cli Coldcard simulation |
+| Regtest E2E + connect + Coldcard sim | Bitcoin Core (sha256-verified download), byte-for-byte comparison with its transactions, `server.py --regtest` / `--connect`, bitcoin-cli Coldcard simulation |
 | Coldcard firmware simulator (Mk4 + Q) | `cc-regtest` + `cc-mixed`: Coldcard's own firmware, built from the commit in `ci/coldcard-firmware.pin`, signs Dustpan's PSBTs on regtest |
 
 The merge gate job is named exactly **`All checks passed`**. It fails if any required job failed, was cancelled, or was skipped. No path filters; fork PRs get a read-only `GITHUB_TOKEN` and no secrets.
 
-**Excluded from CI (need secrets, private infra, hardware, or real funds):**
+**Real testnet4 transactions** (`testnet4`, `cc-testnet4`, `cc-website`) run in a workflow of their own, [`testnet4.yml`](.github/workflows/testnet4.yml), started by hand and before each release, never on a pull request. Its key is for testnet4 only and is kept in a GitHub environment that only branches of this repository can use:
 
-| Suite | Why excluded |
-|-------|----------------|
-| `comparison` (`test_core_tx_comparison.py`) | Needs the private companion `prime/ui-automation/node-env.sh` Pi node |
-| `cc-testnet4` / `cc-website` | Need a funded `TESTNET4_WIF`, and the Coldcard simulator or a physical MK4 |
-| `test_testnet4_e2e.py` | Needs a funded `TESTNET4_WIF` (real testnet4 coins) |
-| Interactive Coldcard volume tests | Need a mounted COLDCARD disk / human interaction |
+```bash
+gh api -X POST repos/ByteApps/dustpan/actions/workflows/testnet4.yml/dispatches -f ref=main
+```
 
-Run the full local plan with `python3 tests/run_all.py` (add `--testnet4` only when you intend to spend testnet4 funds that return to the same WIF).
+Not automated: interactive tests with a mounted Coldcard disk, and a real Coldcard.
+
+**On a fresh Linux machine** (Ubuntu 24.04, x86_64; a Claude cloud session, for example), `ci/cloud-setup.sh --simulator` installs what every suite needs. Then run `python3 tests/run_all.py` (add `--testnet4` only when you intend to spend testnet4 funds that return to the same WIF).
 
 ### Backend / explorer trust
 

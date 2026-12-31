@@ -139,9 +139,13 @@ dist
 .pnp.*
 
 # Private companion: internal dev docs live in join-psbts-private (symlinked via its install.sh)
-.claude/
+.claude/*
+# Shared with everybody who works on the repo, cloud sessions included
+!.claude/settings.json
+!.claude/agents/
 
 # Test scratch
+.coldcard-sim/
 tests/__pycache__/
 tests/_tmp_cc/
 tests/_logs/
