@@ -192,7 +192,7 @@
         labelSpan.textContent = item.label;
         const sizeSpan = document.createElement('span');
         sizeSpan.style.cssText = 'color:var(--text-secondary); white-space:nowrap; font-size:0.82rem;';
-        sizeSpan.textContent = `${item.data.length} bytes`;
+        sizeSpan.textContent = `${item.data.length.toLocaleString('en-US')} bytes`;
         // Inspect this file on its own in the decoder -- useful when a
         // hardware wallet hands back something unexpected.
         const inspect = document.createElement('a');
@@ -1540,6 +1540,7 @@
       if (!hd.busy) {
         go.textContent = `Import ${n} address${n === 1 ? '' : 'es'}`;
         go.disabled = n === 0;
+        go.classList.toggle('nothing-selected', n === 0);
       }
     }
 
@@ -5113,77 +5114,100 @@
       };
 
       const { error, status, ok, body } = await post();
-      if (error) {
-        const timedOut = error.name === 'TimeoutError';
-        const reason = timedOut ? 'No answer within 2 minutes.' : `The request failed: ${error.message}`;
-        if (!stillShown()) return tellLate(unknownOutcome(reason));
-        return tellUnknown((timedOut ? 'No answer within 2 minutes: the outcome is unknown.' : `Broadcast may have failed: ${error.message}`) +
-          '\n\nLook up the TXID first, or press Broadcast again. Sending the same transaction twice cannot pay twice: ' +
-          `if the first attempt worked, the node returns the TXID or says that it already has the transaction.\n\nTXID:\n${sentTxid}`, reason);
+      const sentText = "Broadcasted TXID:\n" + sentTxid;
+      let confirmed = false;  // the node answered with our TXID
+      try {
+        if (error) {
+          const timedOut = error.name === 'TimeoutError';
+          const reason = timedOut ? 'No answer within 2 minutes.' : `The request failed: ${error.message}`;
+          if (!stillShown()) return tellLate(unknownOutcome(reason));
+          return tellUnknown((timedOut ? 'No answer within 2 minutes: the outcome is unknown.' : `Broadcast may have failed: ${error.message}`) +
+            '\n\nLook up the TXID first, or press Broadcast again. Sending the same transaction twice cannot pay twice: ' +
+            `if the first attempt worked, the node returns the TXID or says that it already has the transaction.\n\nTXID:\n${sentTxid}`, reason);
+        }
+
+        const isTxid = /^[0-9a-fA-F]{64}$/.test(body);
+        // Both ends of a long answer: the reason can be at the end, after what was sent.
+        const said = body.length > 300 ? `${body.slice(0, 150)} … ${body.slice(-150)}` : body;
+        // Bitcoin Core's words for a transaction in its mempool or in a block. Not a
+        // conflict or a missing input: then another transaction may have spent the coins.
+        const known = !isTxid &&
+          /txn-already-known|txn-already-in-mempool|already in block ?chain|outputs already in utxo set/i.test(body);
+        // Still a rejection, but after an unknown outcome it can mean that the first
+        // attempt worked and was mined. The node cannot tell the two apart.
+        const spent = /missing-?or-?spent|missing or spent|missing[- ]inputs/i.test(body)
+          ? '\n\nCoins in this transaction are already spent (or unknown to the node), possibly by this very ' +
+            'transaction. Look up its TXID before you try anything else.' : '';
+        // Answers that leave open whether our transaction was sent. A 5xx or a 408 can
+        // come from a gateway after the node got it. The TXID is fixed by what was sent,
+        // so with another one the answer is not about our transaction.
+        const open = known ? '' : status >= 500 || status === 408 ? `The server answered with an error (HTTP ${status}): ${said}`
+          : ok && isTxid && body.toLowerCase() !== sentTxid ? `The node answered with the TXID of another transaction: ${body}` : '';
+
+        if (!stillShown()) {
+          if (known) return tellLate(`is already known to the node.\n\nThe node said: ${said}`);
+          if (open) return tellLate(unknownOutcome(open));
+          if (!ok) return tellLate(`was REJECTED (HTTP ${status}):\n\n${said}${spent}`);
+          if (!isTxid) return tellLate(unknownOutcome(`The node did not return a TXID. It said: ${said}`));
+          confirmed = true;
+          // A new PSBT leaves this one on the Broadcast card, as if unsent.
+          pageWork(() => {
+            if (pageSession === session && finalTxHex === sentHex) {
+              dropFinalTransaction();
+              document.getElementById('broadcastSection').style.display = 'none';
+            }
+          });
+          return tellLate('was broadcast.');
+        }
+
+        // No TXID came back, so this is not a confirmed send: keys and intent stay.
+        if (known) {
+          const msg = `The node already has this transaction.\n\nTXID:\n${sentTxid}`;
+          if (sentBefore()) return alert(msg);
+          const more = `${msg}\n\nLook it up to be sure. Private keys you entered stay on this page until you reset or close it.` +
+            `\n\nThe node said: ${said}`;
+          showResult(more);
+          return alert(more);
+        }
+
+        // The keys and the intent stay.
+        if (open) return tellUnknown(`TXID:\n${sentTxid}\n\nThis transaction ${unknownOutcome(open)}`, open);
+
+        // A rejected broadcast still returns a body -- mempool.space answers
+        // HTTP 400 with the node's error string ("min relay fee not met",
+        // "bad-txns-inputs-missingorspent", ...). Printing that as a TXID
+        // reports failure as success, so check the status AND the shape of
+        // the body: a real result is exactly 64 hex characters.
+        if (!ok) {
+          const lookUp = spent && `${spent}\n\nTXID:\n${sentTxid}`;
+          showResult(`Broadcast REJECTED (HTTP ${status}):\n${said}${lookUp}`);
+          return tell(`Broadcast rejected by the node (HTTP ${status}):\n\n${said}${lookUp}`);
+        }
+
+        if (!isTxid) {
+          showResult(`Broadcast returned an unexpected response:\n${said}`);
+          return tell(`Broadcast did not return a TXID. The node said:\n\n${said}`);
+        }
+
+        // Drop keys only after a successful broadcast. Rows added since keep theirs.
+        // All keys before anything that only updates the page.
+        confirmed = true;
+        sentRows.forEach(clearRowWif);
+        clearIntent();
+        sentRows.forEach(row => pageWork(() => syncWifUi(row)));
+        pageWork(updateCreateButton);
+        document.getElementById('broadcastResult').innerText = sentText;  // last: an error here ends the work
+      } catch (e) {
+        // The answer could not be shown. The transaction may be out, so never end in
+        // silence. No key is dropped here, and the alert does not depend on the page.
+        pageWork(() => { confirmed = confirmed || sentBefore(); });
+        const outcome = confirmed ? 'was broadcast, but the page failed to show it.'
+          : unknownOutcome('The page failed while it handled the answer.');
+        const message = `TXID:\n${sentTxid}\n\nThis transaction ${outcome}`;
+        pageWork(() => { if (stillShown()) showResult(confirmed ? sentText : message); });
+        alert(message);
+        console.error('[Broadcast] handling the answer failed:', e && e.name);
       }
-
-      const isTxid = /^[0-9a-fA-F]{64}$/.test(body);
-      const said = body.length > 300 ? body.slice(0, 300) + '…' : body;
-      // Bitcoin Core's words for a transaction in its mempool or in a block. Not a
-      // conflict or a missing input: then another transaction may have spent the coins.
-      const known = !isTxid &&
-        /txn-already-known|txn-already-in-mempool|already in block ?chain|outputs already in utxo set/i.test(body);
-      // Answers that leave open whether our transaction was sent. A 5xx can come
-      // from a gateway after the node got it. The TXID is fixed by what was sent, so
-      // with another one the answer is not about our transaction.
-      const open = known ? '' : status >= 500 ? `The server answered with an error (HTTP ${status}): ${said}`
-        : ok && isTxid && body.toLowerCase() !== sentTxid ? `The node answered with the TXID of another transaction: ${body}` : '';
-
-      if (!stillShown()) {
-        if (known) return tellLate(`is already known to the node.\n\nThe node said: ${said}`);
-        if (open) return tellLate(unknownOutcome(open));
-        if (!ok) return tellLate(`was REJECTED (HTTP ${status}):\n\n${said}`);
-        if (!isTxid) return tellLate(unknownOutcome(`The node did not return a TXID. It said: ${said}`));
-        // A new PSBT leaves this one on the Broadcast card, as if unsent.
-        pageWork(() => {
-          if (pageSession === session && finalTxHex === sentHex) {
-            dropFinalTransaction();
-            document.getElementById('broadcastSection').style.display = 'none';
-          }
-        });
-        return tellLate('was broadcast.');
-      }
-
-      // No TXID came back, so this is not a confirmed send: keys and intent stay.
-      if (known) {
-        const msg = `The node already has this transaction.\n\nTXID:\n${sentTxid}`;
-        if (sentBefore()) return alert(msg);
-        const more = `${msg}\n\nLook it up to be sure. Private keys you entered stay on this page until you reset or close it.` +
-          `\n\nThe node said: ${said}`;
-        showResult(more);
-        return alert(more);
-      }
-
-      // The keys and the intent stay.
-      if (open) return tellUnknown(`TXID:\n${sentTxid}\n\nThis transaction ${unknownOutcome(open)}`, open);
-
-      // A rejected broadcast still returns a body -- mempool.space answers
-      // HTTP 400 with the node's error string ("min relay fee not met",
-      // "bad-txns-inputs-missingorspent", ...). Printing that as a TXID
-      // reports failure as success, so check the status AND the shape of
-      // the body: a real result is exactly 64 hex characters.
-      if (!ok) {
-        showResult(`Broadcast REJECTED (HTTP ${status}):\n${body}`);
-        return tell(`Broadcast rejected by the node (HTTP ${status}):\n\n${body}`);
-      }
-
-      if (!isTxid) {
-        showResult(`Broadcast returned an unexpected response:\n${body}`);
-        return tell(`Broadcast did not return a TXID. The node said:\n\n${body}`);
-      }
-
-      document.getElementById('broadcastResult').innerText = "Broadcasted TXID:\n" + sentTxid;
-      // Drop keys only after a successful broadcast. Rows added since keep theirs.
-      // All keys before anything that only updates the page.
-      sentRows.forEach(clearRowWif);
-      clearIntent();
-      sentRows.forEach(row => pageWork(() => syncWifUi(row)));
-      pageWork(updateCreateButton);
     };
 
     document.getElementById('downloadFinalPsbt').onclick = () => {

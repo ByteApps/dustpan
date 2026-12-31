@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -512,6 +513,79 @@ def test_broadcast_answers():
     late = "bitcoin-cli sendrawtransaction timed out after 30s"
     test("control: the node refuses: 400 with its reason", answer(no) == [(400, no)], str(answer(no)))
     test("no answer in time: 504, the outcome is open", answer(late) == [(504, late)], str(answer(late)))
+    # What bitcoin-cli 31.1 prints when the connection is dropped before an answer, when nothing
+    # listens, and when the node refuses the login or is overloaded. None has "error code:" with a colon.
+    for what, error in (
+            ("the connection is dropped", 'error: timeout on transient error: Could not connect to the server 127.0.0.1:18443 (error code 1 - "EOF reached")'),
+            ("the node is stopped", "error: timeout on transient error: Could not connect to the server 127.0.0.1:18443"),
+            ("wrong login", "error: Authorization failed: Incorrect rpcuser or rpcpassword"),
+            ("the node is overloaded", "error: Server response: Work queue depth exceeded")):
+        error = f"bitcoin-cli sendrawtransaction failed (rc=1): {error}"
+        test(f"{what}: 502, the outcome is open", answer(error) == [(502, error)], str(answer(error)))
+
+
+# A bitcoin-cli that answers sendrawtransaction as $CLI_SAYS tells it to.
+_BROADCAST_CLI = """#!/bin/sh
+case "$CLI_SAYS" in
+  no) printf 'error code: -26\\nerror message:\\nmin relay fee not met, 0 < 100\\n' >&2; exit 26 ;;
+  dropped) echo 'error: timeout on transient error: Could not connect to the server 127.0.0.1:1 (error code 1 - "EOF reached")' >&2; exit 1 ;;
+  late) exec sleep 20 ;;
+  size) echo "$(printf '%s' "$*" | wc -c) $(wc -c) $2 $#" | tr -s ' ' ;;
+esac
+"""
+
+
+def test_broadcast_error_text():
+    section("H8. A broadcast error shows the reason, not the transaction or the login")
+    mod = load_server_module()
+    handler = next(c for c in vars(mod).values() if isinstance(c, type) and "_handle_broadcast" in vars(c))
+    tx = "0200" + "ab" * 5000
+    connect = mod.ConnectNode("127.0.0.1", 1, "regtest", rpcuser="MARKUSER", rpcpassword="MARKPASS")
+    regtest = mod.RegtestNode()
+    before = {k: os.environ.get(k) for k in ("PATH", "CLI_SAYS")}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = os.path.join(tmp, "bitcoin-cli")
+            with open(fake, "w", encoding="utf-8") as f:
+                f.write(_BROADCAST_CLI)
+            os.chmod(fake, 0o755)
+            os.environ["PATH"] = f"{tmp}:/usr/bin:/bin"
+            for mode, node in (("connect", connect), ("regtest", regtest)):
+                mod._mode, mod._connect_node, mod._regtest_node = mode, connect, regtest
+                real = node._cli
+                for says, status, want in (
+                        ("no", 400, "bitcoin-cli sendrawtransaction failed (rc=26): error code: -26\nerror message:\nmin relay fee not met, 0 < 100"),
+                        ("dropped", 502, 'bitcoin-cli sendrawtransaction failed (rc=1): error: timeout on transient error: '
+                                         'Could not connect to the server 127.0.0.1:1 (error code 1 - "EOF reached")'),
+                        ("late", 504, "bitcoin-cli sendrawtransaction timed out after 1s")):
+                    os.environ["CLI_SAYS"] = says
+                    node._cli = (lambda *a, timeout=0: real(*a, timeout=1)) if says == "late" else real
+                    said = []
+                    fake_self = type("Fake", (), {"_send_text": lambda self, text, status=200: said.append((status, text))})()
+                    handler._handle_broadcast(fake_self, tx)
+                    text = said[0][1] if said else ""
+                    test(f"{mode}, {says}: {status}, the reason in full and nothing else", said == [(status, want)], f"{[(s, t[:200]) for s, t in said]}")
+                    test(f"{mode}, {says}: no transaction, no login in it", "abab" not in text and "MARK" not in text and "rpcpassword" not in text, text[:200])
+                node._cli = real
+            # Linux refuses an argument over 131,072 characters, so the transaction goes in by stdin.
+            os.environ["CLI_SAYS"] = "size"
+            mod._mode = "connect"
+            for body, want in (("ab" * 400_000, (200, True)), ("abcd\n0", (400, False)), ("--help", (400, False))):
+                said = []
+                fake_self = type("Fake", (), {"_send_text": lambda self, text, status=200: said.append((status, text))})()
+                handler._handle_broadcast(fake_self, body)
+                status, text = said[0]
+                counts = text.split()
+                sent = status == 200 and int(counts[0]) < 1000 and counts[1] == "800000"
+                test(f"a body of {len(body)} characters: {'sent by stdin, not as an argument' if want[1] else 'not hex, never reaches bitcoin-cli'}",
+                     (status, sent) == want, f"{status} {text[:200]}")
+    finally:
+        for k, v in before.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(regtest.datadir, ignore_errors=True)
 
 
 def main():
@@ -676,6 +750,7 @@ def main():
     test_credential_env()
     test_many_requests()
     test_broadcast_answers()
+    test_broadcast_error_text()
 
     suite_finish(_pass, _fail, _failures)
 

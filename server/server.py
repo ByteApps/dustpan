@@ -203,23 +203,35 @@ def _static_path_allowed(url_path):
 MAX_CLI_PROCESSES = 8
 _cli_slots = threading.BoundedSemaphore(MAX_CLI_PROCESSES)
 
+# Commands that take a whole transaction. An error message names only the
+# command: up to 800,000 hex characters would bury the reason.
+_TX_COMMANDS = ("sendrawtransaction", "fundrawtransaction", "signrawtransactionwithwallet")
+
 
 def _run_cli(cmd, args, timeout):
     """Run one bitcoin-cli command and return its output. `args` is what an
     error message may show: `cmd` can hold the RPC password. The timeout does
     not include the wait for a slot."""
+    shown = args[0] if args[0] in _TX_COMMANDS else " ".join(args)
+    stdin = None
+    if args[0] == "sendrawtransaction":
+        # Linux allows 131,072 characters in one argument; the largest sweeps have
+        # several times that. -stdin adds each line of the input as an argument.
+        *cmd, tx_hex = cmd
+        cmd.insert(1, "-stdin")
+        stdin = tx_hex.encode()
     with _cli_slots:
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
         )
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
+            stdout, stderr = proc.communicate(stdin, timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
             raise RuntimeError(
-                f"bitcoin-cli {' '.join(args)} timed out after {timeout}s"
+                f"bitcoin-cli {shown} timed out after {timeout}s"
             )
 
     stdout_str = stdout.decode("utf-8", errors="replace").strip()
@@ -227,7 +239,7 @@ def _run_cli(cmd, args, timeout):
 
     if proc.returncode != 0:
         raise RuntimeError(
-            f"bitcoin-cli {' '.join(args)} failed (rc={proc.returncode}): "
+            f"bitcoin-cli {shown} failed (rc={proc.returncode}): "
             f"{stderr_str}"
         )
     return stdout_str
@@ -885,12 +897,18 @@ class PsbtServerHandler(SimpleHTTPRequestHandler):
         if not raw_hex:
             self._send_text("Empty transaction hex", 400)
             return
+        if not re.fullmatch(r"[0-9a-fA-F]+", raw_hex):  # a second line would be a second argument
+            self._send_text("The transaction is not in hex", 400)
+            return
         try:
             txid = broadcaster(raw_hex)
             self._send_text(txid)
         except Exception as e:
-            # 400 is the node's no. After a timeout it may still have accepted it.
-            self._send_text(str(e), 504 if "timed out after" in str(e) else 400)
+            # 400 only when the node itself refuses (bitcoin-cli then prints
+            # "error code: -26"). In every other case it may have accepted the
+            # transaction, and a 5xx tells the page that the outcome is open.
+            said = str(e)
+            self._send_text(said, 400 if "error code:" in said else 504 if "timed out after" in said else 502)
 
     def _handle_faucet(self, params):
         if _mode != "regtest":

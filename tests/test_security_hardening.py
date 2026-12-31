@@ -1617,9 +1617,11 @@ def signing_sections(browser, base):
         ("network failure", None, ("unknown", "Failed to fetch"), ("was broadcast", "REJECTED")),
         ("a gateway error", (502, "Bad Gateway"), ("unknown", "HTTP 502"), ("was broadcast", "REJECTED")),
         ("already known", (400, "txn-already-known"), ("is already known to the node",), ("was broadcast", "REJECTED", "unknown")),
+        ("spent coins", (400, "bad-txns-inputs-missingorspent"), ("REJECTED", "already spent", "Look up its TXID"), ("was broadcast", "outcome")),
+        ("HTTP 408", (408, "Request Timeout"), ("outcome is unknown", "HTTP 408"), ("was broadcast", "REJECTED")),
     )
     for name, leave in (("reset", reset), ("network switch", switch)):
-        for what, how, says, never in ANSWERS if leave is reset else ANSWERS[:-2]:
+        for what, how, says, never in ANSWERS if leave is reset else ANSWERS[:-4]:
             ready, txid = start_broadcast()
             test(f"setup {what}, {name}: signed transaction sent, answer pending", ready, f"{dialogs} {result()}")
             leave()
@@ -3293,7 +3295,7 @@ def large_sections(browser, base):
         return page.evaluate("(said) => COINS.some(k => said.includes(k.kp.toWIF()))", text() + card()["result"])
 
     one_click()  # every answer below leaves this one transaction to be sent again
-    for status, body in ((500, "<html>Error</html>"), (502, "<html>Bad Gateway</html>"), (None, None)):
+    for status, body in ((500, "<html>Error</html>"), (502, "<html>Bad Gateway</html>"), (408, "Request Timeout"), (None, None)):
         older = attempt(400, "min relay fee not met")
         said = attempt(status, body)
         test(f"rejected, then {f'HTTP {status}' if status else 'no answer'}: an unknown outcome, REJECTED is gone; keys and intent stay",
@@ -3307,9 +3309,68 @@ def large_sections(browser, base):
         test(f"the node has it already ({words[-45:]}): said with the TXID, not rejected, keys and intent stay",
              said.startswith(f"The node already has this transaction.\n\nTXID:\n{txid_of(tx())}") and len(dialogs) == 1
              and "reject" not in (said + text()).lower() and "unknown" not in text() and holds() == ([True], True) and not leaked(), f"{said} {dialogs} {holds()}")
-    for words in ("txn-mempool-conflict", "bad-txns-inputs-missingorspent", "missing-inputs"):
+    for status, words in ((400, "txn-mempool-conflict"), (400, "min relay fee not met"), (429, "Too Many Requests")):
+        said = attempt(status, words)
+        test(f"control: HTTP {status} {words} stays a rejection, nothing about spent coins", said == f"Broadcast REJECTED (HTTP {status}):\n{words}"
+             and dialogs == [("alert", f"Broadcast rejected by the node (HTTP {status}):\n\n{words}")], f"{said} {dialogs}")
+    # Missing or spent inputs: the first attempt may have worked and been mined since
+    MISSING = ("bad-txns-inputs-missingorspent", "missing-inputs", "Inputs missing or spent",
+               'sendrawtransaction RPC error: {"code":-25,"message":"Missing inputs"}')
+    for before, status, body in (("first answer", 400, "min relay fee not met"), ("after HTTP 504", 504, "timed out after 60s"), ("after no answer", None, None)):
+        for words in MISSING if status == 400 else MISSING[:1]:
+            older = attempt(status, body)
+            said = attempt(400, words)
+            more = (f"{words}\n\nCoins in this transaction are already spent (or unknown to the node), possibly by this very transaction."
+                    f" Look up its TXID before you try anything else.\n\nTXID:\n{txid_of(tx())}")
+            test(f"{words[-45:]}, {before}: rejected, perhaps because this transaction was sent, with the TXID; keys and intent stay",
+                 ("its outcome is unknown" in older) is (status != 400) and said == f"Broadcast REJECTED (HTTP 400):\n{more}"
+                 and dialogs == [("alert", f"Broadcast rejected by the node (HTTP 400):\n\n{more}")] and holds() == ([True], True)
+                 and page.evaluate("() => document.getElementById('broadcastTx').classList.contains('btn-success')"), f"{older} {said} {dialogs} {holds()}")
+    for where, words in (("end", "bitcoin-cli sendrawtransaction " + "ab" * 5000 + " failed (rc=26): error code: -26\nerror message:\nmin relay fee not met"),
+                         ("start", "min relay fee not met " + "ab" * 5000)):
         said = attempt(400, words)
-        test(f"control: {words} stays a rejection", said == f"Broadcast REJECTED (HTTP 400):\n{words}" and "rejected" in text(), f"{said} {dialogs}")
+        test(f"a long rejection with the reason at its {where}: shortened, the reason stays", said.startswith("Broadcast REJECTED (HTTP 400):\n")
+             and all("min relay fee not met" in m and " … " in m and len(m) < 400 for m in (said, text())), f"{len(said)} {said[:400]}")
+
+    # The page breaks while the answer is shown
+    def broken(times, status, body=None, what="innerText"):
+        """attempt(), with the first `times` uses of the result line throwing."""
+        page.evaluate("""([times, what]) => { let n = 0; const line = document.getElementById('broadcastResult');
+          const own = Object.getOwnPropertyDescriptor((what === 'innerText' ? HTMLElement : Node).prototype, what);
+          const use = (f, self, v) => { if (n++ < times) throw new Error('page broke'); return f.call(self, v); };
+          Object.defineProperty(line, what, { configurable: true,
+            get() { return what === 'innerText' ? own.get.call(this) : use(own.get, this); }, set(v) { use(own.set, this, v); } }); }""", [times, what])
+        try:
+            return attempt(status, body)
+        finally:
+            page.evaluate("(what) => { delete document.getElementById('broadcastResult')[what]; }", what)
+
+    for what, status, body in (("a rejection", 400, "min relay fee not met"), ("spent coins", 400, MISSING[0]), ("a gateway error", 502, "down"), ("no answer", None, None)):
+        for times in (1, 99):
+            older = attempt(400, "txn-mempool-conflict")
+            said = broken(times, status, body)
+            told = f"TXID:\n{txid_of(tx())}\n\nThis transaction may or may not have been broadcast: its outcome is unknown."
+            test(f"the page breaks while it shows {what} ({'once' if times == 1 else 'every time'}): told as unknown with the TXID, keys and intent stay",
+                 len(dialogs) == 1 and text().startswith(told) and (said.startswith(told) if times == 1 else said == older)
+                 and holds() == ([True], True) and not leaked(), f"{said} {dialogs} {holds()}")
+    for times in (1, 99):
+        one_click()
+        row = """() => [document.querySelector('#utxoContainer .wif-clear').style.display !== 'none', /accepted/.test(document.querySelector('#utxoContainer .wif-key').placeholder),
+          document.getElementById('createPsbt').textContent]"""
+        shown = [page.evaluate(row)]
+        said = broken(times, 200)
+        shown.append(page.evaluate(row))
+        test(f"the page breaks while it shows the TXID ({'once' if times == 1 else 'every time'}): told as sent, never as unknown; the keys are dropped",
+             len(dialogs) == 1 and text().startswith(f"TXID:\n{txid_of(tx())}\n\nThis transaction was broadcast") and "unknown" not in text() + said
+             and said == (f"Broadcasted TXID:\n{txid_of(tx())}" if times == 1 else "") and holds() == ([False], False)
+             and shown == [[True, True, "Create, Sign & Finalize"], [False, False, "Create PSBT"]], f"{said} {dialogs} {holds()} {shown}")
+    one_click()
+    sent = attempt(200)
+    said = broken(1, 400, "min relay fee not met", "textContent")
+    test("sent, clicked again, and the page breaks: not told as unknown, the TXID stays", sent.startswith("Broadcasted TXID:") and said == sent
+         and [m for t, m in dialogs if t == "alert"] == [f"TXID:\n{txid_of(tx())}\n\nThis transaction was broadcast, but the page failed to show it."],
+         f"{said} {dialogs}")
+    one_click()
     sent = attempt(200)
     done = card()["done"]
     ready = sent == f"Broadcasted TXID:\n{txid_of(tx())}" and holds() == ([False], False)
@@ -3501,7 +3562,7 @@ def click_sections(browser, base):
           if (first) { first = false; T.frozen = performance.now(); while (performance.now() - T.frozen < ms); T.thawed = performance.now(); }
           return T.realSign.apply(this, a); }; };
       T.presses = [];  // pointerdown also reaches a disabled button
-      document.addEventListener('pointerdown', e => T.presses.push({ id: e.target.id, real: e.isTrusted,
+      document.addEventListener('pointerdown', e => T.presses.push({ id: e.target.id, off: e.target.disabled === true, real: e.isTrusted,
         made: own.get.call(e), came: performance.now() }), true);
       // When the first frame with the Broadcast button on it was painted.
       T.watchPaint = () => { T.painted = 0; const b = document.getElementById('broadcastTx');
@@ -3544,6 +3605,42 @@ def click_sections(browser, base):
         """What a click there would hit. A disabled button gets no click event."""
         return page.evaluate("([x, y]) => { const e = document.elementFromPoint(x, y); return [e && e.id, !!e && e.disabled === true]; }", [x, y])
 
+    def press():
+        """Click where the Broadcast button is now: what was hit, whether it was disabled, ms after the paint."""
+        page.evaluate("() => { T.presses.length = 0; }")
+        page.mouse.click(*where()[:2])
+        # A press inside the preview's frame is not seen here; it was made before now.
+        return page.evaluate("() => { const p = T.presses[0] || { id: '', off: false, made: performance.now() }; return [p.id, p.off, p.made - T.painted]; }")
+
+    def early_and_late(kind, slow, at):
+        """Click at `at` ms after the paint, and again after a second. After a Combine the
+        preview reports its height some 100 ms after the paint, and the button moves down
+        by 460 px, so the click can hit the preview instead. An attempt counts only if its
+        early click was on the button and in time, as measured in the page; otherwise it is
+        repeated with a click 150 ms later. POSTs never decide that, and one that follows a
+        click made too early fails the test, wherever that click went."""
+        wrong, tries = 0, []
+        for wait in range(at, at + 600, 150):
+            start = fill(kind)
+            page.evaluate("(ms) => T.slow(ms)", slow)
+            page.click(start)
+            seen(wait)
+            hit, off, ms = press()
+            page.wait_for_timeout(300)
+            early = [hit, off, len(posts)]
+            tries.append([*early, round(ms)])
+            wrong += early[2] if ms < 700 else 0
+            if hit == "broadcastTx" and 0 <= ms < 700:
+                break
+        else:
+            return False, f"no early click hit the button in time: {tries}"
+        seen(1000)
+        for _ in range(4):
+            if press()[0] == "broadcastTx":
+                break
+        page.wait_for_timeout(300)
+        return early == ["broadcastTx", True, 0] and not wrong and len(posts) == 1 and not dialogs, f"{tries} {wrong} {len(posts)} {dialogs}"
+
     # ----------------------------------------------------------
     section("Click A. A click made while the page was frozen does not broadcast")
     # ----------------------------------------------------------
@@ -3573,35 +3670,10 @@ def click_sections(browser, base):
     page.evaluate("() => T.clock(null)")
 
     for kind in ("Create", "Combine"):
-        start = fill(kind)
-        page.evaluate("() => T.slow(1200)")
-        page.click(start)
-        seen(150)
-        bx, by, _ = where()
-        early = under(bx, by)
-        page.mouse.click(bx, by)
-        page.wait_for_timeout(200)
-        early.append(len(posts))
-        seen(1000)
-        page.mouse.click(bx, by)
-        page.wait_for_timeout(300)
-        test(f"{kind}, slow: a click just after it shows is ignored, a later one sends", early == ["broadcastTx", True, 0] and len(posts) == 1
-             and not dialogs, f"{early} {len(posts)} {dialogs}")
-
-    start = fill("Combine")
-    page.evaluate("() => T.slow(0)")
-    page.click(start)
-    seen(50)
-    at = where()[:2]
-    early = under(*at)
-    page.mouse.click(*at)
-    page.wait_for_timeout(300)
-    early.append(len(posts))
-    seen(1000)
-    page.mouse.click(*at)
-    page.wait_for_timeout(300)
-    test("Combine, fast: a click just after it shows is ignored as well, a later one sends", early == ["broadcastTx", True, 0]
-         and len(posts) == 1 and not dialogs, f"{early} {len(posts)} {dialogs}")
+        ok, told = early_and_late(kind, 1200, 150)
+        test(f"{kind}, slow: a click just after it shows is ignored, a later one sends", ok, told)
+    ok, told = early_and_late("Combine", 0, 50)
+    test("Combine, fast: a click just after it shows is ignored as well, a later one sends", ok, told)
 
     ONE = "T.form([[T.key('p2wpkh'), true]]); window._fn.updateStepLayout();"
     page.evaluate("() => { T.stopCounting(); " + ONE + " }")
@@ -3739,40 +3811,70 @@ def click_sections(browser, base):
     # ----------------------------------------------------------
     section("Click D. A double-click on Create, Sign & Finalize sends nothing (the page as users get it)")
     # ----------------------------------------------------------
+    # In the page: every press, and when the first frame with the Broadcast button was painted.
+    WATCH = """(() => { const seen = window.SEEN = { presses: [], shown: 0, painted: 0 };
+      addEventListener('pointerdown', e => seen.presses.push([e.target.id, e.timeStamp]), true);
+      document.addEventListener('DOMContentLoaded', () => { const b = document.getElementById('broadcastTx');
+        new MutationObserver(() => { if (seen.shown || !b.offsetParent) return;
+          seen.shown = performance.now(); requestAnimationFrame(() => setTimeout(() => { seen.painted = performance.now(); }, 0));
+        }).observe(document.body, { attributes: true, subtree: true, attributeFilter: ['style', 'class'] }); }); })()"""
+
+    def double_click(width, height, spot, gap):
+        """A page with one finished form, and two clicks where its Create button is. Returns the
+        page, what the second press hit, its ms after the paint, and the ms between the presses."""
+        key = page.evaluate("() => { const k = T.key('p2wpkh'); return [k.kp.toWIF(), k.address, T.key('p2wpkh').address]; }")
+        user = browser.new_context(viewport={"width": width, "height": height}).new_page()  # no __TEST_MODE__
+        user.add_init_script(WATCH)
+        user.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
+        user.route("**/*", route)
+        user.route("**/v1/fees/recommended", lambda rt: rt.fulfill(status=200, content_type="application/json", headers=cors,
+                   body='{"fastestFee":2,"halfHourFee":2,"hourFee":1,"economyFee":1,"minimumFee":1}'))
+        user.route("**/address/*/utxo", lambda rt, req: rt.fulfill(status=200, content_type="application/json", headers=cors,
+                   body=json.dumps([{"txid": "ab" * 32, "vout": 0, "value": 100000, "status": {"confirmed": True}}] if key[1] in req.url else [])))
+        user.goto(base)
+        user.wait_for_function("() => document.getElementById('network').value === 'testnet'", timeout=20000)
+        user.wait_for_timeout(300)
+        user.fill("#fetchAddress", key[0])
+        user.click("#fetchUtxosBtn")
+        user.wait_for_function("() => document.getElementById('createPsbt').textContent === 'Create, Sign & Finalize'")
+        user.fill("#outputContainer .output-address", key[2])
+        user.locator("#createPsbt").scroll_into_view_if_needed()
+        user.wait_for_timeout(300)
+        box = user.locator("#createPsbt").bounding_box()
+        at = [box["x"] + box["width"] / 2, box["y"] + (box["height"] / 2 if spot == "centre" else 5)]
+        user.evaluate("() => { SEEN.presses.length = 0; }")
+        posts.clear()
+        dialogs.clear()
+        user.mouse.click(*at)
+        user.wait_for_timeout(gap)
+        user.mouse.click(*at)
+        # A press inside a frame is not seen here; it was made before now.
+        presses, painted, now = user.evaluate("() => [SEEN.presses.slice(), SEEN.painted, performance.now()]")
+        hit, made = presses[1] if len(presses) > 1 else ("", now)
+        return user, hit, made - painted if painted else 0, made - presses[0][1]
+
     hits = []
     for width, height in ((390, 844), (1280, 900)):
         for spot in ("centre", "top edge + 5"):
             for gap in (150, 300):
-                key = page.evaluate("() => { const k = T.key('p2wpkh'); return [k.kp.toWIF(), k.address, T.key('p2wpkh').address]; }")
-                user = browser.new_context(viewport={"width": width, "height": height}).new_page()  # no __TEST_MODE__
-                user.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
-                user.route("**/*", route)
-                user.route("**/v1/fees/recommended", lambda rt: rt.fulfill(status=200, content_type="application/json", headers=cors,
-                           body='{"fastestFee":2,"halfHourFee":2,"hourFee":1,"economyFee":1,"minimumFee":1}'))
-                user.route("**/address/*/utxo", lambda rt, req, a=key[1]: rt.fulfill(status=200, content_type="application/json", headers=cors,
-                           body=json.dumps([{"txid": "ab" * 32, "vout": 0, "value": 100000, "status": {"confirmed": True}}] if a in req.url else [])))
-                user.goto(base)
-                user.wait_for_function("() => document.getElementById('network').value === 'testnet'", timeout=20000)
-                user.wait_for_timeout(300)
-                user.fill("#fetchAddress", key[0])
-                user.click("#fetchUtxosBtn")
-                user.wait_for_function("() => document.getElementById('createPsbt').textContent === 'Create, Sign & Finalize'")
-                user.fill("#outputContainer .output-address", key[2])
-                user.locator("#createPsbt").scroll_into_view_if_needed()
-                user.wait_for_timeout(300)
-                box = user.locator("#createPsbt").bounding_box()
-                at = [box["x"] + box["width"] / 2, box["y"] + (box["height"] / 2 if spot == "centre" else 5)]
-                posts.clear()
-                dialogs.clear()
-                user.mouse.click(*at)
-                user.wait_for_timeout(gap)
-                hit = user.evaluate("([x, y]) => (document.elementFromPoint(x, y) || {}).id", at)
-                hits.append(hit)
-                user.mouse.click(*at)
-                user.wait_for_timeout(500)
-                early = len(posts)
+                late = []
+                for _ in range(4):
+                    user, hit, after, between = double_click(width, height, spot, gap)
+                    user.wait_for_timeout(500)
+                    early = len(posts)
+                    times = f"second press {after:.0f} ms after the paint, {between:.0f} ms after the first"
+                    if after < 700:
+                        break
+                    # A loaded machine: that was no double-click, and the button may work by now.
+                    late.append(times)
+                    print(f"    {width} px, {spot}, {gap} ms apart: repeated, {times}")
+                    user.context.close()
+                in_time = after < 700
+                hits.append(hit if in_time else "")
                 test(f"{width} px, {spot}, {gap} ms apart: no POST (second click over: {hit or 'nothing'})",
-                     early == 0 and not dialogs and user.is_visible("#broadcastTx"), f"{early} {dialogs}")
+                     in_time and early == 0 and not dialogs and user.is_visible("#broadcastTx"), f"{early} POSTs, {times}; too late before: {late} {dialogs}")
+                if not in_time:
+                    continue
                 user.wait_for_timeout(600)
                 user.click("#broadcastTx")
                 user.wait_for_timeout(300)

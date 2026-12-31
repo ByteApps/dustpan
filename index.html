@@ -122,8 +122,8 @@
       color: var(--text-primary);
     }
     .btn-secondary:hover { background: rgba(255,255,255,0.15); }
-    .btn-success { background: var(--success); color: #fff; font-weight: 600; }
-    .btn-success:hover { background: #27ae60; transform: translateY(-1px); }
+    .btn-success { background: #1b8148; color: #fff; font-weight: 600; }
+    .btn-success:hover { background: #176f3e; transform: translateY(-1px); }
     button.remove {
       width: 50px; flex: 0 0 50px;
       background: transparent; border: 1px solid rgba(231,76,60,0.5); color: var(--danger);
@@ -133,7 +133,9 @@
     button:disabled, button:disabled:hover { opacity: 0.6; cursor: default; transform: none; box-shadow: none; }
     /* A filled button that is busy still has to be readable: its label shows the progress. */
     .btn-primary:disabled, .btn-primary:disabled:hover { opacity: 1; background: #8a5a1c; color: #fff; }
-    .btn-success:disabled, .btn-success:disabled:hover { opacity: 1; background: #1f7a4d; color: #fff; }
+    .btn-success:disabled, .btn-success:disabled:hover { opacity: 1; background: #17593a; color: #fff; }
+    /* Not busy: nothing to do yet, so it must not look ready. */
+    .btn-primary.nothing-selected:disabled, .btn-primary.nothing-selected:disabled:hover { background: rgba(255,255,255,0.1); color: var(--text-secondary); }
     .btn-secondary:disabled:hover { background: rgba(255,255,255,0.1); }
     button.remove:disabled:hover { background: transparent; color: var(--danger); }
     .too-large { color: #ff8a80; font-weight: 600; }
