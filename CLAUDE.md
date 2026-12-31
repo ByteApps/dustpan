@@ -15,7 +15,7 @@ Single-page web app (formerly Bitcoin Address Sweeper) for sweeping Bitcoin addr
 - **`tests/test_psbt_builder.py`** — unit tests using Playwright (Python sync API). Tests core functions, DOM interactions, PSBT creation, xpub derivation, output percentage/wipe behavior, QR code display, `isExtendedKey`, `pubkeyToAddress`, `handleScannedQR`, PSBT accumulator, WIF detection, step indicator wizard, dynamic step layout, tip section, fetch QR scanner, resetAll, clickable steps, network switch warning, the vendored-dependency regression guard (zero CDN/third-party requests, static no-CDN guard on `index.html`/`tools/qr-scanner.html`, `window.__vendor` contract vs. `vendor/pins.json`, and `tools/qr-scanner.html`'s vendored jsQR), the offline build (builds `dist/dustpan-offline.html` fresh via `tools/build-offline.py`, loads it over **`file://`** — the real Tails scenario, not `http://` — and asserts zero network requests at load and after a full create+preview interaction, the hidden fetch UI + OFFLINE badge, an end-to-end manual-entry PSBT creation, and the srcdoc-composed Transaction Preview rendering and reporting its height), the Content Security Policy (static: the meta CSP tag exists and `script-src` has no `'unsafe-inline'`, no inline `<script>` body remains in `index.html`, the offline build's CSP has `connect-src 'none'`; runtime: a cross-origin `fetch()` run in page context rejects while a same-origin `fetch()` to a 404 path does not throw, and `window._fn` still exposes — proving `app.js` and the test hook survived the extraction), and the Custom Backend feature (override precedence incl. regtest+serverMode, per-network independence, persistence across reload, `resetAll()` leaves it alone, origin allowlist accept/reject incl. the why/how rejection message, the `/v1/fees/recommended` → `/fee-estimates` fallback synthesis and total-failure behavior, and a static guard that the CSP `connect-src` carries exactly the four new localhost entries).
 - **`tools/build-offline.py`** — builds `dist/dustpan-offline.html` (gitignored), one self-contained file for Tails/air-gapped use — see "Offline Build (Tails)" below and the README's "Offline build (Tails)" section. Inlines `app.js`, `vendor/deps.js`, `qr_generator.js`, and `assets/favicon.svg` (as a data: URI) into `index.html`; composes the `psbt-decoder` submodule's own files (its `index.html` structure + `css/style.css` + the nine `js/*.js`, all read **verbatim** — the submodule is never modified) into one document, base64-encodes it, and drops it into index.html's `<script type="text/plain" id="offlineDecoderDoc">` slot; injects `window.__OFFLINE_BUILD__ = true`; swaps the online CSP meta tag's `content="..."` for the offline variant (`connect-src 'none'`, `script-src`/`style-src` `'unsafe-inline'` — see "Content Security Policy" below); rewrites `app.js`'s `DONATE_HREF` constant to an absolute URL (the only relative navigation target left once everything is inlined). Any literal `</script` inside an inlined JS file is escaped (`<\/script`) so it can't prematurely close the HTML `<script>` tag it's embedded in. Self-checks that no local `<script src=>`/`<link href=>` remains un-inlined in the output — fails loudly, never silently, if one does. `--release` additionally writes a `.sha256` file (`shasum -a 256` format) and **prints** (never runs) the `gpg --armor --detach-sign` command for a human to run. Stdlib only.
 - **`tests/test_regtest_e2e.py`** — E2E tests covering P2WPKH and P2TR (Taproot), both parallel and serial signing, WIF fetch + inline signing E2E flow, and mixed WIF partial signing E2E flow. Requires bitcoind/bitcoin-cli.
-- **`tests/test_connect_mode.py`** — tests proving `server/server.py --connect` bridges a bitcoind it did NOT spawn: a regtest node is started directly via the `RegtestNode` class (bypassing server.py's CLI entirely), then the bridge is launched as a separate subprocess pointed at that node's RPC endpoint with `--rpcuser`/`--rpcpassword`. Every "ground truth" state change (funding, signing, mining, direct broadcast) goes through direct bitcoin-cli calls on the node, never through the bridge, so a pass proves the bridge rather than a self-fulfilling faucet loop. Covers: health contract (`mode`/`chain`/`regtest` fields, real `rpc_port`), tip height vs. the node's own `getblockcount`, a faucet-funded address found via `/address/:addr/utxo` (`scantxoutset`), the 60s UTXO cache (identical result, not-slower-than-first timing), raw tx hex matching direct-cli output plus a 404 with the node's own error body for an unknown txid, `POST /tx` broadcasting with no auto-mine (confirmed via `getmempoolentry` before a direct-cli mine), the `/v1/fees/recommended` shape falling back to flat `1` sat/vB on regtest, `/api/faucet`/`/api/mine` refused with a "requires --regtest mode" body, and one Playwright pass driving the real page against the bridge (network auto-selects to regtest from the health `chain`, a UI-initiated fetch returns a UTXO through it). Requires bitcoind/bitcoin-cli; skipped by `run_all.py` when absent.
+- **`tests/test_connect_mode.py`** — tests proving `server/server.py --connect` bridges a bitcoind it did NOT spawn: a regtest node is started directly via the `RegtestNode` class (bypassing server.py's CLI entirely), then the bridge is launched as a separate subprocess pointed at that node's RPC endpoint with `--rpcuser`/`--rpcpassword`. Every "ground truth" state change (funding, signing, mining, direct broadcast) goes through direct bitcoin-cli calls on the node, never through the bridge, so a pass proves the bridge rather than a self-fulfilling faucet loop. Covers: health contract (`mode`/`chain`/`regtest` fields, real `rpc_port`), tip height vs. the node's own `getblockcount`, a faucet-funded address found via `/address/:addr/utxo` (`scantxoutset`), the 60s UTXO cache (identical result, not-slower-than-first timing), raw tx hex matching direct-cli output plus a 404 with the node's own error body for an unknown txid, `POST /tx` broadcasting with no auto-mine (confirmed via `getmempoolentry` before a direct-cli mine), the `/v1/fees/recommended` shape falling back to flat `1` sat/vB on regtest, `/api/faucet`/`/api/mine` refused with a "requires --regtest mode" body, and one Playwright pass driving the real page against the bridge (network auto-selects to regtest from the health `chain`, a UI-initiated fetch returns a UTXO through it, a sweep is broadcast through it, and no request goes anywhere else). Two transactions that the real node refuses must come back as 400 with bitcoin-cli's `error code:`. Requires bitcoind/bitcoin-cli; skipped by `run_all.py` when absent.
 - **`tests/test_coldcard_simulation.py`** — 43 tests simulating Coldcard signing behavior using bitcoin-cli `walletprocesspsbt`. Tests parallel signing, serial mixed WIF+CC signing, and website PSBT format via Playwright. No physical Coldcard needed. Requires bitcoind/bitcoin-cli and embit (`pip install embit`).
 - **`tests/_test_coldcard_regtest.py`** — tests driving a Coldcard (headless simulator by default, real MK4 with `COLDCARD_PHYSICAL=1`) via `ckcc sign`. Tests the full mixed WIF+Coldcard signing flow end-to-end: builds PSBT with bip32Derivation, pre-signs WIF input, sends to Coldcard for signing (user approves on device), verifies no P2PKH bug, finalizes, broadcasts on regtest, and confirms the tx is mined with correct recipient balance. Requires Coldcard MK4 + ckcc-protocol + bitcoind + embit. Device info auto-detected via `ckcc xfp/pubkey` (address derived locally from pubkey to avoid `ckcc addr` which blocks the device).
 - **`tests/_test_coldcard_mixed_sources.py`** — suite `cc-mixed`: mixed-source sweeps through the real page on a simulated MK4 and Q1, on regtest. Combines Coldcard BIP84/BIP49 inputs (accounts 0 and 1), a Bitcoin Core wallet and WIFs, with change back to each address type, and checks that a weak signature from the device is refused. `--models`, `--only A..H`, and `--app-rev <commit>` to run an older `app.js` as a control.
@@ -29,16 +29,38 @@ Single-page web app (formerly Bitcoin Address Sweeper) for sweeping Bitcoin addr
 
 ### Network Auto-Selection
 On load, the frontend detects the environment and auto-selects the network:
-- **Regtest server** (`/api/health` responds with 2s timeout) → selects regtest, `serverMode=true`
-- **Static server** (localhost but no `/api/health`) → selects testnet4
+- **Regtest server** (`/api/health` says `mode: "regtest"`) → selects regtest, `serverMode=true`
+- **Connect bridge** (`mode: "connect"`) → selects the bridged chain's network, `serverMode` and `serverConnectMode` true
+- **Static server** (localhost, and `/api/health` is answered with a 404, or a 200 that is not a bridge's document) → selects testnet4
 - **GitHub Pages** (not localhost) → selects mainnet, removes regtest option from dropdown
+
+`serverNetwork` is the network behind `server.py` (null without one). Until `backendDecided()` (`serverKnown`, or
+the selected network has a Backend override) no request goes to any backend: lookups, Create and the tip height await
+`serverReady()`, fee rates are loaded by detection itself, Broadcast is disabled.
+Lookups check after the wait that the network is still theirs. Only pages at localhost or an IP address wait, the only names
+`server.py` answers to; any other name (dustpan.byteapps.com, or a proxy with its own name) starts with `serverKnown = true`
+and asks `/api/health` once.
+
+**No answer is not "no bridge"**: a timeout, a lost connection or any status but 200 and 404 (a 403 or 429 can come from something in front of the bridge) leaves the page undecided. `detectServer()` tries three times
+(2, 5 and 8 s, 1 s between: 17 s at most), then sets `serverSilent`; so does an error in it before the verdict. The Backend line, the fetch status, Create and Broadcast say so
+and what to do. A click on Fetch, Import, Create, Broadcast or ↻ asks again (`serverReady(true)`); nothing else does.
+On Broadcast that click only asks; sending takes another one. An answer after the first try is `late`: a bridge for another network
+than the one shown always asks before it switches, and a plain web server leaves the network as it is. If the network shown then uses mempool.space
+(`serverLate`; also after a declined switch), every waiting lookup or Create ends with "This network uses mempool.space. Click again to go on.":
+the click was made before that was known. Never fall back to mempool.space here: `getMempoolBaseUrl()` throws while nothing is decided, so
+labels and messages (`usesMempoolSpace()`, `serverName()`, `currentFeeKey()`) check `backendDecided()` first, and Create checks it again after its last wait.
+`showSilence()` puts what to do under the Backend box and opens that section once per silence, unless a field has the focus.
+`updateBroadcastButton()` puts it into an empty `#broadcastResult`, never for a transaction that may have been sent.
 
 Detection is async and rewrites `#network` when it settles. Tests that set the network must first wait on `window._fn.networkDetected` (test mode only), or the value they set gets overwritten.
 
 ### API Routing
 `getMempoolBaseUrl()` returns a saved custom-backend override for the selected network when one
-exists, else `/api` for regtest+serverMode, else the mempool.space URL for that network (an
-explicit override beats serverMode's `/api`, so setting one for regtest still works). The server
+exists, else throws while `backendDecided()` is false, else `/api` when the network is `serverNetwork` (the one behind `server.py`, with `--regtest` or
+`--connect` on any chain), else the mempool.space URL for that network. So another network picked by hand
+on a bridged page keeps its default and never reaches the bridge. What depends on the backend is decided
+from the base URL, not from `serverMode`: `isPageServer(base)` (one lookup at a time), `scansSlowly(base)`
+(10 minutes and the scan hint), `usesMempoolSpace()`, `serverName()`, `broadcastLabel()`, `defaultBackendName()`. The server
 mirrors mempool.space paths (`/api/address/<addr>/utxo`, `/api/tx/<txid>/hex`, `/api/tx` POST,
 `/api/v1/fees/recommended`, `/api/blocks/tip/height`) so frontend fetch calls work identically for
 all networks — see "Custom Backend" below for the override mechanism itself.
@@ -72,8 +94,7 @@ pattern as Fee Rate/Tip/Lock Time) sits near the network dropdown.
   to default (`resetBackendOverride()`, also wired to the Reset button).
 - **An https page and a node on `http://localhost`**: Safari refuses this and Chrome asks for permission first, so when nothing answered `localNodeHint()` says what to do in each, in place of the probe's error.
 - **JSON answers that need a reason** are read with `text()` and `JSON.parse()`: in Safari `response.json()` does not throw a `SyntaxError`.
-- **`getMempoolBaseUrl()`** checks the override first; only when unset does regtest+serverMode's
-  `/api` apply. Every other endpoint the app calls (`/address/:a/utxo`, `/tx/:id/hex`, `POST /tx`,
+- **`getMempoolBaseUrl()`** checks the override first; only when unset does `/api` of `server.py` apply. Every other endpoint the app calls (`/address/:a/utxo`, `/tx/:id/hex`, `POST /tx`,
   `/blocks/tip/height`) is stock esplora already — no adapter needed for a plain electrs/esplora
   backend.
 - **Fee rates belong to one network and backend** (`feeKey`): switching either clears them (and a rate
@@ -230,7 +251,7 @@ addresses), every taproot input must carry it:
 pinned to a reviewed commit (run `git submodule update --init` after cloning; bump the pin
 deliberately with `git -C psbt-decoder checkout <sha>` + commit). It renders the verdict, stats
 and money-flow diagram for the transaction in a **Transaction Preview** block on both cards:
-`#psbtPreview` (Create, after "Create PSBT") and `#finalTxPreview` (Broadcast, after finalize).
+`#psbtPreview` (Create, after "Create PSBT"; below the buttons, because it grows when loaded) and `#finalTxPreview` (Broadcast, after finalize).
 
 - `renderTxPreview(containerId, hex)` builds the block: heading toggle, `N inputs → M outputs
   [· finalized]` summary (`txPreviewInfo()`), a **Full details in PSBT Decoder ↗** link
@@ -490,7 +511,7 @@ origin is left out entirely.
 - Create does its network waits before it reads the form; everything after them is synchronous.
 - Above 50 coins the clicked button says "Signing 60 coins…" ("Creating…" for a PSBT); above 200 `signingLabel()` adds a rough time ("Signing 1,468 coins, about a minute…"). `afterPaint()` waits for that to show, 200 ms at most: in Create as the last wait before the form is read, in Combine (`combining`) before anything is read or asked. Never wait between a question and signing. Above 200 coins being signed, a line under the clicked button (`showBusyNote()`) says the page will not respond; it lies over what follows (`.busy-anchor`), and what it covers is hidden meanwhile (without a transition), so nothing moves.
 - **Broadcast is disabled until the final transaction has been on the screen for 700 ms**, however fast the work was: otherwise the second click of a double-click on Create, or one made during a freeze, sends it. Everything that puts a final transaction on the page calls `finalTransactionShown()`; `showCard('cardBroadcast')` does too, and so do the answer to a POST, a hidden tab that is shown again, and `updateStepLayout()` when it brings back a hidden `#broadcastSection` (only then: it runs on every change of the rows). `clickedTooEarly()` is the second line of defence. Tests click with Playwright, which waits for an enabled button; `element.click()` in the page does nothing on a disabled one.
-- **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms and from `sends`, the transactions whose POST is not answered yet ("Broadcasting…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
+- **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms (which start again whenever the button names another destination: a Backend applied or removed, another network, an answer of this page's own server) and from `sends`, the transactions whose POST is not answered yet ("Broadcasting…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
 - Broadcast shows the locally computed TXID. Another TXID from the node means "outcome unknown", and
   the keys stay. If the page was reset or another transaction was created or combined during the send, the
   answer is told in an alert only and changes no key or intent. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).
@@ -534,13 +555,24 @@ broadcast.
 
 - **Keys and intent are dropped only for a 200 with our own TXID.** An error in the page work after
   that is logged by name and never told as a failed broadcast; all keys go before any row is redrawn.
+- **`sentTxids`** counts, per TXID, the POSTs that a node may have got (a 429 or 413 takes its own one back, never
+  another's), so that a refusal or "missing or spent" can mention the other attempt. It survives a reset and a network
+  switch on purpose: the same coins can be entered again. It holds TXIDs only, in memory.
 - **Outcome unknown**: a 5xx or a 408 (a gateway can fail after the node got the transaction), another TXID, a
-  lost connection, no answer within 2 minutes. `#broadcastResult` says so too, in place of an older message.
-- **The node already has it** (`txn-already-known`, `txn-already-in-mempool`, `already in block chain`,
+  2xx answer without a TXID, a lost connection, no answer within 2 minutes. `#broadcastResult` says so too, in place of an older message.
+- **The node already has it** (`txn-already-known`, `txn-already-in-mempool`, `txn-same-nonwitness-data-in-mempool`, `already in block chain`,
   `outputs already in utxo set`): said with the TXID, not as a rejection, but not as a confirmed send either, so
   the keys stay and `broadcastConfirmed()` is false. A conflict or missing inputs stays a rejection.
-- **Missing or spent inputs** (`missingorspent`, `missing-inputs`, `Inputs missing or spent`): after an unknown outcome
-  this can mean that the first attempt was mined, so the rejection adds that and the TXID to look up.
+- **Missing or spent inputs** (`missingorspent`, `missing-inputs`, `Inputs missing or spent`): "Not accepted: the node says
+  that these coins are already spent, or it does not know them", with the TXID to look up. It says that an earlier attempt
+  may have gone through only when this page sent the same transaction before (`sentTxids`).
+- **HTTP 429 and 413** are the server's limits, not the node's answer: "Not sent", never "rejected". They do not count as an
+  earlier attempt.
+- **The TXID in the result line is a link** to its mempool.space page (`explorerTxUrl()`), only on mainnet and testnet4 with
+  no custom backend, no `serverMode` and not offline: a private node's user must not be sent to a public explorer. The text
+  of the line is the same with and without the link; code and tests read it.
+- **`server.py` answers 400 only for the node's error codes -22, -25, -26 and -27** at the start of bitcoin-cli's message
+  (`_broadcast_status()`), 504 for a timeout and 502 for anything else, -28 (still starting) included.
 - **`server.py` gives `sendrawtransaction` its transaction by `-stdin`**: Linux allows 131,072 characters in one
   argument, and a large sweep has several times that. A body that is not hex is refused first.
 - An answer over 300 characters is shown by its two ends, because the reason can be last.
@@ -762,6 +794,6 @@ When the Coldcard Q receives a PSBT via QR code where all inputs have `partial_s
 - Python 3 + Playwright (`pip install playwright && playwright install chromium`)
 - [embit](https://github.com/nicolo-ribaudo/embit) (`pip install embit`) for `tools/sign-psbt.py` and Coldcard tests
 - [ckcc-protocol](https://github.com/Coldcard/ckcc-protocol) (`pip install ckcc-protocol`) for real Coldcard MK4 tests
-- Bitcoin Core v30+ (bitcoind + bitcoin-cli) for E2E tests
+- Bitcoin Core v28.1 or newer (bitcoind + bitcoin-cli) for E2E tests
 - No npm/node required at runtime — all JS dependencies are pre-built into `vendor/deps.js`/`vendor/jsqr.js` and loaded locally; node/npx is only needed to re-vendor (`tools/vendor-deps.py`)
 - `psbt-decoder/` git submodule for the Transaction Preview (`git submodule update --init`)

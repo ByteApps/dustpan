@@ -155,7 +155,7 @@ Use this when the keys live in a hardware or software wallet rather than on pape
 
 Privacy-conscious users can point the app at their own esplora-compatible backend instead of mempool.space, so their addresses never leave their network. Any of these work: [electrs](https://github.com/romanz/electrs), a self-hosted [mempool](https://github.com/mempool/mempool) instance backed by [Fulcrum](https://github.com/cculianu/Fulcrum), or [Blockstream's esplora](https://github.com/Blockstream/electrs) itself.
 
-Open the **Backend** collapsible near the network dropdown, paste your server's base URL (e.g. `http://127.0.0.1:3006/api`), and click **Apply** -- it probes `/blocks/tip/height` and, if reachable, saves the override for the *currently selected network* in `localStorage` (so a regtest override never leaks onto mainnet or vice versa). **Reset** clears it and falls back to mempool.space.
+Open the **Backend** collapsible near the network dropdown, paste your server's base URL (e.g. `http://127.0.0.1:3006/api`), and click **Apply** -- it probes `/blocks/tip/height` and, if reachable, saves the override for the *currently selected network* in `localStorage` (so a regtest override never leaks onto mainnet or vice versa). **Reset** clears it and falls back to mempool.space, or to your node when the page is served by [`server.py --connect`](#bridge-a-bare-bitcoind).
 
 **Only three kinds of origin are accepted:** the page's own origin, `https://mempool.space` (any path), and `localhost`/`127.0.0.1` on any port over http or https. This isn't a UI-only restriction -- it mirrors index.html's `connect-src` Content-Security-Policy directive exactly, so even a compromised or buggy page could never phone home to a third-party host with an address or key. Typing `http://umbrel.local:3006` or any other LAN hostname is rejected with an explanation, because the CSP would silently block the request anyway (a meta CSP can't be loosened at runtime). To reach a node that isn't already on localhost:
 
@@ -199,7 +199,7 @@ That page can then use all of `/api`, including address lookups and broadcasting
 
 The server listens on `127.0.0.1` only. Adding `--lan` (with or without `--connect` / `--regtest`) listens on all interfaces, with no authentication, so use it only on a network you trust. Open the page by the machine's IP address (e.g. `http://192.168.1.20:8000/`) or `localhost`: other host names, including `.local` ones, are refused to block DNS rebinding.
 
-Then open `http://localhost:8000/index.html` -- the frontend detects the bridge via `/api/health` (`mode: "connect"`) and auto-selects the bridged chain's network, same as `--regtest` auto-selects regtest.
+Then open `http://localhost:8000/index.html` -- the frontend detects the bridge via `/api/health` (`mode: "connect"`) and auto-selects the bridged chain's network, same as `--regtest` auto-selects regtest. For that network everything goes to your node: UTXO lookups, previous transactions, fees, block height and the broadcast. The Backend section and the Broadcast button say so. Two exceptions, both your choice: a saved [Backend](#use-your-own-node) wins, and another network picked in the dropdown uses mempool.space (or its own saved Backend), because your node does not have that chain. A page opened at `localhost` or an IP address asks nothing of any backend until it knows whether it is on a bridge, unless you have entered a Backend for that network. Normally the answer is there at once. If the page's own server does not answer (within 2, 5 and 8 seconds, three tries, 17 seconds in all), nothing is looked up or sent, the page says so, and your next Fetch, Import, Create, Broadcast or ↻ asks again. An answer that is neither a 404 nor a normal page (a 403 or a 429, say) counts as none. If it turns out late that the network shown uses mempool.space, what you had clicked is not looked up there: the page says so and waits for another click. A page under any other name does not wait: if a reverse proxy serves the bridge under a DNS name, enter that page's own `/api` (e.g. `https://dustpan.example/api`) under Backend.
 
 **How it differs from `--regtest`:** nothing is spawned, owned, faucet-funded, or auto-mined -- this mode only ever runs read-only-ish RPCs (`getblockchaininfo`, `getblockcount`, `getrawtransaction`, `estimatesmartfee`, `scantxoutset`) plus `sendrawtransaction` for the one broadcast you ask for. `/api/faucet` and `/api/mine` are refused with a clear error, exactly as they are on a plain static server. A broadcast that your node refuses is answered with HTTP 400 and its reason; when the node gives no answer (504) or cannot be reached (502), the page says that the outcome is unknown, because the node may still have accepted the transaction.
 
@@ -217,7 +217,7 @@ python3 tests/run_all.py             # everything that runs locally
 python3 tests/run_all.py --testnet4  # + the two real-testnet4 Coldcard suites
 python3 tests/run_all.py --list      # show the plan / skip reasons
 
-# Unit tests -- index.html, 443 tests, no bitcoind needed (~45s)
+# Unit tests -- index.html, 806 tests, no bitcoind needed (~2-3 min)
 # Includes building and driving the offline (Tails) single-file build via file://
 python3 tests/test_psbt_builder.py
 
@@ -321,7 +321,7 @@ unset DUSTPAN_WIF
 - [Playwright](https://playwright.dev/python/): `pip install playwright && playwright install chromium`
 - [embit](https://github.com/diybitcoin/embit): `pip install embit` (for `tools/sign-psbt.py` and Coldcard tests)
 - [ckcc-protocol](https://github.com/Coldcard/ckcc-protocol): `pip install ckcc-protocol` (for real Coldcard MK4 tests only)
-- Bitcoin Core v30+ (for regtest E2E tests only)
+- Bitcoin Core v28.1 or newer (for regtest E2E tests only)
 
 ## Continuous Integration
 

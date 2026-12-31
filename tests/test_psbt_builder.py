@@ -1913,7 +1913,7 @@ def run_tests(page, base_url):
     # Signing hint text exists in psbtResult
     hint_exists = page.evaluate("""() => {
         const result = document.getElementById('psbtResult');
-        return result.textContent.includes('Sign this PSBT separately');
+        return result.textContent.includes('sign this PSBT separately');
     }""")
     test("signing hint: text present in psbtResult", hint_exists)
 
@@ -2458,6 +2458,20 @@ def run_tests(page, base_url):
     test("preview: a tall report grows the frame up to 8000px", heights == ["160px", "5000px", "8000px"], f"{heights}")
 
     # Collapse / expand via the heading; the link inside the heading does not toggle
+    # The preview grows by some 1,200 px when it has loaded: a press on Next at that moment must count
+    page.evaluate("""() => { window._fn.showCard('cardCreate'); window.wasHeight = document.querySelector('#psbtPreview .tx-preview-frame').style.height;
+      document.querySelector('#psbtPreview .tx-preview-frame').style.height = '320px'; }""")
+    page.locator("#nextToSign").scroll_into_view_if_needed()
+    page.wait_for_timeout(100)
+    aim = page.locator("#nextToSign").bounding_box()
+    page.mouse.move(aim["x"] + aim["width"] / 2, aim["y"] + aim["height"] / 2)
+    page.mouse.down()
+    page.evaluate("() => { document.querySelector('#psbtPreview .tx-preview-frame').style.height = '1540px'; }")
+    page.wait_for_timeout(100)
+    page.mouse.up()
+    test("Next works although the preview grows during the press",
+         page.locator("#nextToSign").count() == 1 and page.is_visible("#cardBroadcast") and not page.is_visible("#cardCreate"))
+    page.evaluate("""() => { window._fn.showCard('cardCreate'); document.querySelector('#psbtPreview .tx-preview-frame').style.height = window.wasHeight; }""")
     page.click("#psbtPreview .tx-preview-toggle h3")
     test("preview: heading click collapses",
          page.evaluate("() => document.querySelector('#psbtPreview .tx-preview-body').style.display") == "none")
@@ -2471,6 +2485,20 @@ def run_tests(page, base_url):
          page.evaluate("() => document.querySelector('#psbtPreview .tx-preview-body').style.display") == "none")
     test("preview: collapsed summary still shows counts",
          page.evaluate("() => document.querySelector('#psbtPreview .tx-preview-summary').textContent") == "11 inputs \u2192 1 output")
+    hint = "() => getComputedStyle(document.querySelector('#psbtPreview .tx-preview-show')).display"
+    collapsed = page.evaluate(hint)
+    page.click("#psbtPreview .tx-preview-toggle h3")
+    title, arrow = (page.locator(f"#psbtPreview {s}").bounding_box() for s in ("h3", ".tx-preview-chevron"))
+    test("preview: the arrow stands beside the heading", arrow["width"] < 40 and arrow["x"] > title["x"] + title["width"]
+         and title["y"] - 5 < arrow["y"] < title["y"] + title["height"], f"{title} {arrow}")
+    keyed = []
+    page.focus("#psbtPreview .tx-preview-chevron")
+    for key in ("Enter", "Space"):
+        page.keyboard.press(key)
+        keyed.append(page.evaluate("""() => [document.querySelector('#psbtPreview .tx-preview-body').style.display === '',
+          document.querySelector('#psbtPreview .tx-preview-chevron').getAttribute('aria-expanded')]"""))
+    test("preview: Enter and Space close and open it", keyed == [[False, "false"], [True, "true"]], f"{keyed}")
+    test("preview: ' \u00b7 show' only while collapsed", collapsed != "none" and page.evaluate(hint) == "none", collapsed)
 
     # Broadcast preview prefers the finalized PSBT over the raw tx
     page.evaluate("([raw, fin]) => { window._fn.finalTxHex = raw; window._fn.finalPsbt = null; window._fn.renderFinalPreview(); }", [fx["raw"], fx["finalized"]])
@@ -4066,7 +4094,7 @@ def run_tests(page, base_url):
     one_click()
     fresh = ui.evaluate(state)
     test("one-click: Broadcast starts as the green button", fresh["primary"] and fresh["said"] == "", f"{fresh}")
-    for case, start in (("rejected", "Broadcast REJECTED"), ("junk", "Broadcast returned"), ("other", "TXID:")):
+    for case, start in (("junk", "TXID:"), ("rejected", "Broadcast REJECTED"), ("other", "TXID:")):
         answer["as"] = case
         ui.click("#broadcastTx")
         ui.wait_for_function("s => document.getElementById('broadcastResult').textContent.startsWith(s)", arg=start)
@@ -4215,7 +4243,7 @@ def run_tests(page, base_url):
     test("combined, sent: the sentence says so",
          ui.evaluate(combine)["done"] == "Sent to the network. The transaction ID is below." and ui.evaluate(state)["secondary"])
     scrolled = ui.evaluate("""() => { const r = document.getElementById('broadcastResult').getBoundingClientRect();
-      return { calls: window.__scrolls, seen: r.top >= -1 && r.bottom <= innerHeight + 1, y: scrollY }; }""")
+      return { calls: window.__scrolls, seen: r.top >= -1 && r.bottom <= innerHeight + 1, y: scrollY, top: r.top, bottom: r.bottom, inner: innerHeight }; }""")
     test("sent: the transaction ID is scrolled into view, by the nearest edge",
          scrolled["calls"] == [["broadcastResult", "nearest"]] and scrolled["seen"] and scrolled["y"] > 0, f"{scrolled}")
     ui.set_viewport_size({"width": 390, "height": 844})
