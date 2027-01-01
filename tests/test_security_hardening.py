@@ -6849,7 +6849,7 @@ def dialog_sections(browser, base):
     ROWS = "() => T.form([[T.key('p2wpkh'), true]])"
     COUNT = "() => [document.getElementById('network').value, document.querySelectorAll('#utxoContainer [data-utxo]').length]"
     for what, button, buttons, nothing, after in (
-        ("step circle", '#stepIndicator .step[data-step="1"]', ["Clear and go back", "Stay here"], "Nothing was cleared: ", ["testnet", 0]),
+        ("step circle", '#stepIndicator .step[data-step="1"]', ["Clear and start again", "Stay here"], "Nothing was cleared: ", ["testnet", 0]),
         ("network", None, ["Switch to Mainnet and clear", "Stay on Testnet4"], "The network was not changed: ", ["mainnet", 0])):
         for change, want in ((None, after), ("no", ["testnet", 1]), ("() => T.addRow(T.key('p2wpkh'), true)", ["testnet", 2]),
                              ("() => { document.getElementById('broadcastResult').textContent = 'Broadcasted TXID'; }", ["testnet", 1])):

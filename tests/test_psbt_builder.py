@@ -4832,7 +4832,7 @@ def run_tests(page, base_url):
       c.font = getComputedStyle(i, '::placeholder').fontSize + ' ' + s.fontFamily;
       return c.measureText(i.placeholder).width <= i.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight);
     }"""))
-    for width in (320, 360, 390):
+    for width in (320, 360, 390, 820, 1280):
         ui.set_viewport_size({"width": width, "height": 844})
         fits = ui.evaluate("""() => { const v = document.querySelector('.output-value'), was = [v.value, v.disabled];
           v.disabled = false; v.value = '123456789012';
@@ -4891,7 +4891,7 @@ def run_tests(page, base_url):
     fits = ui.evaluate("""() => { const i = document.querySelector('.output-value'), s = getComputedStyle(i);
       const c = document.createElement('canvas').getContext('2d'); c.font = getComputedStyle(i, '::placeholder').fontSize + ' ' + s.fontFamily;
       return [i.offsetWidth, c.measureText('(the rest)').width, i.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight)]; }""")
-    test("the placeholder for the rest fits the 110 px box", fits[0] == 110 and fits[1] <= fits[2], f"{fits}")
+    test("the placeholder for the rest fits the 152 px box", fits[0] == 152 and fits[1] <= fits[2], f"{fits}")
     # Ticking the second row, and removing the ticked or the first row
     ui.click("#addOutputButton")
     ui.click("[data-output]:last-child .output-wipe")
@@ -4901,10 +4901,13 @@ def run_tests(page, base_url):
          [second, ui.evaluate(LABELS)] == [[["Send the rest"] * 2, ["(the rest)"], [1]], ONE], f"{second} {ui.evaluate(LABELS)}")
     ui.click("#addOutputButton")
     before = ui.evaluate(LABELS)
-    on_dialog(ui, lambda d: d.accept())
+    asked = []
+    on_dialog(ui, lambda d: (asked.append(d.message), d.accept()))
     ui.click('#stepIndicator .step[data-step="1"]')
     ui.wait_for_function("() => document.querySelectorAll('#outputContainer [data-output]').length === 1", timeout=5000)
-    test("a reset with two addresses: one row that says Send everything", [before, ui.evaluate(LABELS)] == [TWO, ONE], f"{before} {ui.evaluate(LABELS)}")
+    test("a reset with two addresses: one question, then one row that says Send everything",
+         [before, ui.evaluate(LABELS)] == [TWO, ONE] and len(asked) == 1 and asked[0].startswith("Clear the page and start again?"),
+         f"{asked} {before} {ui.evaluate(LABELS)}")
     ui.fill(".output-address", ui_tr)
     ui.set_viewport_size({"width": 390, "height": 844})
 

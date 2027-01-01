@@ -5756,7 +5756,7 @@
         if (asking) return;
         if (stepNum === 1) {
           const before = pageState('clear'), nothing = 'Nothing was cleared';
-          const question = ['Clear the page and start again? Any unsaved progress will be lost.', 'Clear and go back', 'Stay here'];
+          const question = ['Clear the page and start again? Any unsaved progress will be lost.', 'Clear and start again', 'Stay here'];
           if (await askAll([question], before, nothing) && !stopIfChanged(before, nothing)) resetAll();
         } else if (stepNum === 2) {
           setStep(2);

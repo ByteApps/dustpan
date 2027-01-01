@@ -283,7 +283,7 @@
     [data-output] input { padding: 8px 10px; height: auto; }
     .address-col { flex: 1 1 0; min-width: 80px; }
     .wipe-label {
-      display: flex; align-items: center; gap: 2px; width: auto;
+      display: flex; align-items: center; gap: 6px; width: auto;
       font-size: 0.85rem; color: var(--text-secondary); flex: 0 0 auto; cursor: pointer; white-space: nowrap;
       margin: 13px 0 0; padding: 8px 0;
     }
@@ -401,6 +401,8 @@
       #feeRateGroup, #tipGroup, #locktimeGroup { margin-top: 0.25rem !important; }  /* the rows are tall enough */
       #feeRateGroup:has(#feeRateBody:not([style*="none"])) + #tipGroup { margin-top: 1rem !important; }  /* not right under Undo */
     }
+    /* Amounts of 9 and more digits stay whole beside the address. */
+    @media (min-width: 561px) { [data-output] .output-value { width: 9.5rem !important; } }
     /* Very narrow: amounts of 10 and more digits need the line, so the checkbox goes under them. */
     @media (max-width: 380px) { [data-output] .row > .wipe-label { order: 1; flex: 1 1 100%; margin-top: 0; } }
     /* The whole placeholder stays readable; what is typed keeps its size. */
