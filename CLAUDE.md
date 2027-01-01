@@ -82,7 +82,7 @@ Read the files of every row that applies, before the first edit. The sub-agents 
 Read `docs/releases.md` first. Only when the owner asked for one; publishing needs a yes of its own.
 
 - **Release code is key code**: everything under `.github/workflows/`, `ci/release.py`, `ci/sign-release.sh`, `ci/release-key.asc`,
-  `tools/build-offline.py`, their test, and how `VERSION` is used. The `key-crypto` pair writes and reviews it, and a session merges a change
+  `tools/build-offline.py`, the review gate (`ci/review*`, `ci/*claude-code*`), their tests, and how `VERSION` is used. The `key-crypto` pair writes and reviews it, and a session merges a change
   to it only with the owner's yes to that very change.
 - **Never** edit environments, secrets or rulesets, and never print or copy the signing secret.
 - **Merging a change of `VERSION` to `main` makes GitHub sign and draft a release**: never change it otherwise.
