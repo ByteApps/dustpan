@@ -683,7 +683,7 @@ All pages use `qr_generator.js` — a custom pure-JS QR code generator shared wi
 
 **Rendering in index.html**: `renderQrToCanvas(matrix, canvas, fixedPixels)` iterates the boolean matrix using `matrix[row][col]` with fixed 16px pixel margins for consistent sizing across animated BBQr frames.
 
-**Modes**: Alphanumeric (uppercased text fitting `0-9A-Z $%*+-./:`) and byte (everything else, UTF-8 encoded). Mode is auto-detected.
+**Modes**: Alphanumeric (text fitting `0-9A-Z $%*+-./:` as it is) and byte (everything else, UTF-8 encoded). Mode is auto-detected. The text is never changed: pass capitals for a smaller code where case does not matter (bech32, UR). Keep the file identical to the gift wallet's `js/qr_generator.js`.
 
 **Version range**: 1–20. Versions 7+ include BCH(18,6)-encoded version information in two 6×3 blocks.
 
