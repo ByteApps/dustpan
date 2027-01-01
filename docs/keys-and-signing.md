@@ -158,7 +158,7 @@ treated as a claim. The comment above `sighashName()` lists what cannot be detec
 A native segwit input (`0014`/`0020`/`5120`, see `isWitnessProgramScript()`) must be spent with an
 **empty scriptSig**; the Coldcard Q auto-finalize bug produces `<sig> <pubkey>` in scriptSig and an
 empty witness, which the network rejects ("Witness requires empty scriptSig"). Three guards name the
-input and explain the fix (`LEGACY_SCRIPTSIG_HINT`: upload the `-signed.psbt`, not `-final.txn`/QR;
+input and explain the fix (`LEGACY_SCRIPTSIG_HINT`: add the `-signed.psbt`, not `-final.txn`/QR;
 sign with the CC Q first when serial):
 - `checkPsbtFinalizedInputs(psbt)` — run in the combine handler **before** `finalizeAllInputs()`,
   on inputs the device already finalized (`finalScriptSig` on a witness-program prevout).

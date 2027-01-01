@@ -1220,7 +1220,7 @@ def signing_sections(browser, base):
     test("Combine without Create asks once, with destination, total in, total out and fee",
          ready and len(confirms()) == 1 and f"send 1 output, 190,000 sats:\n#1: 190,000 sats (0.0019 BTC)\n{page.evaluate('() => T.dest')}" in asked
          and "Total in: 200,000 sats" in asked and "Total out: 190,000 sats" in asked and "Fee: 10,000 sats" in asked
-         and "only what the uploaded PSBT says" not in asked, f"ready={ready} {dialogs}")
+         and "only what the added PSBT says" not in asked, f"ready={ready} {dialogs}")
     test("Cancel: no WIF signature, nothing finalized, upload kept",
          calls == 0 and final_hex() is None and "Combine cancelled" in text() and not page.is_visible("#broadcastSection")
          and page.evaluate("() => window._fn.psbtAccumulator.length") == 1, f"calls={calls} {dialogs}")
@@ -1315,7 +1315,7 @@ def signing_sections(browser, base):
     foreign(drop_row)
     calls = combine(False)
     test("an amount known only from the PSBT is marked as such",
-         calls == 0 and "Fee: 10,000 sats" in text() and "only what the uploaded PSBT says" in text(), text())
+         calls == 0 and "Fee: 10,000 sats" in text() and "only what the added PSBT says" in text(), text())
     # A claim that contradicts the previous transaction is refused; the totals never use it either way
     ready = foreign(drop_row + "p.data.inputs[1].nonWitnessUtxo = k2.prev.toBuffer(); p.data.inputs[1].witnessUtxo.value = 1n;")
     totals = page.evaluate("() => window._fn.foreignPsbtTotals ? window._fn.foreignPsbtTotals(P) : ''")
@@ -5519,7 +5519,7 @@ def backend_sections(browser, base):
     v.page.wait_for_timeout(1000)
     test("the Backend goes while Broadcast asks a question: nothing is sent, the button names the new destination",
          ready and [t for t, _ in v.dialogs] == ["confirm", "alert"] and v.posts() == [] and v.button("Send now via mempool.space"), f"{ready} {v.posts()} {v.shows()}")
-    MOVED = ("alert", "Nothing was sent: the server under Backend changed while the question was open. Check the page, then try again.")
+    MOVED = ("alert", "Not sent: the server under Backend changed while the question was open. Check the page, then try again.")
     test("and the page says so, once", v.dialogs[1:] == [MOVED] and v.page.text_content("#broadcastResult") == "",
          f"{v.dialogs} {v.page.text_content('#broadcastResult')}")
     v.page.click("#broadcastTx")
@@ -5547,6 +5547,8 @@ def backend_sections(browser, base):
     test("the same after a send with an unknown outcome: that message stays", ready and "its outcome is unknown" in unknown
          and [t for t, _ in v.dialogs] == ["confirm", "alert"] and v.dialogs[1] == MOVED and v.posts() == [] and v.button("Send now via mempool.space") and v.page.text_content("#broadcastResult") == unknown,
          f"{ready} {unknown[:80]} / {v.page.text_content('#broadcastResult')[:80]}")
+    test("and the dialog does not claim that nothing was sent: the earlier send may have arrived",
+         len(v.dialogs) == 2 and "nothing was sent" not in v.dialogs[1][1].lower(), f"{v.dialogs}")
     v.close()
 
     CORS = {"Access-Control-Allow-Origin": "*"}
@@ -5943,7 +5945,7 @@ def backend_sections(browser, base):
     page.wait_for_timeout(300)
     said = page.evaluate(OPEN)
     test("the Backend goes away while Broadcast asks: nothing is sent, and the page says so",
-         bool(asks) and v.posts() == [] and str(said).startswith("Nothing was sent: the server under Backend changed"), f"{asks} {said} {v.posts()} {v.dialogs}")
+         bool(asks) and v.posts() == [] and str(said).startswith("Not sent: the server under Backend changed"), f"{asks} {said} {v.posts()} {v.dialogs}")
     v.close()
 
     # The late question names the network that a no keeps, even if the dropdown shows another one by then
@@ -6820,7 +6822,7 @@ def dialog_sections(browser, base):
       return document.getElementById('createPsbt').onclick().then(() => {
         window.HEX = window._fn.finalTxHex; document.querySelector('.output-value').value = '70000'; document.getElementById('showFinalTxQr').style.display = ''; return grown; }); }"""
     OTHER = "() => { const k = T.key('p2wpkh'); window._fn.finalTxHex = T.finalHex(T.sign(T.psbt(k), 0, k, 1)); }"
-    for button, act, nothing in (("#broadcastTx", "Send", "Nothing was sent: "), ("#downloadFinalPsbt", "Download", "Nothing was downloaded: "),
+    for button, act, nothing in (("#broadcastTx", "Send", "Not sent: "), ("#downloadFinalPsbt", "Download", "Nothing was downloaded: "),
                                  ("#showFinalTxQr", "Show", "The QR code was not shown: ")):
         for what, change in (("another transaction", OTHER), ("the backend", "() => window._fn.setBackendOverride('testnet', 'http://localhost:9/api')"),
                              ("the network", "() => { %s; }" % (FIELD % ("network", "mainnet"))), (None, "() => {}")):
@@ -6862,6 +6864,9 @@ def dialog_sections(browser, base):
             s = page.evaluate(STATE)
             test(f"{what}, {change}: asks, and until the answer nothing changes or is requested",
                  [s["yes"], s["no"]] == buttons and page.evaluate(COUNT) == ["testnet", 1] and asked == [], f"{s} {asked}")
+            if what == "step circle":
+                test(f"{what}, {change}: the question says that the page is cleared",
+                     s["text"] == "Clear the page and start again? Any unsaved progress will be lost.", f"{s}")
             s = answered(change if change not in (None, "no") else "() => {}", "#dialogNo" if change == "no" else "#dialogYes")
             test(f"{what}, {change}: afterwards", page.evaluate(COUNT) == want
                  and s["text"] == (nothing + CHANGED if change not in (None, "no") else ""), f"{page.evaluate(COUNT)} {s}")

@@ -288,6 +288,9 @@
       margin: 13px 0 0; padding: 8px 0;
     }
     .wipe-label input[type="checkbox"] { width: auto; margin: 0; }
+    /* Always as wide as the longer of its two texts, so that nothing in the row moves when it changes. */
+    .wipe-text { display: inline-block; }
+    .wipe-text::after { content: "Send everything"; display: block; height: 0; overflow: hidden; visibility: hidden; }
     canvas { border-radius: 8px; max-width: 100%; height: auto; }
     pre:empty { display: none; }
     .utxo-source-label { overflow-wrap: anywhere; display: flow-root; }
@@ -389,6 +392,7 @@
       .utxo-fetched .remove, .psbt-list-item .remove { width: 44px; flex: 0 0 44px; }
       .psbt-list-item .psbt-inspect { min-height: 44px; display: inline-flex; align-items: center; padding: 0 0.25rem; }
       .utxo-txid { flex-basis: 7rem; }  /* the ✕ stays on the first line at 360 px */
+      .utxo-fetched-row { justify-content: flex-end; }  /* with 9 and more digits the ✕ wraps: still at the right edge */
       .wipe-label { min-height: 44px; margin-top: 0.5rem; padding: 0; }
       #hdSelectPage + label { line-height: 44px; }
       .hd-addr-row { min-height: 44px; }
@@ -397,7 +401,7 @@
       #feeRateGroup, #tipGroup, #locktimeGroup { margin-top: 0.25rem !important; }  /* the rows are tall enough */
       #feeRateGroup:has(#feeRateBody:not([style*="none"])) + #tipGroup { margin-top: 1rem !important; }  /* not right under Undo */
     }
-    /* Very narrow: amounts of 10 and more digits need the line, so "Send everything" goes under them. */
+    /* Very narrow: amounts of 10 and more digits need the line, so the checkbox goes under them. */
     @media (max-width: 380px) { [data-output] .row > .wipe-label { order: 1; flex: 1 1 100%; margin-top: 0; } }
     /* The whole placeholder stays readable; what is typed keeps its size. */
     @media (max-width: 385px) { #fetchAddress::placeholder { font-size: 3.7vw; } }
@@ -461,7 +465,7 @@
 
   <div class="card" id="cardCreate">
     <h2>1. Build the transaction</h2>
-    <p class="intro" style="color:var(--text-secondary);font-size:0.85rem;">Collect the bitcoin from one or more wallets and send it to one address. <span id="whenSent">Nothing is sent until you press Send in step 2.</span></p>
+    <p class="intro" style="color:var(--text-secondary);font-size:0.85rem;">Collect the bitcoin from one or more wallets and send it to one address. <span id="whenSent">No bitcoin moves until you press Send in step 2.</span></p>
 
     <div>
       <h3>Where is the bitcoin now?</h3>

@@ -35,7 +35,7 @@ Both approaches work through the same **Combine signatures and review** step.
 - **Anti-fee-sniping lock time** (None / Block / Date presets) defaulting to the current block height, matching Bitcoin Core, Electrum, and Sparrow
 - **Key-origin enforcement** -- every input must carry either its WIF or a complete key origin (fingerprint + path + pubkey, supplied automatically by xpub fetches), plus guards that catch the Coldcard Q legacy-scriptSig finalize bug before broadcast
 - **Optional tip** with preset percentages (0.99%, 0.5%, 0.1%) and per-network donation addresses -- included as a PSBT output only when sats > 0
-- **Output percentage labels** showing each output's share of total input, with a **Send everything** option to sweep the remaining balance
+- **Output percentage labels** showing each output's share of total input, with a **Send everything** option (**Send the rest** with several addresses) to sweep the remaining balance
 - **QR code display** of the unsigned PSBT for air-gapped signing, as [BBQr](https://bbqr.org/) (Coldcard Q, the default) or UR (Passport Prime, SeedSigner); large PSBTs become animated multi-part QR sequences
 - **QR code scanning** to upload signed PSBTs from hardware wallets via camera, with multi-part support (BBQr, and UR as shown by SeedSigner and Passport) and progress bar -- combine QR-scanned and file-uploaded PSBTs from different sources
 - **Camera scanning in step 1** -- scan an address, WIF, xpub, BIP21 URI, or paper-wallet sweep URL straight into the field under **Where is the bitcoin now?**

@@ -2691,6 +2691,23 @@
       return allUtxosHaveWif() ? 'Sign and review (nothing is sent yet)' : 'Create transaction to sign';
     }
 
+    // With several addresses the ticked one gets what is left after the others.
+    function severalOutputs() {
+      return document.querySelectorAll('#outputContainer [data-output]').length > 1;
+    }
+    function wipeLabel() {
+      return severalOutputs() ? 'Send the rest' : 'Send everything';
+    }
+
+    // Called whenever an output row is added or removed. Changes text only.
+    function updateWipeLabels() {
+      const text = wipeLabel(), placeholder = severalOutputs() ? '(the rest)' : '(all)';
+      document.querySelectorAll('#outputContainer [data-output]').forEach(row => {
+        row.querySelector('.wipe-text').textContent = text;
+        if (row.querySelector('.output-wipe').checked) row.querySelector('.output-value').placeholder = placeholder;
+      });
+    }
+
     // One Create at a time; while it looks coins up, the button shows how far it is.
     function updateCreateButton() {
       const running = creating && creating.session === pageSession ? creating : null;
@@ -3242,14 +3259,15 @@
       pct.style.cssText = 'text-align:right;color:var(--text-secondary);font-size:0.75rem';
       valWrap.appendChild(pct);
       row.appendChild(valWrap);
-      const wipeLabel = document.createElement('label');
-      wipeLabel.className = 'wipe-label';
+      const wipeBox = document.createElement('label');
+      wipeBox.className = 'wipe-label';
       const wipeChk = document.createElement('input');
       wipeChk.type = 'checkbox';
       wipeChk.className = 'output-wipe';
-      wipeLabel.appendChild(wipeChk);
-      wipeLabel.appendChild(document.createTextNode(' Send everything'));
-      row.appendChild(wipeLabel);
+      const wipeText = document.createElement('span');
+      wipeText.className = 'wipe-text';  // filled by updateWipeLabels()
+      wipeBox.append(wipeChk, wipeText);
+      row.appendChild(wipeBox);
       const removeBtn = document.createElement('button');
       removeBtn.type = 'button';
       removeBtn.className = 'remove';
@@ -3270,8 +3288,9 @@
 
       valInput.addEventListener('input', () => { updateOutputPercentages(); });
       wipeChk.addEventListener('change', () => { handleWipeToggle(div); });
-      removeBtn.addEventListener('click', () => { div.remove(); updateOutputPercentages(); });
+      removeBtn.addEventListener('click', () => { div.remove(); updateWipeLabels(); updateOutputPercentages(); });
 
+      updateWipeLabels();
       updateOutputPercentages();
     }
 
@@ -3740,12 +3759,12 @@
       if (fee - estimate > Math.max(1000, Math.min(estimate / 2, 10000))) {
         questions.push(`The miner fee would be ${n(fee)} sats (${pct(fee)}% of the inputs), ` +
           `but your fee rate needs about ${n(estimate)}.\n\n` +
-          'Anything not assigned to an address goes to the miner. To keep it, tick "Send everything" next to one of your addresses under "Send to".');
+          `Anything not assigned to an address goes to the miner. To keep it, tick "${wipeLabel()}" next to one of your addresses under "Send to".`);
       }
       // Small coins can lose a large share to a rate that is not unusual.
       if (questions.length === 0 && fee * 4 > totalIn) {
         questions.push(`The miner fee would be ${n(fee)} sats (${pct(fee)}% of the inputs)` + (fee > estimate
-          ? `, but your fee rate of ${feeRate} sat/vB needs about ${n(estimate)}. Ticking "Send everything" under "Send to" keeps the rest.`
+          ? `, but your fee rate of ${feeRate} sat/vB needs about ${n(estimate)}. Ticking "${wipeLabel()}" under "Send to" keeps the rest.`
           : ` at a fee rate of ${feeRate} sat/vB.`));
       }
       const tipSats = parseInt(document.getElementById('tipSats').value) || 0;
@@ -3799,7 +3818,7 @@
           }
         });
         valInput.value = '';
-        valInput.placeholder = '(all)';
+        updateWipeLabels();  // its placeholder
         valInput.disabled = true;
       } else {
         valInput.placeholder = 'sats';
@@ -4031,7 +4050,7 @@
     const LEGACY_SCRIPTSIG_HINT =
       'This is the known Coldcard Q auto-finalize bug: when every input is signed it ' +
       'builds the spend as legacy P2PKH, and the network rejects it ("Witness requires ' +
-      'empty scriptSig"). Upload the device\'s -signed.psbt (or the PSBT from USB), not ' +
+      'empty scriptSig"). Add the device\'s -signed.psbt (or the PSBT from USB), not ' +
       'its -final.txn / QR transaction, and let this page finalize. When signing serially, ' +
       'sign with the Coldcard Q FIRST so it never sees a fully-signed PSBT.';
 
@@ -5084,7 +5103,7 @@
       }
       return `Total in: ${sats(totalIn)} sats\nTotal out: ${sats(totalOut)} sats\n` +
         (totalIn < totalOut ? 'Fee: unknown (the outputs exceed the inputs)' : `Fee: ${sats(totalIn - totalOut)} sats`) +
-        (claimed ? '\n(Some input amounts are only what the uploaded PSBT says.)' : '');
+        (claimed ? '\n(Some input amounts are only what the added PSBT says.)' : '');
     }
 
     // totals: extra lines, given when nothing has been signed here yet.
@@ -5737,7 +5756,7 @@
         if (asking) return;
         if (stepNum === 1) {
           const before = pageState('clear'), nothing = 'Nothing was cleared';
-          const question = ['Go back to step 1? Any unsaved progress will be lost.', 'Clear and go back', 'Stay here'];
+          const question = ['Clear the page and start again? Any unsaved progress will be lost.', 'Clear and go back', 'Stay here'];
           if (await askAll([question], before, nothing) && !stopIfChanged(before, nothing)) resetAll();
         } else if (stepNum === 2) {
           setStep(2);
@@ -5998,7 +6017,7 @@
       }
       if (question) {
         // The page must also still send to the same place.
-        const before = pageState(), nothing = 'Nothing was sent';
+        const before = pageState(), nothing = 'Not sent';  // an earlier send may have an unknown outcome
         const agreed = await askAll([[question, 'Send this transaction', 'Go back']], before, nothing) && !stopIfChanged(before, nothing);
         if (!agreed) return updateBroadcastButton();  // another tab may have changed the Backend meanwhile
       }

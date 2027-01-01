@@ -1153,7 +1153,7 @@ def run_tests(page, base_url, cli, server_url):
     # Button should say "Sign and review (nothing is sent yet)"
     btn_text = page.evaluate("() => document.getElementById('createPsbt').textContent")
     test("wif mode: button says 'Sign and review (nothing is sent yet)'",
-         'Sign' in btn_text, f"got '{btn_text}'")
+         btn_text.strip() == 'Sign and review (nothing is sent yet)', f"got '{btn_text}'")
 
     # ========================================================
     section("29. Create, Sign & Finalize via WIF (inline)")

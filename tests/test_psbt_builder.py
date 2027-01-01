@@ -3476,7 +3476,7 @@ def run_tests(page, base_url):
     test("checkFinalTxWitness: flags the P2PKH-style input 0", err is not None and "Input #1 (" in err, str(err)[:80])
     test("checkFinalTxWitness: does not flag the correct input 1", err is not None and "Input #2" not in err)
     test("checkFinalTxWitness: explains the Coldcard Q bug and the fix",
-         err is not None and "Coldcard Q" in err and "-signed.psbt" in err)
+         err is not None and "Coldcard Q" in err and "Add the device's -signed.psbt" in err)
     test("checkFinalTxWitness: unparsable hex is left to the node (null)", page.evaluate("() => window._fn.checkFinalTxWitness('zz')") is None)
 
     # Broadcast is blocked for that tx
@@ -4319,6 +4319,11 @@ def run_tests(page, base_url):
         ("fee more than half over", [ask_fee(8251, "8.25", 5500)], [91749], dict(tip=0, rate=50, to=[("wpkh", 91749)])),
         ("fee 10,000 over", [], [935000], dict(coins=[M], tip=0, rate=500, net="testnet", to=[("wpkh", 935000)])),
         ("fee 10,001 over", [ask_fee(65001, "6.50", 55000)], [934999], dict(coins=[M], tip=0, rate=500, net="testnet", to=[("wpkh", 934999)])),
+        # With two addresses the questions name the box by its other label
+        ("two addresses, half the coin is not assigned", [ask_fee(49010, "49.01", 344).replace("Send everything", "Send the rest")], None,
+         dict(to=[("wpkh", 30000), ("wpkh", 20000)], decline=0)),
+        ("two addresses, fee above 25%", [ask_share_wipe(14101, "32.05", 100, 14100).replace("Send everything", "Send the rest")], [20000, 9899],
+         dict(coins=[44000], tip=0, rate=100, to=[("wpkh", 20000), ("wpkh", 9899)])),
         # Taproot inputs are 58 vB, not 68: Wipe pays no more than the rate, and the
         # 10,000 sats that may stay unassigned count from that lower fee
         ("20 Taproot coins, Wipe", [], [334390, 3960], dict(coins=[20000] * 20, kind="tr", rate=50)),
@@ -4835,6 +4840,72 @@ def run_tests(page, base_url):
           const seen = [v.scrollWidth <= v.clientWidth, x.left >= r.right && x.top < r.bottom && x.bottom > r.top];
           [v.value, v.disabled] = was; return seen; }""")
         test(f"{width}px: an amount of 12 digits is not cut, and the remove button is beside it", fits == [True, True], f"{fits}")
+
+    # Coins: [x and y of the text, the amount and the remove button, and the button's distance from the right edge]
+    ui.evaluate("""(a) => [150000, 123456789].forEach((sats, i) =>
+      window._fn.addFetchedInput('ab'.repeat(32), i, sats, '0014' + '11'.repeat(20), a, null))""", ui_addr)
+    COINS = """(old) => { const s = document.head.appendChild(document.createElement('style'));
+      if (old) s.textContent = '.utxo-fetched-row { justify-content: normal !important; }';
+      const seen = [...document.querySelectorAll('.utxo-fetched-row')].map(row => { const r = row.getBoundingClientRect();
+        const parts = [...row.children].map(e => e.getBoundingClientRect());
+        return { at: parts.map(p => [p.left, p.top, p.width]), gap: Math.round(r.right - parts[2].right), wraps: parts[2].top >= parts[1].bottom }; });
+      s.remove(); return seen; }"""
+    for width in (360, 390):
+        ui.set_viewport_size({"width": width, "height": 844})
+        (small, large), (old_small, old_large) = ui.evaluate(COINS, False), ui.evaluate(COINS, True)
+        test(f"{width}px: the remove button of a coin is at the right edge, with 6 and with 9 digits",
+             [small["gap"], large["gap"]] == [0, 0], f"{small} {large}")
+        test(f"{width}px: a coin of 6 digits looks as before, on one line", small == old_small and not small["wraps"], f"{small} {old_small}")
+        if width == 360:
+            test("360px: control: the button of the 9 digits wraps, and without the rule it is at the left",
+                 large["wraps"] and old_large["gap"] > 100, f"{large} {old_large}")
+    for _ in range(2):
+        ui.click("[data-utxo] .remove")
+
+    # The label of the Wipe box: one address, or several. Also [placeholder of the ticked row, ticked rows, amounts]
+    LABELS = """() => { const rows = [...document.querySelectorAll('#outputContainer [data-output]')];
+      const on = rows.filter(r => r.querySelector('.output-wipe').checked);
+      return [rows.map(r => r.querySelector('.wipe-label').textContent), on.map(r => r.querySelector('.output-value').placeholder), on.map(r => rows.indexOf(r))]; }"""
+    # Where the first row's parts are, and how far under the last row the button for another one is
+    PLACES = """(old) => { const s = document.head.appendChild(document.createElement('style'));
+      if (old) s.textContent = '.wipe-text::after { content: none !important; }';
+      const box = e => { const r = e.getBoundingClientRect(); return [r.left, r.top + scrollY, r.width, r.height].map(n => Math.round(n * 10) / 10); };
+      const rows = [...document.querySelectorAll('#outputContainer [data-output]')];
+      const seen = { first: ['.output-address', '.output-value', '.output-wipe', '.remove'].map(q => box(rows[0].querySelector(q))),
+        under: Math.round(document.getElementById('addOutputButton').getBoundingClientRect().top - rows.at(-1).getBoundingClientRect().bottom) };
+      s.remove(); return seen; }"""
+    ONE, TWO = [["Send everything"], ["(all)"], [0]], [["Send the rest"] * 2, ["(the rest)"], [0]]
+    for width in (360, 390, 820, 1280):
+        ui.set_viewport_size({"width": width, "height": 844})
+        ui.wait_for_timeout(50)
+        one, at_one, narrow_one = ui.evaluate(LABELS), ui.evaluate(PLACES, False), ui.evaluate(PLACES, True)
+        ui.click("#addOutputButton")
+        two, at_two, narrow_two = ui.evaluate(LABELS), ui.evaluate(PLACES, False), ui.evaluate(PLACES, True)
+        wide = ui.evaluate(sideways)
+        ui.click("[data-output]:last-child .remove")
+        back, at_back = ui.evaluate(LABELS), ui.evaluate(PLACES, False)
+        test(f"{width}px: one address: Send everything; two: both say Send the rest; one again: back", [one, two, back] == [ONE, TWO, ONE], f"{one} {two} {back}")
+        test(f"{width}px: nothing in the first row moves when its label changes", at_one == at_two == at_back and not wide, f"{at_one} {at_two} {at_back}")
+        if width >= 820:
+            test(f"{width}px: control: without the reserved width the row moves", narrow_one["first"] != narrow_two["first"], f"{narrow_one} {narrow_two}")
+    fits = ui.evaluate("""() => { const i = document.querySelector('.output-value'), s = getComputedStyle(i);
+      const c = document.createElement('canvas').getContext('2d'); c.font = getComputedStyle(i, '::placeholder').fontSize + ' ' + s.fontFamily;
+      return [i.offsetWidth, c.measureText('(the rest)').width, i.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight)]; }""")
+    test("the placeholder for the rest fits the 110 px box", fits[0] == 110 and fits[1] <= fits[2], f"{fits}")
+    # Ticking the second row, and removing the ticked or the first row
+    ui.click("#addOutputButton")
+    ui.click("[data-output]:last-child .output-wipe")
+    second = ui.evaluate(LABELS)
+    ui.click("[data-output]:first-child .remove")
+    test("the second row ticked, then the first removed: the label follows, the tick stays",
+         [second, ui.evaluate(LABELS)] == [[["Send the rest"] * 2, ["(the rest)"], [1]], ONE], f"{second} {ui.evaluate(LABELS)}")
+    ui.click("#addOutputButton")
+    before = ui.evaluate(LABELS)
+    on_dialog(ui, lambda d: d.accept())
+    ui.click('#stepIndicator .step[data-step="1"]')
+    ui.wait_for_function("() => document.querySelectorAll('#outputContainer [data-output]').length === 1", timeout=5000)
+    test("a reset with two addresses: one row that says Send everything", [before, ui.evaluate(LABELS)] == [TWO, ONE], f"{before} {ui.evaluate(LABELS)}")
+    ui.fill(".output-address", ui_tr)
     ui.set_viewport_size({"width": 390, "height": 844})
 
     ui.click("#addInputButton")
@@ -5329,6 +5400,8 @@ def run_tests(page, base_url):
     with open(os.path.join(_PROJECT_ROOT, "app.js"), encoding="utf-8") as f:
         code = re.sub(r"/\*.*?\*/|<!--.*?-->|(?:^|(?<=\s))//(?=\s).*?$", "", f.read(), flags=re.S | re.M)
     test("index.html names nothing by its old name", "Create transaction to sign" in shell and old_names_in(shell) == [], f"{old_names_in(shell)}")
+    test("the introduction says when bitcoin moves, not that nothing is sent: looking up coins sends addresses",
+         page.text_content("#whenSent") == "No bitcoin moves until you press Send in step 2.", page.text_content("#whenSent"))
     test("app.js names nothing by its old name outside comments",
          "Combine signatures and review" in code and "no network access to send with" in code and old_names_in(code) == [], f"{old_names_in(code)}")
     test("control: the scan finds every old name", all(n in old_names_in(f"'{n} ▸'") for n in old_names)
