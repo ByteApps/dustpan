@@ -2,7 +2,7 @@
 
 ## Running Tests
 
-**Everything runs without the owner's Mac.** Every pull request runs 16 of the 19 suites; `testnet4.yml` runs the three
+**Everything runs without the owner's Mac.** Every pull request runs 17 of the 20 suites; `testnet4.yml` runs the three
 that send real testnet4 transactions (started by hand and by `release.yml`, never on a pull request). A fresh
 Linux machine or Claude cloud session is set up by `ci/cloud-setup.sh --simulator`.
 

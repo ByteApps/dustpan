@@ -16,7 +16,7 @@ approval click would protect nothing: the protections are `main` only, the visib
 4. Ask the owner before publishing. Afterwards run the same command again: it must say PUBLISHED, and now compares the tag too.
 
 - **Release code is key code**: everything under `.github/workflows/` (any workflow on `main` can ask for the key), `ci/release.py`,
-  `ci/sign-release.sh`, `ci/release-key.asc`, `tools/build-offline.py`, their test, and how `VERSION` is used. The `key-crypto` pair writes and reviews it, and a session merges a change to it
+  `ci/sign-release.sh`, `ci/release-key.asc`, `tools/build-offline.py`, the review gate (`ci/review*`, `ci/*claude-code*`), their tests, and how `VERSION` is used. The `key-crypto` pair writes and reviews it, and a session merges a change to it
   only with the owner's yes to that very change.
 - **Never** edit environments, secrets or rulesets, and never print or copy the signing secret.
 - **The signature names version and commit** (notation `release@byteapps.com=v1.6.1 <commit>`), so an older signed file is refused
@@ -25,3 +25,45 @@ approval click would protect nothing: the protections are `main` only, the visib
   Renewing takes both: the new public key in `ci/release-key.asc`, and the secret with the new date, which only the owner replaces.
 - **Only the signing step is given the key**, and passes it to stdin of `ci/sign-release.sh`. The file's SHA-256 comes from the build job's output,
   because any job of the run could replace the artifact.
+
+## Review gate
+
+`.github/workflows/review.yml` is the check "Claude review". On every push to a pull request a fresh Claude reads the change against `CLAUDE.md`
+and `docs/`. It is green only after a complete, well-formed answer without a must-fix finding. Red is also: no token, an API error, a usage
+limit, a timeout, an unreadable answer, a draft, a fork, and an author or a pusher who is not in `ALLOWED` in `ci/review.py`.
+The findings are in the log and the summary of the run; it posts no comments. It is one reviewer more: the `key-crypto-reviewer` and the
+`design-reviewer` are still needed where `CLAUDE.md` asks for them.
+
+- **Everything that judges comes from `main`** (`pull_request_target`): workflow, `ci/review.py`, `ci/review-brief.md`, rules. So a change to
+  the gate is judged by the old gate, and works only after its merge.
+- **The pull request is data.** `ci/review.py collect` writes its files down under other names where a tool could take them for settings, links as
+  plain text. Never check it out, run or install it in that workflow: a secret is near.
+- **Only the last step is given the token.** `--restricted` confines Claude's reading tools to the workspace;
+  without it and the two settings against file mentions, "@/some/file" in a diff is opened. `exec` in `review.yml` leaves no shell with the
+  token, and `ci/review.py` closes its own process, so that no other can read its environment or memory in `/proc`. Claude gets the token through a
+  pipe: it is in the memory of its process, not in its environment. And the output is searched for the token before it is shown.
+  GitHub's own `Runner.Worker` runs as the same user and keeps the job's secrets in its memory, which we cannot close: there only
+  `--restricted` and the program's refusal to read `/proc` stand before it.
+- **No `if` on the job and no skipping**: GitHub counts a skipped check as passed. There is no run for a new title or a new base branch: a pull
+  request that is moved to `main` has no check, and stays blocked until the next push.
+- **Another workflow can have a job of the same name**, in a pull request too. Look at every change under `.github/workflows/` before a merge.
+- **Always red, without an exception in the code**: a diff above the limit (an update of `vendor/` can be), a file that is neither text nor a picture,
+  a submodule that is added or removed, and a repair of a broken gate. **Only the owner may bypass the check, and only for exactly these
+  cases. A session never does**, also when it could.
+- **A new version of Claude Code**: change `VER` in `ci/get-claude-code.sh` and the file `ci/claude-code-<version>-linux-x64.sha256` together. Make the pin
+  from a file whose SHA-512 is npm's `dist.integrity` (done for 2.1.358). Read its `--help` for the flags in `command()`. The suite `review-gate`
+  must be green with the real program (`REVIEW_GATE_CLAUDE`, on GitHub always): it tries to read outside the workspace.
+  If npm no longer serves the pinned file, `ci.yml` is red and a release stops before signing: a new version is the remedy.
+- **The token** is the secret `CLAUDE_CODE_OAUTH_TOKEN` of the environment `review`, which only `main` can use, so that a workflow in a pull request
+  cannot ask for it. Only the owner makes and replaces it, with `claude setup-token`.
+
+**Not yet measured on GitHub**, replace this list by what the first runs show:
+
+1. whether the environment's rule "only `main`" lets a `pull_request_target` run in, and keeps a pull request's own workflow out;
+2. whether the check attaches to the head commit of the pull request, and can be required;
+3. which author and sender ids the pull requests and pushes of cloud sessions have;
+4. whether the npm address and the layout of the package work on GitHub's runner (`ci.yml` tries it on every pull request);
+5. whether a real answer has the result fields that `ci/review.py` checks. They were seen with the real program and a fake API only;
+6. whether the runner refuses to let another process of the same user read the memory of `Runner.Worker`.
+
+The check becomes required only after one green and one red run with the real token.

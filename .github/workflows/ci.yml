@@ -82,8 +82,13 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install embit and PyYAML
         run: pip install embit==0.8.0 PyYAML==6.0.3
-      - name: Server + sign-cli + release-sign via run_all (traceback/zero-tests fail)
-        run: python3 tests/run_all.py --only server,sign-cli,release-sign --require
+      # Without any token: the suite review-gate lets it talk to a fake API on this machine.
+      - name: Download Claude Code (sha256 pinned in-repo)
+        run: ci/get-claude-code.sh "$RUNNER_TEMP/claude-code"
+      - name: Server + sign-cli + release-sign + review-gate via run_all (traceback/zero-tests fail)
+        env:
+          REVIEW_GATE_CLAUDE: ${{ runner.temp }}/claude-code/package/claude
+        run: python3 tests/run_all.py --only server,sign-cli,release-sign,review-gate --require
 
   playwright:
     name: Playwright (${{ matrix.suites }})
