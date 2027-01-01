@@ -1392,6 +1392,23 @@ def run_tests(page, base_url):
     }""")
     test("QR sizes 1 to 20 were made, at 4 levels and in 2 modes", sizes["made"] == list(range(1, 21)) * 8, f"{sizes['made'][:25]}")
     test("a reader gets every one of them right", sizes["unread"] == [], f"{sizes['unread']}")
+    # Readers correct small mistakes, so the fixed modules are checked one by one. The format
+    # information (level and mask) is there twice, beside the always dark module (n-8, 8).
+    fixed = page.evaluate("""() => ['EC_L', 'EC_M', 'EC_Q', 'EC_H'].flatMap(level => [5, 60, 150, 300, 500].map(length => {
+        const m = QRGenerator.generateQR('DUSTPAN'.repeat(99).slice(0, length), QRGenerator[level]), n = m.length;
+        const down = k => Array.from({ length: k }, (_, i) => i);
+        const first = [0, 1, 2, 3, 4, 5, 7, 8].map(c => m[8][c]).concat([7, 5, 4, 3, 2, 1, 0].map(r => m[r][8]));
+        const second = down(7).map(i => m[n - 1 - i][8]).concat(down(8).map(i => m[8][n - 8 + i]));
+        return [n, m[n - 8][8], String(first) === String(second)];
+    }))""")
+    test("QR: the dark module is dark and both copies of the format information agree",
+         len({n for n, _, _ in fixed}) > 8 and all(dark and same for _, dark, same in fixed), f"{fixed}")
+    kept = page.evaluate("""() => ['aB3xYz', 'abc', 'ABC'].map(text => {
+        const canvas = document.createElement('canvas');
+        window._fn.renderQrToCanvas(QRGenerator.generateQR(text, QRGenerator.EC_L), canvas, 200);
+        return window.__vendor.jsQR(canvas.getContext('2d').getImageData(0, 0, 200, 200).data, 200, 200)?.data;
+    })""")
+    test("QR: the text is never changed (a private key in capitals is another text)", kept == ["aB3xYz", "abc", "ABC"], f"{kept}")
 
     section("27. hidePsbtResult")
     # ========================================================

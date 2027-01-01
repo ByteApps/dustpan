@@ -164,7 +164,8 @@ function _chooseVersion(dataLen, mode, ecLevel) {
     throw new Error('Data too long for QR code (max version 20)');
 }
 
-function _encodeData(text, mode, version, ecLevel) {
+/** data: the UTF-8 bytes in byte mode, the text itself in alphanumeric mode. */
+function _encodeData(data, mode, version, ecLevel) {
     const bits = [];
 
     function addBits(val, length) {
@@ -180,21 +181,19 @@ function _encodeData(text, mode, version, ecLevel) {
     const ccBitsMap = version <= 9
         ? { [MODE_NUMERIC]: 10, [MODE_ALPHANUMERIC]: 9, [MODE_BYTE]: 8 }
         : { [MODE_NUMERIC]: 12, [MODE_ALPHANUMERIC]: 11, [MODE_BYTE]: 16 };
-    addBits(text.length, ccBitsMap[mode]);
+    addBits(data.length, ccBitsMap[mode]);
 
     // Data encoding
     if (mode === MODE_BYTE) {
-        const encoded = new TextEncoder().encode(text);
-        for (const ch of encoded) addBits(ch, 8);
+        for (const byte of data) addBits(byte, 8);
     } else if (mode === MODE_ALPHANUMERIC) {
-        const textUpper = text.toUpperCase();
-        for (let i = 0; i < textUpper.length - 1; i += 2) {
-            const val = ALPHANUMERIC_CHARS.indexOf(textUpper[i]) * 45 +
-                        ALPHANUMERIC_CHARS.indexOf(textUpper[i + 1]);
+        for (let i = 0; i < data.length - 1; i += 2) {
+            const val = ALPHANUMERIC_CHARS.indexOf(data[i]) * 45 +
+                        ALPHANUMERIC_CHARS.indexOf(data[i + 1]);
             addBits(val, 11);
         }
-        if (textUpper.length % 2) {
-            addBits(ALPHANUMERIC_CHARS.indexOf(textUpper[textUpper.length - 1]), 6);
+        if (data.length % 2) {
+            addBits(ALPHANUMERIC_CHARS.indexOf(data[data.length - 1]), 6);
         }
     }
 
@@ -430,12 +429,13 @@ function _addFormatInfo(matrix, size, ecLevel, maskId) {
         matrix[positionsV[i]][8] = !!((formatBits >> (6 - i)) & 1);
     }
 
-    // Second copy around top-right and bottom-left finders
-    for (let i = 0; i < 8; i++) {
+    // Second copy: bits 14..8 up column 8 from the bottom, bits 7..0 along row 8
+    // to the right edge. The module between them, (size - 8, 8), is always dark.
+    for (let i = 0; i < 7; i++) {
         matrix[size - 1 - i][8] = !!((formatBits >> (14 - i)) & 1);
     }
-    for (let i = 0; i < 7; i++) {
-        matrix[8][size - 7 + i] = !!((formatBits >> (6 - i)) & 1);
+    for (let i = 0; i < 8; i++) {
+        matrix[8][size - 8 + i] = !!((formatBits >> (7 - i)) & 1);
     }
 }
 
@@ -516,23 +516,23 @@ function _scoreMask(matrix, size) {
 /**
  * Generate a QR code matrix for the given text.
  * Returns a 2D array of booleans (true = dark module).
+ *
+ * The text is encoded exactly as given, never in capitals: a WIF key in
+ * capitals is a different, useless text. Pass a bech32 address in capitals
+ * to get the smaller alphanumeric code.
  */
 function generateQR(text, ecLevel) {
     if (ecLevel === undefined) ecLevel = EC_M;
 
     // Determine encoding mode
-    const textUpper = text.toUpperCase();
-    let mode, encodeText;
-    if ([...textUpper].every(c => ALPHANUMERIC_CHARS.includes(c))) {
-        mode = MODE_ALPHANUMERIC;
-        encodeText = textUpper;
-    } else {
-        mode = MODE_BYTE;
-        encodeText = text;
-    }
+    const mode = [...text].every(c => ALPHANUMERIC_CHARS.includes(c))
+        ? MODE_ALPHANUMERIC
+        : MODE_BYTE;
 
-    const version = _chooseVersion(encodeText.length, mode, ecLevel);
-    const dataCodewords = _encodeData(encodeText, mode, version, ecLevel);
+    // In byte mode every length counts UTF-8 bytes, not characters.
+    const data = mode === MODE_BYTE ? new TextEncoder().encode(text) : text;
+    const version = _chooseVersion(data.length, mode, ecLevel);
+    const dataCodewords = _encodeData(data, mode, version, ecLevel);
     const finalCodewords = _addEcCodewords(dataCodewords, version, ecLevel);
 
     const { matrix, reserved, size } = _createMatrix(version);
