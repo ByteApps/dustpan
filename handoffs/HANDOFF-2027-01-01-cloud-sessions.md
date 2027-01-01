@@ -4,15 +4,15 @@ Until now the work ran in one long session on the owner's Mac. From here on it r
 repository. `CLAUDE.md` has the architecture and the working rules; this file has the state, the owner's decisions and
 what is not proven yet.
 
-**Most important:** `main` is the live site, and people sign real money with it. Nothing is half done: no open pull request,
-no open issue, v1.6.0 is released.
+**Most important:** `main` is the live site, and people sign real money with it. One pull request is open (#43, tests in the
+cloud), no issue, and v1.6.0 is released.
 
 ## State
 
 | | |
 |---|---|
-| `main` | `6bc3343` (#40) before this file; CI green, and the live `qr_generator.js` was compared with it |
-| Latest release | v1.6.0, 2026-12-31. #40 came after it and needs no release of its own |
+| `main` | `288e22c` (#42) before this file; CI was green on the pull request, and the live pages were compared with it |
+| Latest release | v1.6.0. #40 and #42 came after it and need no release of their own |
 | `testnet4.yml` on `main` | last run 2027-01-01 00:24 UTC, before #40: green |
 
 ## Shipped lately
@@ -26,6 +26,7 @@ no open issue, v1.6.0 is released.
 | #37, #39 | UR codes: scanning, and the "BBQr / UR" switch |
 | #38 | Wrong tables in `qr_generator.js`: QR sizes 10 and 11 could not be read |
 | #40 | One misplaced QR module; the generator never changes the text |
+| #42 | Releases are built, tested, signed and drafted on GitHub after a merge that changes `VERSION` |
 
 Older versions: the offline files of v1.1.0 and v1.2.0 can lose money (dropped outputs); v1.3.0 pays less than the chosen
 fee rate on legacy coins.
@@ -36,7 +37,9 @@ fee rate on legacy coins.
 - **Passport Prime, not SeedSigner or Coldcard's EDGE firmware**, signs Taproot in the tests.
 - Refuse what is dangerous rather than warn about it, leave out features that are rarely needed, and automate what repeats.
 - Every fix is tested with the suites it affects before it goes into a pull request.
-- A merge is a deployment: ask before merging, unless the owner has already said yes to that change.
+- **Sessions may push, open, review and merge pull requests** for work the owner asked for, after the review and green checks.
+  Release code and everything under `.github/workflows/` need the owner's yes to that very change; so does publishing.
+- **GitHub signs releases**, only on `main`, with a key of its own. Not on the owner's computer, and no key in a Claude environment.
 
 ## What was learned
 
@@ -54,7 +57,12 @@ fee rate on legacy coins.
 
 1. **Real devices, blocked on the owner.** Never tried: a phone's camera, a Coldcard Q by QR code, SeedSigner, a real Passport
    Prime. The tests use simulators or the maker's signing code. Next step: one small testnet4 sweep with each.
-2. **Two things not proven in the cloud** (see the first-session check below).
+2. **#43**: a full run in a fresh cloud session had three failures that GitHub's CI does not show: a layout limit in
+   `security-large` (every time, 52.8 px where 50 are allowed), and timing in `unit` and `security-clicks` (both pass alone).
+   Next step: finish and merge #43, then one full green run in the cloud.
+3. **The release workflow has never signed on GitHub.** Its first run stopped as intended, because v1.6.0 exists. With the next
+   version watch first whether the testnet4 wallet reaches the called `testnet4.yml`; if not, it fails before signing.
+4. **Keys expire:** the release key on 2028-01-01, the owner's key of the releases up to v1.6.0 on 2027-09-29.
 
 ## Setup
 
@@ -71,10 +79,10 @@ python3 tests/run_all.py --list         # only the three testnet4 suites may say
 python3 tests/run_all.py > /tmp/run.log 2>&1; echo "exit $?"; tail -30 /tmp/run.log
 ```
 
-Proven in a cloud session that was resumed on 2027-01-01: the start hook runs by itself, sets `COLDCARD_FIRMWARE` and finishes;
-commits are signed with the session's own SSH key and GitHub shows them as verified (`%G?` prints `N` there, because the machine
-has no list of trusted signers); `gh api` reads the checks. Not seen yet: (a) the setup in a brand-new session from today's
-`main`, which also builds Prime's signer, (b) a pull request opened from the cloud. A cloud session asks the owner before it pushes.
+Proven in a brand-new cloud session on 2027-01-01: the setup runs by itself and builds everything, Prime's signer included; a commit
+pushed from there is shown as verified on GitHub; a pull request can be opened and closed (#41). The full run took 15 min 39 s:
+17 suites passed, 3 failed (see "Open"), the 3 testnet4 suites were skipped for want of a key. `git log`'s `%G?` prints `N` there,
+because the machine has no list of trusted signers.
 
 **What differs from the Mac**
 
@@ -83,11 +91,11 @@ has no list of trusted signers); `gh api` reads the checks. Not seen yet: (a) th
 - The `wt` command and the owner's personal skills are not there. Use a normal branch.
 - The three testnet4 suites: `gh workflow run testnet4.yml --ref main`, or start it on the Actions page. Their key is in
   GitHub's `testnet4` environment and holds testnet coins only. Never print it.
-- **Releases are signed on the owner's computer.** A cloud session prepares everything up to the signature and then asks.
+- **Releases**: see "Releases" in `CLAUDE.md`. The same from everywhere, no key needed in the session.
 
 ## Elsewhere
 
-The gift wallet is getting the same cloud setup, and after that a cleanup of its Python code, both in that repository.
+The gift wallet has the same cloud setup, agents and rules. Its second version in Python was removed on 2027-01-01.
 
 ## Left behind
 
