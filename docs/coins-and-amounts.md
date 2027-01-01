@@ -1,10 +1,10 @@
 # Coins, outputs, fees, tip, lock time, size limits
 
 ## Fetched UTXO Cards
-`fetchUtxos()` uses `addFetchedInput()` to create compact read-only cards with hidden `<input>` elements (txid, vout, value, scriptPubKey) that preserve PSBT creation compatibility. The full address is shown in the source label. The fetch input is cleared after fetching. No empty input row is shown on page load — users click "+ Add Input (manual entry)" for manual UTXO entry.
+`fetchUtxos()` uses `addFetchedInput()` to create compact read-only cards with hidden `<input>` elements (txid, vout, value, scriptPubKey) that preserve PSBT creation compatibility. The full address is shown in the source label. The fetch input is cleared after fetching. No empty input row is shown on page load — users click "+ Add a coin by hand" for manual UTXO entry.
 
 ## Default Rows on Page Load
-One default empty output row is shown on page load. No default input rows — users click "+ Add Input (manual entry)" or use "Fetch & Add UTXOs".
+One default empty output row is shown on page load. No default input rows — users click "+ Add a coin by hand" or use "Find coins".
 
 ## UTXO Container Selectors
 `fetchUtxos()` adds `.utxo-source-label` divs to `#utxoContainer` alongside `[data-utxo]` rows. Always use `querySelectorAll('#utxoContainer [data-utxo]')` (not `.children`) to iterate inputs. Same for outputs: use `querySelectorAll('#outputContainer [data-output]')`.
@@ -12,7 +12,7 @@ One default empty output row is shown on page load. No default input rows — us
 `removeOrphanedSourceLabels()` cleans up source labels when UTXOs are removed. Called from both `addInput()` and `addFetchedInput()` remove handlers. When all UTXOs under a label are removed, the label is removed. When some remain, the label's total BTC and UTXO count are recalculated.
 
 ## Output Percentage Labels & Wipe
-Each output row has a value (sats) field, a small read-only percentage label below it, and a Wipe checkbox.
+Each output row has a value (sats) field, a small read-only percentage label below it, and a "Send everything" checkbox (called "Wipe" in the code and here).
 - **Percentage label**: `updateOutputPercentages()` displays `sats / totalInput * 100` as a small `<small>` label below the sats input. Purely informational — not editable.
 - **Wipe output**: Only one output can have Wipe checked. The wipe row's value is auto-calculated as `available - sumOfOtherOutputs`. Its value field is disabled.
 - **Transaction size**: `estimateVsize()` is the only size estimate: Wipe, the fee line, the relay limit and Create's questions all use it (`coinVsizes()` gives the size per coin). Inputs by script type (`SCRIPT_SIZES`; 68 while the script is empty), outputs by script length (31 while the address is empty or invalid; `outputVsize()` remembers each valid address, decoding is slow, and never other text, which could be a key), with the longest signatures, so Wipe never pays less than the chosen rate. A P2PKH row whose WIF is for an uncompressed key counts 32 vB more.
@@ -82,7 +82,7 @@ Each output row has a value (sats) field, a small read-only percentage label bel
   Legacy and nested coins each carry their whole previous transaction.
 
 ## Tip Section
-Collapsible section below Fee Rate with preset buttons and per-network donation addresses.
+Collapsible section below Network fee with preset buttons and per-network donation addresses.
 
 - **Toggle**: Chevron + summary (e.g., "100 sats | 0.1%") when collapsed. Defaults to collapsed with 0.99% preset active.
 - **Presets**: `0.99%`, `0.5%`, `0.1%`, `No Tip` — clicking recalculates tip sats from total input. Active preset highlighted orange. Custom sats entry deselects all presets. A preset that works out below 294 sats (dust, so nodes would not relay the transaction) becomes no tip.

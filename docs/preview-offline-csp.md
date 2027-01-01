@@ -4,11 +4,11 @@
 `psbt-decoder/` is a **git submodule** of [ByteApps/psbt-decoder](https://github.com/ByteApps/psbt-decoder),
 pinned to a reviewed commit (run `git submodule update --init` after cloning; bump the pin
 deliberately with `git -C psbt-decoder checkout <sha>` + commit). It renders the verdict, stats
-and money-flow diagram for the transaction in a **Transaction Preview** block on both cards:
-`#psbtPreview` (Create, after "Create PSBT"; below the buttons, because it grows when loaded) and `#finalTxPreview` (Broadcast, after finalize).
+and money-flow diagram for the transaction in a **Review what will be sent** block on both cards:
+`#psbtPreview` (Create, after "Create transaction to sign"; below the buttons, because it grows when loaded) and `#finalTxPreview` (Broadcast, after finalize).
 
 - `renderTxPreview(containerId, hex)` builds the block: heading toggle, `N inputs → M outputs
-  [· finalized]` summary (`txPreviewInfo()`), a **Full details in PSBT Decoder ↗** link
+  [· finalized]` summary (`txPreviewInfo()`), a **All technical details ↗** link
   (`target=_blank`, `rel=noopener noreferrer`), and the iframe. Open by default up to
   `PREVIEW_OPEN_MAX_INPUTS` (10) inputs, collapsed beyond that.
 - `renderFinalPreview()` prefers `finalPsbt.toHex()` over `finalTxHex`: the finalized PSBT still
@@ -57,11 +57,11 @@ assets. Guard-by-guard:
   online page (asked about instead for a software signer, see "Previous Transactions"); nested SegWit with a
   known key goes through.
 - **Fetch UI hidden.** `#utxoFetchGroup` (the address/xpub/WIF input, its 📷 scanner, and the
-  "Fetch Unspent" button) is hidden; `#offlineFetchHint` explains manual entry (`+ Add Input`) or
+  "Find coins" button) is hidden; `#offlineFetchHint` explains manual entry (`+ Add a coin by hand`) or
   building the PSBT elsewhere. Manual add, WIF entry, and PSBT upload/scan/combine/sign are
   untouched — none of them ever needed a network.
 - **Broadcast hand-off, not a POST.** `updateBroadcastLabel()` and the `#broadcastTx` click handler
-  both short-circuit offline: the button reads "Copy / download & broadcast from an online device"
+  both short-circuit offline: the button reads "Copy / download & send from an online device"
   and writes guidance into `#broadcastResult` instead of POSTing to mempool.space. A new
   `#showFinalTxQr` button (hidden online) renders the finalized raw tx as a QR using the same
   BBQr/`qr_generator.js` pipeline as the unsigned-PSBT QR, with BBQr file type `'T'` (vs `'P'` for
@@ -76,7 +76,7 @@ assets. Guard-by-guard:
   iframe's `load` event drives it the same way a person pasting into `#input` and clicking Decode
   would — the decoder's own documented entry path, not a patch of its rendering logic. The height
   postMessage listener is unchanged. Sandbox drops to `allow-scripts` only (no `allow-popups`
-  either — nothing to pop up to offline). The "Full details in PSBT Decoder ↗" link and each PSBT
+  either — nothing to pop up to offline). The "All technical details ↗" link and each PSBT
   list item's "inspect ↗" link (both would 404 — there's no standalone `psbt-decoder/` page in one
   file) are hidden offline; the embedded preview covers inspection instead.
 - **OFFLINE badge** (`#offlineBadge`, hidden online) next to the `<h1>`.

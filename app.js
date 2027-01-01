@@ -258,7 +258,7 @@
         },
       };
     }
-    const LOOKUP_CANCELLED = 'Fetch cancelled: the page was reset or the network changed while it was running. Nothing was added.';
+    const LOOKUP_CANCELLED = 'Search cancelled: the page was reset or the network changed while it was running. Nothing was added.';
 
     // PSBT accumulator for combining file-uploaded and QR-scanned PSBTs
     const psbtAccumulator = [];  // Array of { label: string, source: 'file'|'qr', data: Uint8Array }
@@ -325,8 +325,8 @@
       done.textContent = !isTx ? '' : broadcastConfirmed()
         ? 'Sent to the network. The transaction ID is below.'
         : finalPsbt
-        ? 'Combined and finalized. Review below, then broadcast.'
-        : 'Signed transaction scanned. Review below, then broadcast.';
+        ? 'Signatures combined. Review below, then send.'
+        : 'Signed transaction scanned. Review below, then send.';
       done.style.display = isTx ? 'block' : 'none';
       const toggle = document.getElementById('combinedRaw');
       toggle.style.display = isTx ? 'block' : 'none';
@@ -406,6 +406,8 @@
         if (window.__OFFLINE_BUILD__) inspect.style.display = 'none';
         const removeBtn = document.createElement('button');
         removeBtn.className = 'remove';
+        removeBtn.title = 'Remove this file';
+        removeBtn.setAttribute('aria-label', removeBtn.title);
         removeBtn.textContent = '\u00d7';
         removeBtn.onclick = () => removePsbtFromList(idx);
         row.append(sourceSpan, labelSpan, sizeSpan, inspect, removeBtn);
@@ -468,7 +470,7 @@
       video.srcObject = null;
       document.getElementById('qrScannerArea').style.display = 'none';
       blankCanvas('qrScanCanvas');
-      document.getElementById('scanQrBtn').textContent = '\u{1F4F7} Scan QR Code';
+      document.getElementById('scanQrBtn').textContent = '\u{1F4F7} Scan QR code';
     }
 
     function scanFrame() {
@@ -643,7 +645,7 @@
         progress.textContent = `This QR code is ${name}, not a signed PSBT. Show the signed transaction on the device.`;
       } else if (result.state === 'refused') {
         if (result.reason === 'too-large') {
-          progress.textContent = 'This UR code is too large to scan. Upload the signed PSBT file instead.';
+          progress.textContent = 'This UR code is too large to scan. Add the signed file instead.';
         } else if (result.reason === 'damaged') {
           bar.style.width = '0%';
           progress.textContent = 'The scanned parts do not fit together. Starting again...';
@@ -817,12 +819,12 @@
     const NO_SERVER_ANSWER = "This page's own server did not answer, so nothing was looked up. " +
       'Click again, or enter a server under Backend. Reloading may help too, but it empties this page.';
     const NO_SERVER_ANSWER_BACKEND = "This page's own server did not answer, so nothing is looked up. " +
-      'Enter a server here, or use Fetch Unspent or Create to ask it again. Reloading may help too, but it empties this page.';
+      'Enter a server here, or press "Find coins" or the button at the end of step 1 to ask it again. Reloading may help too, but it empties this page.';
     const NO_SERVER_ANSWER_WIF = "This page's own server did not answer, so nothing was looked up and the key was taken " +
-      'out of the field. Enter the key again and click Fetch Unspent, or enter a server under Backend first. ' +
+      'out of the field. Enter the key again and press "Find coins", or enter a server under Backend first. ' +
       'Reloading may help too, but it empties this page.';
     const NO_SERVER_ANSWER_BROADCAST = "This page's own server did not answer, so nothing was sent. " +
-      'Ask again, or download the transaction and broadcast it elsewhere.';
+      'Ask again, or download the transaction and send it another way.';
     const USES_MEMPOOL_SPACE = 'This network uses mempool.space.';
     const undecidedError = (text) => Object.assign(new Error(text), { final: true, noServer: true });
 
@@ -957,7 +959,7 @@
       return scansSlowly(base) ? 600000 : 15000;
     }
     function scanStatusHint(base) {
-      return scansSlowly(base) ? ' (scanning the node’s UTXO set — first lookup can take minutes on mainnet)' : '';
+      return scansSlowly(base) ? ' (your node searches through all coins — the first lookup can take minutes on mainnet)' : '';
     }
 
     // Cache of txid → full raw transaction hex (for nonWitnessUtxo)
@@ -1118,19 +1120,19 @@
     }
 
     function validateUtxoShape(u, expectAddress) {
-      if (!u || typeof u !== 'object') throw new Error('Invalid UTXO entry');
+      if (!u || typeof u !== 'object') throw new Error('Invalid coin entry');
       const txid = String(u.txid || '').trim().toLowerCase();
-      if (!/^[0-9a-f]{64}$/.test(txid)) throw new Error('UTXO missing/invalid txid');
+      if (!/^[0-9a-f]{64}$/.test(txid)) throw new Error('coin missing/invalid txid');
       const vout = Number(u.vout);
       if (!Number.isInteger(vout) || vout < 0 || vout > 0xffffffff) {
-        throw new Error(`UTXO ${txid} has invalid vout`);
+        throw new Error(`coin ${txid} has invalid vout`);
       }
       const value = Number(u.value);
       if (!Number.isInteger(value) || value < 0 || value > 21e14) {
-        throw new Error(`UTXO ${txid}:${vout} has invalid value`);
+        throw new Error(`coin ${txid}:${vout} has invalid value`);
       }
       if (expectAddress && u.status && typeof u.status !== 'object') {
-        throw new Error(`UTXO ${txid}:${vout} has invalid status shape`);
+        throw new Error(`coin ${txid}:${vout} has invalid status shape`);
       }
       return { txid, vout, value };
     }
@@ -1167,7 +1169,7 @@
       } catch {
         throw bad('not valid JSON');
       }
-      if (!Array.isArray(body)) throw bad('UTXO list is not an array');
+      if (!Array.isArray(body)) throw bad('coin list is not an array');
       const seen = new Set();
       return body.map(raw => {
         let utxo;
@@ -1177,10 +1179,10 @@
           throw bad(e.message);
         }
         // validateUtxoShape coerces with Number(), which turns null into 0.
-        if (typeof raw.vout !== 'number') throw bad(`UTXO ${utxo.txid} has invalid vout`);
-        if (typeof raw.value !== 'number') throw bad(`UTXO ${utxo.txid}:${utxo.vout} has invalid value`);
+        if (typeof raw.vout !== 'number') throw bad(`coin ${utxo.txid} has invalid vout`);
+        if (typeof raw.value !== 'number') throw bad(`coin ${utxo.txid}:${utxo.vout} has invalid value`);
         const key = `${utxo.txid}:${utxo.vout}`;
-        if (seen.has(key)) throw bad(`duplicate UTXO ${key}`);
+        if (seen.has(key)) throw bad(`duplicate coin ${key}`);
         seen.add(key);
         return utxo;
       });
@@ -1205,9 +1207,14 @@
       return keys;
     }
 
+    // "1 coin", "2 coins"
+    function plural(n, one, many = `${one}s`) {
+      return `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
+    }
+
     function skippedUtxoNote(count) {
       return count
-        ? ` Skipped ${count} UTXO(s) already on this page — remove the existing row first to replace it.`
+        ? ` Skipped ${plural(count, 'coin')} already on this page — remove the existing ${count === 1 ? 'row first to replace it' : 'rows first to replace them'}.`
         : '';
     }
 
@@ -1301,7 +1308,7 @@
       }
       said.push('If an amount is wrong, the miner fee could be much higher than shown.');
       const fewer = 'sweep fewer coins at a time, so that Dustpan can check them';
-      const safer = window.__OFFLINE_BUILD__ ? 'create the PSBT with the online page'
+      const safer = window.__OFFLINE_BUILD__ ? 'create the transaction to sign with the online page'
         : !skipped.length ? 'try again in a moment'
         : legacy.length || failed.length ? `${fewer}, and try the others again in a moment` : fewer;
       said.push(`Go back and ${safer} (safer), or go ahead anyway.` +
@@ -1722,7 +1729,7 @@
       const statusEl = document.getElementById('fetchStatus');
       const net = getSelectedNetwork();
 
-      if (!address) { statusEl.textContent = 'Enter an address or extended public key.'; return; }
+      if (!address) { statusEl.textContent = 'Enter an address, a private key or a wallet public key.'; return; }
       endRemovalUndo(true);
 
       // Dispatch: xpub scan vs WIF vs single-address fetch
@@ -1731,7 +1738,7 @@
 
       if (!validateBitcoinAddress(address, net)) { statusEl.textContent = 'Invalid address for selected network.'; return; }
 
-      statusEl.textContent = 'Fetching UTXOs...';
+      statusEl.textContent = 'Looking for coins...';
 
       const lookup = beginLookup();
       let added = false;
@@ -1742,12 +1749,12 @@
           if (lookup.stale()) return lookup.cancelled(LOOKUP_CANCELLED);
         }
         const base = getMempoolBaseUrl();
-        statusEl.textContent = 'Fetching UTXOs...' + scanStatusHint(base);
+        statusEl.textContent = 'Looking for coins...' + scanStatusHint(base);
         const fetched = await fetchAddressUtxos(base, address);
         if (lookup.stale()) return lookup.cancelled(LOOKUP_CANCELLED);
 
         if (fetched.length === 0) {
-          statusEl.textContent = 'No UTXOs found for this address.';
+          statusEl.textContent = 'No coins found for this address.';
           return;
         }
 
@@ -1755,7 +1762,7 @@
         const utxos = fetched.filter(u => !onPage.has(`${u.txid}:${u.vout}`));
         const skipNote = skippedUtxoNote(fetched.length - utxos.length);
         if (utxos.length === 0) {
-          statusEl.textContent = 'No new UTXOs added.' + skipNote;
+          statusEl.textContent = 'No new coins added.' + skipNote;
           return;
         }
 
@@ -1775,7 +1782,7 @@
         label.appendChild(document.createTextNode('From: ' + address + ' '));
         const span = document.createElement('span');
         span.style.cssText = 'float:right;color:#f7931a;font-weight:bold;';
-        span.textContent = `${totalBtc} BTC (${utxos.length} UTXO${utxos.length !== 1 ? 's' : ''})`;
+        span.textContent = `${totalBtc} BTC (${plural(utxos.length, 'coin')})`;
         label.appendChild(span);
         document.getElementById('utxoContainer').appendChild(label);
 
@@ -1787,12 +1794,12 @@
 
         // A head start for Create, which retries what fails here.
         if (!isWitnessScript(scriptPubKey)) {
-          statusEl.textContent = `Added ${utxos.length} UTXO(s). Fetching full transactions...` + skipNote;
+          statusEl.textContent = `Added ${plural(utxos.length, 'coin')}. Checking the coins...` + skipNote;
           await fetchPrevTxs(utxos.map(u => u.txid), lookup.stale, { base, retries: 0 });
           if (lookup.stale()) return;  // the rows added above are already gone
         }
 
-        statusEl.textContent = `Added ${utxos.length} UTXO(s).` + skipNote;
+        statusEl.textContent = `Added ${plural(utxos.length, 'coin')}.` + skipNote;
         clearFetchInputIfStill(address);
         updateFeeCalc();
         updateOutputPercentages();
@@ -2025,7 +2032,7 @@
         `From: ${shortXpub} (${groupText}) `));
       const amt = document.createElement('span');
       amt.style.cssText = 'float:right;color:#f7931a;font-weight:bold;';
-      amt.textContent = `${btc} BTC (${utxoCount} UTXO${utxoCount !== 1 ? 's' : ''})`;
+      amt.textContent = `${btc} BTC (${plural(utxoCount, 'coin')})`;
       head.appendChild(amt);
       label.appendChild(head);
       const xfpWrap = document.createElement('div');
@@ -2114,7 +2121,7 @@
             const keys = r.value.map(u => `${u.txid}:${u.vout}`);
             const repeated = keys.find(k => seen.has(k));
             if (repeated) {
-              failed.push({ path, reason: `Malformed response: duplicate UTXO ${repeated}` });
+              failed.push({ path, reason: `Malformed response: duplicate coin ${repeated}` });
               return;
             }
             keys.forEach(k => seen.add(k));
@@ -2183,7 +2190,7 @@
         // Selected-but-empty addresses are reported, so picking the wrong
         // type or wallet is visible immediately instead of a silent zero.
         const emptyNote = empty.length
-          ? ` No UTXOs on: ${empty.slice(0, 8).join(', ')}${empty.length > 8 ? ` +${empty.length - 8} more` : ''}.`
+          ? ` No coins on: ${empty.slice(0, 8).join(', ')}${empty.length > 8 ? ` +${empty.length - 8} more` : ''}.`
           : '';
         const skipNote = skippedUtxoNote(skipped);
         // Asking again cannot help an address with too many coins.
@@ -2196,14 +2203,14 @@
             'These may hold funds. Press Import again to look them up. ' : '');
         if (totalUtxoCount === 0) {
           let summary;
-          if (skipped) summary = 'No new UTXOs added.' + skipNote;
+          if (skipped) summary = 'No new coins added.' + skipNote;
           else if (failed.length) summary = 'Nothing was imported.';
-          else summary = `No UTXOs found on the ${entries.length} selected address(es).`;
+          else summary = `No coins found on the ${plural(entries.length, 'selected address', 'selected addresses')}.`;
           statusEl.textContent = failNote + summary + emptyNote;
         } else {
           const totalBtc = (totalSats / 1e8).toFixed(8).replace(/\.?0+$/, '');
-          statusEl.textContent = failNote + `Imported ${totalUtxoCount} UTXO(s) (${totalBtc} BTC) from ` +
-            `${adding.length} of ${entries.length} selected address(es).` + skipNote + emptyNote;
+          statusEl.textContent = failNote + `Imported ${plural(totalUtxoCount, 'coin')} (${totalBtc} BTC) from ` +
+            `${adding.length} of ${plural(entries.length, 'selected address', 'selected addresses')}.` + skipNote + emptyNote;
           if (!failed.length) clearFetchInputIfStill(hd.xpub);
         }
         updateFeeCalc();
@@ -2268,7 +2275,7 @@
         { addr: p2trAddr, type: 'P2TR' },
       ];
 
-      statusEl.textContent = 'Fetching UTXOs from WIF...';
+      statusEl.textContent = 'Looking for the coins of this private key...';
 
       const lookup = beginLookup();
       try {
@@ -2284,15 +2291,15 @@
         for (const { addr, type } of addresses) {
           if (currentBase() !== base) {  // the old server is asked for nothing more
             throw Object.assign(new Error("This key's Taproot address was not looked up, because the server under Backend " +
-              'changed meanwhile. Nothing was added. Enter the key again and click Fetch Unspent.'), { wholeSentence: true });
+              'changed meanwhile. Nothing was added. Enter the key again and press "Find coins".'), { wholeSentence: true });
           }
-          statusEl.textContent = `Fetching ${type} UTXOs...` + scanStatusHint(base);
+          statusEl.textContent = `Looking for ${type} coins...` + scanStatusHint(base);
           try {
             const utxos = await fetchAddressUtxos(base, addr);
             if (lookup.stale()) return lookup.cancelled(LOOKUP_CANCELLED);
             for (const u of utxos) {
               const key = `${u.txid}:${u.vout}`;
-              if (seen.has(key)) throw new Error(`Malformed response: duplicate UTXO ${key}`);
+              if (seen.has(key)) throw new Error(`Malformed response: duplicate coin ${key}`);
               seen.add(key);
             }
             results.push({ addr, type, utxos });
@@ -2330,7 +2337,7 @@
             label.appendChild(document.createTextNode(`From: ${addr} (${type}) `));
             const span = document.createElement('span');
             span.style.cssText = 'float:right;color:#f7931a;font-weight:bold;';
-            span.textContent = `${totalBtc} BTC (${utxos.length} UTXO${utxos.length !== 1 ? 's' : ''})`;
+            span.textContent = `${totalBtc} BTC (${plural(utxos.length, 'coin')})`;
             label.appendChild(span);
             document.getElementById('utxoContainer').appendChild(label);
 
@@ -2343,12 +2350,12 @@
         }
 
         if (totalUtxoCount === 0) {
-          statusEl.textContent = skipped ? 'No new UTXOs added.' + skipNote : 'No UTXOs found for this WIF.';
+          statusEl.textContent = skipped ? 'No new coins added.' + skipNote : 'No coins found for this private key.';
           return;
         }
 
         const totalBtc = (totalSatsFound / 1e8).toFixed(8).replace(/\.?0+$/, '');
-        statusEl.textContent = `Added ${totalUtxoCount} UTXO(s) (${totalBtc} BTC) from WIF.` + skipNote;
+        statusEl.textContent = `Added ${plural(totalUtxoCount, 'coin')} (${totalBtc} BTC) from this private key.` + skipNote;
         updateFeeCalc();
         updateOutputPercentages();
         updateStepLayout();
@@ -2539,7 +2546,7 @@
       const fields = row.querySelector('.wif-fields');
       const open = fields && fields.classList.contains('open');
       if (toggle) {
-        setToggleLabel(toggle, has, open ? 'WIF private key ▾' : 'WIF private key ▸');
+        setToggleLabel(toggle, has, open ? 'Private key (WIF) ▾' : 'Private key (WIF) ▸');
       }
       if (clearBtn) clearBtn.style.display = has ? '' : 'none';
       if (input) {
@@ -2548,7 +2555,7 @@
           input.value = '';
           input.placeholder = 'WIF accepted — Clear key to replace';
         } else if (!input.placeholder || input.placeholder.indexOf('accepted') >= 0) {
-          input.placeholder = 'WIF private key';
+          input.placeholder = 'Private key (WIF)';
         }
       }
     }
@@ -2640,8 +2647,8 @@
       const lines = indicator.querySelectorAll('.step-line');
 
       // Always 2-step: Create → Broadcast
-      steps[0].querySelector('small').textContent = 'Create';
-      steps[1].querySelector('small').textContent = 'Broadcast';
+      steps[0].querySelector('small').textContent = 'Build';
+      steps[1].querySelector('small').textContent = 'Send';
       steps[1].setAttribute('data-step', '2');
       steps[1].style.display = '';
       lines[0].style.display = '';
@@ -2680,13 +2687,16 @@
         ? 'The page does not respond while it signs. Leave this tab open.' : '';
     }
 
+    function createLabel() {
+      return allUtxosHaveWif() ? 'Sign and review (nothing is sent yet)' : 'Create transaction to sign';
+    }
+
     // One Create at a time; while it looks coins up, the button shows how far it is.
     function updateCreateButton() {
       const running = creating && creating.session === pageSession ? creating : null;
       const button = document.getElementById('createPsbt');
       button.disabled = !!running;
-      button.textContent = (running && running.progress) ||
-        (allUtxosHaveWif() ? 'Create, Sign & Finalize' : 'Create PSBT');
+      button.textContent = (running && running.progress) || createLabel();
       showBusyNote('createBusy', running && running.signing);
       updateRemoveButton();
     }
@@ -2695,7 +2705,7 @@
       const running = combining && combining.session === pageSession ? combining : null;
       const button = document.getElementById('combinePsbt');
       button.disabled = !!running;
-      button.textContent = (running && running.progress) || 'Combine & Finalize';
+      button.textContent = (running && running.progress) || 'Combine signatures and review';
       showBusyNote('combineBusy', running && running.signing);
       updateRemoveButton();
     }
@@ -2771,7 +2781,7 @@
       const button = document.getElementById('broadcastTx');
       const sending = sends.has(finalTxHex);
       button.disabled = sending || (!backendDecided() && !serverSilent) || performance.now() < finalShown.from;
-      button.textContent = sending ? 'Broadcasting…' : broadcastLabel();
+      button.textContent = sending ? 'Sending…' : broadcastLabel();
       // Never in place of what a broadcast was answered, or for a transaction that may be out.
       const line = document.getElementById('broadcastResult');
       const silent = !!finalTxHex && !backendDecided() && serverSilent && !mayBeSent(finalTxHex);
@@ -2887,7 +2897,7 @@
         <!-- Row 1 : txid + delete -->
         <div class="row">
           <input class="grow" placeholder="txid" value="${eTx}">
-          <button type="button" class="remove">✕</button>
+          <button type="button" class="remove" aria-label="Remove this coin" title="Remove this coin">✕</button>
         </div>
 
         <!-- Row 2 : vout + value -->
@@ -2905,7 +2915,7 @@
         </div>
 
         <!-- Collapsible HW wallet signing info -->
-        <span class="hw-toggle">HW wallet info ▸</span>
+        <span class="hw-toggle">Hardware wallet details ▸</span>
         <div class="hw-fields">
           <div class="row" style="margin-top:0.3rem;">
             <input class="hw-xfp" placeholder="Master fingerprint (8 hex, e.g. aabbccdd)" style="width:200px;">
@@ -2919,11 +2929,11 @@
           </div>
         </div>
         <!-- Collapsible WIF private key -->
-        <span class="wif-toggle">WIF private key ▸</span>
+        <span class="wif-toggle">Private key (WIF) ▸</span>
         <div class="wif-fields">
           <div class="row" style="margin-top:0.3rem;">
             <input class="grow wif-key" type="password" autocomplete="off" spellcheck="false"
-                   placeholder="WIF private key (e.g. 5J..., K..., L..., c...)"
+                   placeholder="Private key (WIF), e.g. 5J..., K..., L..., c..."
                    style="font-family:'Courier New',monospace;font-size:0.82rem;">
             <button type="button" class="wif-clear btn-secondary" style="display:none;">Clear key</button>
           </div>
@@ -2941,12 +2951,12 @@
         inputRowsChanged();
       });
 
-      // HW wallet info toggle
+      // Hardware wallet details toggle
       const toggle = div.querySelector('.hw-toggle');
       const hwFields = div.querySelector('.hw-fields');
       toggle.addEventListener('click', () => {
         const open = hwFields.classList.toggle('open');
-        toggle.textContent = open ? 'HW wallet info ▾' : 'HW wallet info ▸';
+        toggle.textContent = open ? 'Hardware wallet details ▾' : 'Hardware wallet details ▸';
       });
 
       // WIF: password field + Clear key; secret stays in WeakMap
@@ -3025,7 +3035,7 @@
           const totalSats = utxos.reduce((s, u) => s + (+u.querySelectorAll('input')[2].value || 0), 0);
           const totalBtc = (totalSats / 1e8).toFixed(8).replace(/\.?0+$/, '');
           const span = label.querySelector('span');
-          if (span) span.textContent = `${totalBtc} BTC (${utxos.length} UTXO${utxos.length !== 1 ? 's' : ''})`;
+          if (span) span.textContent = `${totalBtc} BTC (${plural(utxos.length, 'coin')})`;
         }
       });
     }
@@ -3069,6 +3079,8 @@
       const removeBtn = document.createElement('button');
       removeBtn.type = 'button';
       removeBtn.className = 'remove';
+      removeBtn.title = 'Remove this coin';
+      removeBtn.setAttribute('aria-label', removeBtn.title);
       removeBtn.textContent = '\u2715';
       row.appendChild(removeBtn);
       div.appendChild(row);
@@ -3082,7 +3094,7 @@
       if (hwInfo) {
         const hwToggle = document.createElement('span');
         hwToggle.className = 'hw-toggle';
-        hwToggle.textContent = 'HW wallet info \u25b8';
+        hwToggle.textContent = 'Hardware wallet details \u25b8';
         div.appendChild(hwToggle);
         const hwFields = document.createElement('div');
         hwFields.className = 'hw-fields';
@@ -3102,7 +3114,7 @@
         const hint = document.createElement('div');
         hint.className = 'hw-hint';
         hint.style.cssText = 'font-size:0.78rem;color:var(--text-secondary);margin-top:0.3rem;';
-        hint.appendChild(document.createTextNode('Hardware wallet? Fetch with the wallet\'s '));
+        hint.appendChild(document.createTextNode('Hardware wallet? Find its coins with the wallet\'s '));
         const strong = document.createElement('strong');
         strong.textContent = 'zpub/xpub';
         hint.appendChild(strong);
@@ -3112,7 +3124,7 @@
 
       const wifToggle = document.createElement('span');
       wifToggle.className = 'wif-toggle';
-      wifToggle.textContent = 'WIF private key \u25b8';
+      wifToggle.textContent = 'Private key (WIF) \u25b8';
       div.appendChild(wifToggle);
       const wifFieldsDiv = document.createElement('div');
       wifFieldsDiv.className = 'wif-fields';
@@ -3122,7 +3134,7 @@
       const wifInput = document.createElement('input');
       wifInput.className = 'grow wif-key';
       wifInput.type = 'password';
-      wifInput.placeholder = 'WIF private key';
+      wifInput.placeholder = 'Private key (WIF)';
       wifInput.autocomplete = 'off';
       wifInput.spellcheck = false;
       wifInput.style.cssText = "font-family:'Courier New',monospace;font-size:0.82rem;";
@@ -3159,10 +3171,10 @@
         const xfpInput = div.querySelector('.hw-xfp');
         const xfp = hwInfo.xfp || hdFingerprints.get(hwInfo.xpub);
         if (xfpInput && xfp) xfpInput.value = xfp;
-        setToggleLabel(toggle, true, 'HW wallet info \u25b8');
+        setToggleLabel(toggle, true, 'Hardware wallet details \u25b8');
         toggle.addEventListener('click', () => {
           const open = hwFields.classList.toggle('open');
-          setToggleLabel(toggle, true, open ? 'HW wallet info \u25be' : 'HW wallet info \u25b8');
+          setToggleLabel(toggle, true, open ? 'Hardware wallet details \u25be' : 'Hardware wallet details \u25b8');
         });
       }
 
@@ -3236,11 +3248,13 @@
       wipeChk.type = 'checkbox';
       wipeChk.className = 'output-wipe';
       wipeLabel.appendChild(wipeChk);
-      wipeLabel.appendChild(document.createTextNode(' Wipe'));
+      wipeLabel.appendChild(document.createTextNode(' Send everything'));
       row.appendChild(wipeLabel);
       const removeBtn = document.createElement('button');
       removeBtn.type = 'button';
       removeBtn.className = 'remove';
+      removeBtn.title = 'Remove this address';
+      removeBtn.setAttribute('aria-label', removeBtn.title);
       removeBtn.textContent = '\u2715';
       row.appendChild(removeBtn);
       div.appendChild(row);
@@ -3633,7 +3647,7 @@
       const n = x => x.toLocaleString('en-US');
       const size = `The transaction would be about ${n(vsize)} vB. Nodes do not relay more than ${n(MAX_RELAY_VSIZE)} vB.`;
       if (outputsAlone) return `Pay some of the outputs in a second transaction. The outputs alone are too many.\n\n${size}`;
-      if (removeOffer) return `Too large for one transaction. Open Fee Rate and use "${removeLabel(removeOffer)}", or remove coins yourself, and sweep those in a second transaction.\n\n${size}`;
+      if (removeOffer) return `Too large for one transaction. Open "Network fee" and use "${removeLabel(removeOffer)}", or remove coins yourself, and sweep those in a second transaction.\n\n${size}`;
       return `Remove about ${n(remove)} of the ${n(coins.length)} coins, and sweep those in a second transaction.\n\n${size}`;
     }
 
@@ -3676,16 +3690,16 @@
       if (noValue) {
         return `Output #${noValue.n} has an address but would receive nothing. ` +
           // The amount of the Wipe output is calculated, and its field disabled.
-          (noValue.wipe ? 'Lower the tip or fee rate, or add more coins.'
-            : 'Enter an amount, lower the tip or fee rate, or remove the output.');
+          (noValue.wipe ? 'Lower the tip or network fee, or add more coins.'
+            : 'Enter an amount, lower the tip or network fee, or remove the output.');
       }
-      if (!rows.some(r => r.address)) return 'Add at least one output with address and value.';
+      if (!rows.some(r => r.address)) return 'Enter the address to send to first.';
       for (const r of rows.filter(r => r.address)) {
         const limit = dustLimitFor(r.address);
         if (r.value < limit) {
           return `Output #${r.n} would receive ${r.value.toLocaleString('en-US')} sats, below the ${limit.toLocaleString('en-US')} sat minimum for its address type. ` +
             'Nodes would not relay the transaction. ' +
-            (r.wipe ? 'Lower the tip or fee rate, or add more coins.' : 'Raise the amount or remove the output.');
+            (r.wipe ? 'Lower the tip or network fee, or add more coins.' : 'Raise the amount or remove the output.');
         }
       }
       const tipSats = parseInt(tipInput.value) || 0;
@@ -3726,12 +3740,12 @@
       if (fee - estimate > Math.max(1000, Math.min(estimate / 2, 10000))) {
         questions.push(`The miner fee would be ${n(fee)} sats (${pct(fee)}% of the inputs), ` +
           `but your fee rate needs about ${n(estimate)}.\n\n` +
-          'Anything not assigned to an output goes to the miner. To keep it, tick Wipe on an output.');
+          'Anything not assigned to an address goes to the miner. To keep it, tick "Send everything" next to one of your addresses under "Send to".');
       }
       // Small coins can lose a large share to a rate that is not unusual.
       if (questions.length === 0 && fee * 4 > totalIn) {
         questions.push(`The miner fee would be ${n(fee)} sats (${pct(fee)}% of the inputs)` + (fee > estimate
-          ? `, but your fee rate of ${feeRate} sat/vB needs about ${n(estimate)}. Ticking Wipe on an output keeps the rest.`
+          ? `, but your fee rate of ${feeRate} sat/vB needs about ${n(estimate)}. Ticking "Send everything" under "Send to" keeps the rest.`
           : ` at a fee rate of ${feeRate} sat/vB.`));
       }
       const tipSats = parseInt(document.getElementById('tipSats').value) || 0;
@@ -3785,7 +3799,7 @@
           }
         });
         valInput.value = '';
-        valInput.placeholder = '(wipe)';
+        valInput.placeholder = '(all)';
         valInput.disabled = true;
       } else {
         valInput.placeholder = 'sats';
@@ -3972,17 +3986,17 @@
       const partial = noKey.filter(u => u.derivationPath && !isFullKeyPath(u.derivationPath)).length;
       const pathFix = !partial ? '' :
         `Full path needed: some extended keys do not say where they sit below the master key. Open ` +
-        `"HW wallet info" on those inputs and type the whole path from your wallet, e.g. ` +
+        `"Hardware wallet details" on ${partial === 1 ? 'that input' : 'those inputs'} and type the whole path from your wallet, e.g. ` +
         `m/84'/0'/0'/0/5, and type the master fingerprint in the wallet's label.\n\n`;
       const zpubFix = partial === noKey.length ? '' :
-        `Fix: fetch this wallet by its zpub/xpub instead of the address, then type the master ` +
-        `fingerprint once in the wallet's label. Every UTXO then carries its path and public key.\n` +
+        `Fix: find this wallet's coins by its zpub/xpub instead of the address, then type the master ` +
+        `fingerprint once in the wallet's label. Every coin then carries its path and public key.\n` +
         `  Sparrow: open the wallet, Settings tab, Keystore, copy the xPub.\n` +
         `  Coldcard: Advanced/Tools > Export Wallet > Export XPUB (press 2 for zpub).\n\n`;
-      return `Cannot create the PSBT: ${noKey.length} input(s) have no private key and no complete ` +
-        `key origin, so a hardware wallet cannot sign them:\n\n${list}\n\n` + pathFix + zpubFix +
+      return `Cannot create the PSBT: ${plural(noKey.length, 'input')} ${noKey.length === 1 ? 'has' : 'have'} no private key and no complete ` +
+        `key origin, so a hardware wallet cannot sign ${noKey.length === 1 ? 'it' : 'them'}:\n\n${list}\n\n` + pathFix + zpubFix +
         `If a software wallet that recognises its own addresses (Bitcoin Core, Sparrow, Electrum) ` +
-        `will sign these inputs instead, tick the box under the Create button.`;
+        `will sign ${noKey.length === 1 ? 'this input' : 'these inputs'} instead, tick the box under "Create transaction to sign".`;
     }
 
     // True for paths like m/84'/0'/0' (every segment hardened, <=3 deep): an
@@ -4305,7 +4319,7 @@
     function finalizedInputProblem(psbt, tx, i, prevouts) {
       const inp = psbt.data.inputs[i];
       const MISSING = 'was finished by the signer, but its amount and address are not known here. ' +
-        'Upload the unsigned PSBT that you gave to the signer as well';
+        'Add the unsigned PSBT that you gave to the signer as well';
       const SHAPE = 'was finished by the signer, but not in the way its address needs';
       const INVALID = 'was finished by the signer with a signature that is not valid for this transaction. ' +
         'It may belong to another transaction, or the amount may be wrong';
@@ -4345,7 +4359,7 @@
       } else if (scriptSig.length) return SHAPE;
       if (!program || program.length !== 22 || program[0] !== 0 || program[1] !== 20) {
         return 'was finished by the signer, and this page can check that only for a single key: legacy (P2PKH), ' +
-          'nested SegWit, native SegWit and Taproot. Upload a copy in which this input is signed but not finalized';
+          'nested SegWit, native SegWit and Taproot. Add a signed file in which this input is signed but not finalized';
       }
       if (witness.length !== 2 || witness[1].length !== 33 || !isHash(witness[1], program.toString('hex', 2))) return SHAPE;
       const code = bitcoin.payments.p2pkh({ hash: program.subarray(2) }).output;
@@ -4657,7 +4671,7 @@
         // key) would point the signer at the wrong key.
         if (u.pubkey && isSingleKeyScript(spk) && !pubkeyMatchesScript(u.pubkey, spk, network)) {
           throw new Error(`Input ${u.txid}:${u.vout}: the public key does not match this input's script. ` +
-            'Correct the public key (or the xpub and path it comes from) under "HW wallet info", or clear it.' +
+            'Correct the public key (or the xpub and path it comes from) under "Hardware wallet details", or clear it.' +
             (isP2shScript(spk) ? ' For P2SH inputs only P2SH-P2WPKH (nested SegWit) is supported: ' +
               'if this coin is any other kind of P2SH, clear the key.' : ''));
         }
@@ -4848,8 +4862,8 @@
     function formChangedQuestion(outs) {
       if (!formChangedSinceCreate()) return null;
       return (
-        'The form changed after you clicked Create. Those changes are NOT in this transaction.\n\n' +
-        'To use the changed form, go back and click Create again.\n\n' + actuallySends(outs));
+        'The form changed after you created this transaction. Those changes are NOT in this transaction.\n\n' +
+        `To use the changed form, go back to step 1 and press "${createLabel()}".\n\n` + actuallySends(outs));
     }
 
     // Ends a question. The list can be longer than the screen, so its size and sum come
@@ -4979,7 +4993,7 @@
       const what = `${countLegacy(missing)} cannot be signed without ${one ? 'its previous transaction' : 'their previous transactions'}`;
       if (window.__OFFLINE_BUILD__) {
         return `${what}, which this offline build cannot look up: ${names}.\n\n` +
-          `Nothing was created. Create the PSBT with the online page, then sign it here.${nestedHint(missing)}`;
+          `Nothing was created. Create the transaction to sign with the online page, then sign it here.${nestedHint(missing)}`;
       }
       return `${what}, and ${one ? 'that' : 'those'} could not be fetched: ${names}.\n\n` +
         `Nothing was created. Try again in a moment. If it keeps failing, ${!usesMempoolSpace() ? 'your node needs txindex=1'
@@ -5039,7 +5053,7 @@
       });
       if (!lines.length) return null;
       return `${lines.join('\n')}\n\nNothing was signed. A wrong amount can hide a much larger fee. ` +
-        'Check these coins in a block explorer or your wallet, then create the PSBT again.';
+        'Check these coins in a block explorer or your wallet, then create the transaction again.';
     }
 
     // "Total in / total out / fee" of a PSBT not built here. Each input amount
@@ -5177,10 +5191,10 @@
           const err = document.createElement('div');
           err.className = 'preview-error';
           err.style.cssText = 'color:#e74c3c;padding:0.75rem;border:1px solid rgba(231,76,60,0.4);border-radius:6px;';
-          err.textContent = 'Transaction preview failed: ' + (previewErr.message || previewErr);
+          err.textContent = 'The review of what will be sent could not be shown: ' + (previewErr.message || previewErr);
           box.appendChild(err);
         } else {
-          tell('Transaction preview failed: ' + (previewErr.message || previewErr));
+          tell('The review of what will be sent could not be shown: ' + (previewErr.message || previewErr));
         }
       }
     }
@@ -5216,13 +5230,13 @@
       const offline = !!window.__OFFLINE_BUILD__;
       box.innerHTML = `
         <div class="tx-preview-toggle">
-          <h3>Transaction Preview</h3>
-          <button type="button" class="tx-preview-chevron" aria-label="Transaction Preview" aria-expanded="true">&#9660;</button>
+          <h3>Review what will be sent</h3>
+          <button type="button" class="tx-preview-chevron" aria-label="Review what will be sent" aria-expanded="true">&#9660;</button>
           <span><span class="tx-preview-summary"></span><span class="tx-preview-show" hidden> \u00b7 show</span></span>
-          ${offline ? '' : '<a class="tx-preview-link" target="_blank" rel="noopener noreferrer">Full details in PSBT Decoder &#8599;</a>'}
+          ${offline ? '' : '<a class="tx-preview-link" target="_blank" rel="noopener noreferrer">All technical details &#8599;</a>'}
         </div>
         <div class="tx-preview-body">
-          <iframe class="tx-preview-frame" title="Transaction preview (PSBT Decoder)"
+          <iframe class="tx-preview-frame" title="Review what will be sent (PSBT Decoder)"
                   sandbox="${offline ? 'allow-scripts' : 'allow-scripts allow-popups allow-popups-to-escape-sandbox'}" loading="lazy"></iframe>
           <p class="tx-preview-note">${offline
             ? 'Verdict and money flow rendered by the embedded PSBT Decoder, running fully offline in an isolated frame. Nothing leaves your browser. Verify every destination address and amount.'
@@ -5288,7 +5302,7 @@
       document.getElementById('finalTxQrDisplay').style.display = 'none';
       if (window._finalQrInterval) { clearInterval(window._finalQrInterval); window._finalQrInterval = null; }
       blankCanvas('finalTxQrCanvas');
-      document.getElementById('showFinalTxQr').textContent = 'Show QR Code';
+      document.getElementById('showFinalTxQr').textContent = 'Show QR code';
     }
 
     // A new PSBT after a confirmed broadcast: take the sent transaction off the
@@ -5309,7 +5323,7 @@
     }
 
     function hidePsbtQr() {
-      document.getElementById('showQrPsbt').textContent = 'Show QR Code (Air-gap signing)';
+      document.getElementById('showQrPsbt').textContent = 'Show QR code to sign';
       if (window._qrInterval) { clearInterval(window._qrInterval); window._qrInterval = null; }
       document.getElementById('qrDisplay').style.display = 'none';
       blankCanvas('psbtQrCanvas');
@@ -5352,7 +5366,7 @@
       try {
         drawPsbtQrFrames(canvas, info, noCode);
       } catch (e) {
-        noCode('The QR code could not be made. Use Download PSBT.');
+        noCode('The QR code could not be made. Use "Download for signing (PSBT)".');
         throw e;
       }
     }
@@ -5366,7 +5380,7 @@
           encoder = URDecoder.createEncoder(raw);
         } catch (e) {
           if (!(e instanceof RangeError)) throw e;
-          noCode('Too large for a UR code. Use Download PSBT.');
+          noCode('Too large for a UR code. Use "Download for signing (PSBT)".');
           return;
         }
         // One frame at a time, when it is due: with more than one part they never end.
@@ -5384,7 +5398,7 @@
         ({ parts } = splitQRs(raw, 'P', { encoding: 'Z', maxVersion: 20 }));
       } catch (e) {
         if (!isTooLargeForBBQr(e)) throw e;
-        noCode('Too large for BBQr. Use Download PSBT.');
+        noCode('Too large for BBQr. Use "Download for signing (PSBT)".');
         return;
       }
       const qrMatrices = parts.map(data => QRGenerator.generateQR(data, QRGenerator.EC_L));
@@ -5427,7 +5441,7 @@
       }
 
       qrDiv.style.display = '';
-      btn.textContent = 'Hide QR Code';
+      btn.textContent = 'Hide QR code';
       drawPsbtQr();
     };
 
@@ -5522,7 +5536,7 @@
         if (tooBig.length > 0) {
           tell('Cannot create the PSBT: every number in a derivation path must be below 2147483648.\n\n' +
             tooBig.map(u => `  ${u.txid}:${u.vout}  ${u.derivationPath}`).join('\n') +
-            '\n\nCorrect the path under "HW wallet info" on these inputs, or clear it.');
+            '\n\nCorrect the path under "Hardware wallet details" on these inputs, or clear it.');
           return;
         }
         const noKey = inputsMissingKeyOrigin(utxos);
@@ -5538,7 +5552,7 @@
         if (accountPath.length > 0) {
           const list = accountPath.map(u => `  ${u.txid}:${u.vout}  ${u.derivationPath}`).join('\n');
           questions.push(
-            `${accountPath.length} input(s) use an account-level derivation path:\n\n${list}\n\n` +
+            `${plural(accountPath.length, 'input')} ${accountPath.length === 1 ? 'uses' : 'use'} an account-level derivation path:\n\n${list}\n\n` +
             `The key for an address lives below the account, usually at .../0/N (receive) or ` +
             `.../1/N (change). Sparrow's "Copy output descriptor" shows the full path in brackets, ` +
             `e.g. [xfp/84h/0h/0h/0/5]. With the account path the device derives a different key ` +
@@ -5555,7 +5569,7 @@
         if (unchecked) questions.push(unchecked);
 
         const feeRateVal = parseFloat(document.getElementById('feeRate').value);
-        if (!feeRateVal || feeRateVal <= 0) return void tell('Enter a fee rate.');
+        if (!feeRateVal || feeRateVal <= 0) return void tell('Enter a fee rate under "Network fee".');
 
         recalcWipeOutput();
         const outputsProblem = outputRowsProblem();
@@ -5678,10 +5692,10 @@
             const err = document.createElement('div');
             err.className = 'preview-error';
             err.style.cssText = 'color:#e74c3c;padding:0.75rem;border:1px solid rgba(231,76,60,0.4);border-radius:6px;';
-            err.textContent = 'Transaction preview failed: ' + (previewErr.message || previewErr);
+            err.textContent = 'The review of what will be sent could not be shown: ' + (previewErr.message || previewErr);
             box.appendChild(err);
           } else {
-            tell('Transaction preview failed: ' + (previewErr.message || previewErr));
+            tell('The review of what will be sent could not be shown: ' + (previewErr.message || previewErr));
           }
         }
       } catch (e) {
@@ -5694,7 +5708,7 @@
           clearIntent();
           hidePsbtResult();
         }
-        tell('Error creating PSBT: ' + e.message);
+        tell('Error creating the transaction: ' + e.message);
       }
     }
 
@@ -5723,7 +5737,7 @@
         if (asking) return;
         if (stepNum === 1) {
           const before = pageState('clear'), nothing = 'Nothing was cleared';
-          const question = ['Go back to Create? Any unsaved progress will be lost.', 'Clear and go back', 'Stay here'];
+          const question = ['Go back to step 1? Any unsaved progress will be lost.', 'Clear and go back', 'Stay here'];
           if (await askAll([question], before, nothing) && !stopIfChanged(before, nothing)) resetAll();
         } else if (stepNum === 2) {
           setStep(2);
@@ -5796,7 +5810,7 @@
         if (pageSession !== session) return;
       }
       if (psbtAccumulator.length === 0) {  // after the wait: a file can be removed meanwhile
-        return void tell("Please upload PSBT files or scan QR codes first");
+        return void tell("Add a signed file or scan a QR code first.");
       }
 
       const psbtArray = [];
@@ -5893,7 +5907,7 @@
           }
         });
         if (signFailures.length) {
-          throw new Error('Could not sign WIF input(s):\n' + signFailures.join('\n'));
+          throw new Error(`Could not sign ${plural(signFailures.length, 'WIF input')}:\n` + signFailures.join('\n'));
         }
         // A WIF row whose outpoint is not in the uploaded PSBT (row edited
         // after Create, or a PSBT for a different input set) would otherwise
@@ -5902,9 +5916,9 @@
         const unmatched = [...wifByOutpoint.keys()].filter(k => !matched.has(k));
         if (unmatched.length) {
           throw new Error(
-            `${unmatched.length} WIF input(s) on the Create step are not in the ` +
-            `uploaded PSBT, so they cannot be signed:\n  ${unmatched.join('\n  ')}\n` +
-            `Upload the PSBT that was created from these inputs, or remove them.`);
+            `${plural(unmatched.length, 'WIF input')} in step 1 ${unmatched.length === 1 ? 'is' : 'are'} not in the ` +
+            `signed file, so ${unmatched.length === 1 ? 'it' : 'they'} cannot be signed:\n  ${unmatched.join('\n  ')}\n` +
+            `Add the signed file that contains ${unmatched.length === 1 ? 'this input, or remove it' : 'these inputs, or remove them'}.`);
         }
         if (wifSigned > 0 || wifAlreadySigned > 0) {
           console.log(`[Combine] Signed ${wifSigned} WIF input(s) before finalizing` +
@@ -5932,7 +5946,7 @@
         document.getElementById('broadcastSection').style.display = '';
         finalTransactionShown();
       } catch (e) {
-        tell("Error combining/finalizing PSBTs: " + e.message);
+        tell("Error combining the signatures: " + e.message);
       }
     }
 
@@ -5958,42 +5972,42 @@
         if (!serverSilent) return;
         await serverReady(true).catch(() => {});
         if (!backendDecided() && pageSession === session) {
-          tell("Not broadcast: this page's own server did not answer, so this click sent nothing.\n\n" +
-            'Ask again, or enter a server under Backend. You can also download the transaction and broadcast it ' +
-            'elsewhere. Reloading the page may help too, but it removes this transaction, so download it first.');
+          tell("Not sent: this page's own server did not answer, so this click sent nothing.\n\n" +
+            'Ask again, or enter a server under Backend. You can also download the transaction and send it ' +
+            'another way. Reloading the page may help too, but it removes this transaction, so download it first.');
         }
         return;
       }
       const witErr = checkFinalTx(finalTxHex, finalPsbt);
-      if (witErr) return void tell('Not broadcasting:\n\n' + witErr);
+      if (witErr) return void tell('Not sending:\n\n' + witErr);
       let question;
       // Final H4 guard: never broadcast a substituted final tx.
       if (intentSnapshot) {
         const intentCheck = assertMatchesIntent(finalTxHex);
         if (!intentCheck.ok) {
-          return void tell('Not broadcasting:\n\n' + intentCheck.error);
+          return void tell('Not sending:\n\n' + intentCheck.error);
         }
         question = formChangedQuestion(outsFromPsbtOrTx(finalTxHex));
       } else {
         let outs = null;
         try { outs = outsFromPsbtOrTx(finalTxHex); } catch { outs = null; }
         if (!outs) {
-          return void tell('Not broadcasting: could not decode the finalized transaction.');
+          return void tell('Not sending: could not decode the finalized transaction.');
         }
         question = foreignTxQuestion(outs);
       }
       if (question) {
         // The page must also still send to the same place.
-        const before = pageState(), nothing = 'Not broadcast';
-        const agreed = await askAll([[question, 'Broadcast this transaction', 'Go back']], before, nothing) && !stopIfChanged(before, nothing);
+        const before = pageState(), nothing = 'Nothing was sent';
+        const agreed = await askAll([[question, 'Send this transaction', 'Go back']], before, nothing) && !stopIfChanged(before, nothing);
         if (!agreed) return updateBroadcastButton();  // another tab may have changed the Backend meanwhile
       }
 
       if (window.__OFFLINE_BUILD__) {
         document.getElementById('broadcastResult').innerText =
-          'Offline build: this device has no network access to broadcast with.\n\n' +
+          'Offline build: this device has no network access to send with.\n\n' +
           'Move the transaction to an online device with the Download button or the QR code ' +
-          'above, then broadcast it there (mempool.space, Bitcoin Core, or any node).';
+          'above, then send it from there (mempool.space, Bitcoin Core, or any node).';
         return;
       }
 
@@ -6086,7 +6100,7 @@
           const reason = timedOut ? 'No answer within 2 minutes.' : `The request failed: ${error.message}`;
           if (!stillShown()) return tellLate(unknownOutcome(reason));
           return tellUnknown((timedOut ? 'No answer within 2 minutes: the outcome is unknown.' : `Broadcast may have failed: ${error.message}`) +
-            '\n\nLook up the TXID first, or press Broadcast again. Sending the same transaction twice cannot pay twice: ' +
+            '\n\nLook up the TXID first, or press "Send now" again. Sending the same transaction twice cannot pay twice: ' +
             `if the first attempt worked, the node returns the TXID or says that it already has the transaction.\n\nTXID:\n${sentTxid}`, reason);
         }
 
@@ -6217,7 +6231,7 @@
       hideFinalTxQr();
       info.textContent = '';
       qrDiv.style.display = '';
-      btn.textContent = 'Hide QR Code';
+      btn.textContent = 'Hide QR code';
 
       let parts, qrMatrices;
       try {
@@ -6565,16 +6579,16 @@
     });
 
     function broadcastLabel() {
-      if (window.__OFFLINE_BUILD__) return 'Copy / download & broadcast from an online device';
+      if (window.__OFFLINE_BUILD__) return 'Copy / download & send from an online device';
       const net = document.getElementById('network').value;
       if (!backendDecided()) {
         return serverSilent ? "Ask this page's own server again" : 'Looking for your node…';
       }
-      if (net === serverNetwork && !serverConnectMode && !getBackendOverride(net)) return 'Broadcast via regtest';
-      if (serverName() !== 'mempool.space') return 'Broadcast via your node';
-      if (net === 'testnet') return 'Broadcast via mempool.space (testnet4)';
-      if (net === 'regtest') return 'Broadcast via mempool.space (signet)';
-      return 'Broadcast via mempool.space';
+      if (net === serverNetwork && !serverConnectMode && !getBackendOverride(net)) return 'Send now via regtest';
+      if (serverName() !== 'mempool.space') return 'Send now via your node';
+      if (net === 'testnet') return 'Send now via mempool.space (testnet4)';
+      if (net === 'regtest') return 'Send now via mempool.space (signet)';
+      return 'Send now via mempool.space';
     }
 
     // Where Broadcast sends to: two servers can have the same label.
@@ -6811,6 +6825,7 @@
       document.getElementById('offlineBadge').style.display = '';
       document.getElementById('utxoFetchGroup').style.display = 'none';
       document.getElementById('offlineFetchHint').style.display = '';
+      document.getElementById('whenSent').textContent = 'Nothing is sent from this page.';
       document.getElementById('feePresets').style.display = 'none';
       if (!document.getElementById('feeRate').value) document.getElementById('feeRate').value = '1';
       updateFeeCalc();

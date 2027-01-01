@@ -779,7 +779,7 @@ def run_tests(page, base_url):
     }}""")
     page.fill("#feeRate", "10")
 
-    # Click Create PSBT and verify results area appears
+    # Click Create transaction to sign and verify results area appears
     page.click("#createPsbt")
     psbt_shown(page)
     test("PSBT result area visible", page.is_visible("#psbtResult"))
@@ -836,7 +836,7 @@ def run_tests(page, base_url):
     }""")
     page.click("#createPsbt")
     page.wait_for_timeout(1000)  # not time.sleep(): the route must answer the lookup
-    test("no outputs shows alert", len(_all_dialogs) > 0 and "output" in _all_dialogs[-1].lower(),
+    test("no outputs shows alert", len(_all_dialogs) > 0 and _all_dialogs[-1] == "Enter the address to send to first.",
          f"got {_all_dialogs}")
 
     # ========================================================
@@ -1445,7 +1445,7 @@ def run_tests(page, base_url):
 
     qr_btn = page.text_content("#showQrPsbt")
     test("hidePsbtResult: resets QR button text",
-         "Show QR Code" in qr_btn,
+         "Show QR code" in qr_btn,
          f"got '{qr_btn}'")
 
     # ========================================================
@@ -1570,7 +1570,7 @@ def run_tests(page, base_url):
     qr.click("#createPsbt")
     qr.wait_for_function("() => document.getElementById('qrDisplay').style.display === 'none'")
     test("PSBT QR: a new Create stops the timer and blanks the code", drawn == (350, 1) and qr_timers() == 0
-         and qr_state()["width"] == 0 and "Show QR Code" in qr.text_content("#showQrPsbt"), f"{drawn} {qr_timers()} {qr_state()}")
+         and qr_state()["width"] == 0 and "Show QR code" in qr.text_content("#showQrPsbt"), f"{drawn} {qr_timers()} {qr_state()}")
 
     # A form edit hides and blanks; the next PSBT keeps the choice
     qr.click("#showQrPsbt")
@@ -1592,7 +1592,7 @@ def run_tests(page, base_url):
         p.toBuffer = () => window._Buffer.alloc(2 * 1024 * 1024 + 1); }""")
     qr.click('.qr-format[data-format="ur"]')
     said = qr.text_content("#qrTooLarge")
-    test("PSBT QR: too large for UR says so", said == "Too large for a UR code. Use Download PSBT."
+    test("PSBT QR: too large for UR says so", said == "Too large for a UR code. Use \"Download for signing (PSBT)\"."
          and qr.is_visible("#qrTooLarge") and not qr.is_visible("#psbtQrCanvas") and qr_timers() == 0, f"{said!r}")
     test("PSBT QR: too large moves nothing", qr_layout() == before, f"{before} -> {qr_layout()}")
     qr.evaluate("() => { const p = window._fn.lastPsbt; p.toBuffer = p._real; }")
@@ -1611,7 +1611,7 @@ def run_tests(page, base_url):
     qr.click('.qr-format[data-format="bbqr"]')
     said = qr.text_content("#qrTooLarge")
     test("PSBT QR: too large for BBQr says so and leaves no older code", drawn == (350, 1, "")
-         and said == "Too large for BBQr. Use Download PSBT." and qr.is_visible("#qrTooLarge")
+         and said == "Too large for BBQr. Use \"Download for signing (PSBT)\"." and qr.is_visible("#qrTooLarge")
          and qr_state()["width"] == 0 and qr_state()["info"] == "" and qr_timers() == 0, f"{drawn} {said!r} {qr_state()} {qr_timers()}")
     test("PSBT QR: too large for BBQr moves nothing", qr_layout() == before, f"{before} -> {qr_layout()}")
 
@@ -1626,7 +1626,7 @@ def run_tests(page, base_url):
         qr.click(f'.qr-format[data-format="{other}"]')
         said = qr.text_content("#qrTooLarge")
         test(f"PSBT QR: an unexpected error in {other} leaves no older code", drawn == (350, 1) and qr_state()["width"] == 0
-             and qr_timers() == 0 and said == "The QR code could not be made. Use Download PSBT.", f"{drawn} {said!r} {qr_state()}")
+             and qr_timers() == 0 and said == "The QR code could not be made. Use \"Download for signing (PSBT)\".", f"{drawn} {said!r} {qr_state()}")
         thrown = qr_rethrown()
         test(f"PSBT QR: an unexpected error in {other} is rethrown", thrown == ["unexpected, by the test"], f"{thrown}")
     qr.evaluate("() => { const p = window._fn.lastPsbt; p.toBuffer = p._real; }")
@@ -1718,7 +1718,7 @@ def run_tests(page, base_url):
         signed = qr.is_visible("#cardBroadcast") and bool(qr.evaluate("() => window._fn.finalTxHex"))
         after = qr.evaluate(code)
         test(f"PSBT QR: no timer and no code after a Create that signs here ({'key typed' if typed else 'code still open'})",
-             signed and after == off and "Show QR Code" in qr.text_content("#showQrPsbt"), f"{signed} {after}")
+             signed and after == off and "Show QR code" in qr.text_content("#showQrPsbt"), f"{signed} {after}")
 
     # The final transaction's code (offline page): the same limit
     qr.evaluate("() => window._fn.resetAll()")
@@ -1738,7 +1738,7 @@ def run_tests(page, base_url):
     qr.click("#showFinalTxQr")
     got = qr.evaluate(final_state)
     test("final transaction QR: too large for BBQr says so", got == {"shown": True, "width": 0,
-         "info": "Too large for BBQr. Use Download Transaction.", "button": "Hide QR Code", "timers": 0}
+         "info": "Too large for BBQr. Use Download Transaction.", "button": "Hide QR code", "timers": 0}
          and qr.is_visible("#finalTxQrPartInfo"), f"{got}")
 
     # Any other error
@@ -1752,7 +1752,7 @@ def run_tests(page, base_url):
     got = qr.evaluate(final_state)
     qr.evaluate("() => { QRGenerator.generateQR = QRGenerator._real; delete QRGenerator._real; }")
     test("final transaction QR: an unexpected error says so", got == {"shown": True, "width": 0,
-         "info": "The QR code could not be made. Use Download Transaction.", "button": "Hide QR Code", "timers": 0}
+         "info": "The QR code could not be made. Use Download Transaction.", "button": "Hide QR code", "timers": 0}
          and qr.is_visible("#finalTxQrPartInfo"), f"{got}")
     test("final transaction QR: an unexpected error is rethrown", thrown == ["unexpected, by the test"], f"{thrown}")
     qr.evaluate("() => window._fn.resetAll()")
@@ -2278,7 +2278,7 @@ def run_tests(page, base_url):
     test("UR page: parts that do not fit together say so, and the bar goes back",
          said[9:] == [["The scanned parts do not fit together. Starting again...", "0%"]] * 2, f"{said[9:]}")
     test("UR page: too large", scan(too_large["4 GB"])[0][0]
-         == "This UR code is too large to scan. Upload the signed PSBT file instead.")
+         == "This UR code is too large to scan. Add the signed file instead.")
     test("UR page: none of these reached the list", page.evaluate("() => window._fn.psbtAccumulator.length") == 2)
 
     scan(*frames[:9])
@@ -2505,10 +2505,10 @@ def run_tests(page, base_url):
     # Reload for fresh state
     open_settled(page, base_url)
 
-    # Default: 2-step layout (Create → Broadcast), button says "Create PSBT"
+    # Default: 2-step layout (Create → Broadcast), button says "Create transaction to sign"
     create_btn_text = page.evaluate("() => document.getElementById('createPsbt').textContent")
-    test("default layout: button says 'Create PSBT'",
-         create_btn_text.strip() == 'Create PSBT', f"got '{create_btn_text}'")
+    test("default layout: button says 'Create transaction to sign'",
+         create_btn_text.strip() == 'Create transaction to sign', f"got '{create_btn_text}'")
 
     visible_steps = page.evaluate("""() => {
         return Array.from(document.querySelectorAll('.step-indicator .step'))
@@ -2521,12 +2521,12 @@ def run_tests(page, base_url):
             .filter(s => s.style.display !== 'none')
             .map(s => s.querySelector('small').textContent);
     }""")
-    test("default layout: step labels are Create/Broadcast",
-         step_labels == ['Create', 'Broadcast'], f"got {step_labels}")
+    test("default layout: step labels are Build/Send",
+         step_labels == ['Build', 'Send'], f"got {step_labels}")
 
     next_btn_text = page.evaluate("() => document.getElementById('nextToSign').textContent")
-    test("default layout: next button says 'Next: Broadcast →'",
-         'Broadcast' in next_btn_text, f"got '{next_btn_text}'")
+    test("default layout: next button says 'Next: add signed files →'",
+         next_btn_text.strip() == 'Next: add signed files →', f"got '{next_btn_text}'")
 
     # Add UTXO with WIF → triggers 2-step layout
     page.evaluate("""() => {
@@ -2536,8 +2536,8 @@ def run_tests(page, base_url):
     }""")
 
     create_btn_text = page.evaluate("() => document.getElementById('createPsbt').textContent")
-    test("WIF mode: button says 'Create, Sign & Finalize'",
-         'Sign' in create_btn_text, f"got '{create_btn_text}'")
+    test("WIF mode: button says 'Sign and review (nothing is sent yet)'",
+         create_btn_text.strip() == 'Sign and review (nothing is sent yet)', f"got '{create_btn_text}'")
 
     visible_steps = page.evaluate("""() => {
         return Array.from(document.querySelectorAll('.step-indicator .step'))
@@ -2553,8 +2553,8 @@ def run_tests(page, base_url):
     }""")
 
     create_btn_text = page.evaluate("() => document.getElementById('createPsbt').textContent")
-    test("mixed mode: button says 'Create PSBT'",
-         create_btn_text.strip() == 'Create PSBT', f"got '{create_btn_text}'")
+    test("mixed mode: button says 'Create transaction to sign'",
+         create_btn_text.strip() == 'Create transaction to sign', f"got '{create_btn_text}'")
 
     visible_steps = page.evaluate("""() => {
         return Array.from(document.querySelectorAll('.step-indicator .step'))
@@ -2986,7 +2986,7 @@ def run_tests(page, base_url):
     time.sleep(1)
     msg = _all_dialogs[-1] if _all_dialogs else ""
     test("combine: unmatched WIF row is reported by outpoint",
-         "not in the uploaded PSBT" in msg and ("11" * 32 + ":0") in msg, f"got {_all_dialogs}")
+         "not in the signed file" in msg and ("11" * 32 + ":0") in msg, f"got {_all_dialogs}")
     test("combine: unmatched WIF row does not surface as 'Can not finalize'",
          "can not finalize" not in msg.lower(), f"got {msg}")
     page.evaluate("() => { window._fn.psbtAccumulator.length = 0; window._fn.renderPsbtList(); window._fn.showCard('cardCreate'); }")
@@ -3487,7 +3487,7 @@ def run_tests(page, base_url):
     page.click("#broadcastTx")
     time.sleep(1)
     test("broadcast: refused with the witness explanation",
-         any("Not broadcasting" in d and "Input #1 (" in d for d in _all_dialogs), f"{_all_dialogs}")
+         any("Not sending" in d and "Input #1 (" in d for d in _all_dialogs), f"{_all_dialogs}")
 
     # Scanned raw tx with the same defect is rejected before it is accepted
     _all_dialogs.clear()
@@ -3804,8 +3804,8 @@ def run_tests(page, base_url):
     test("import: exactly the 3 selected addresses queried, no scan",
          sorted(hd_hits) == sorted([VEC00, VEC01, VEC11]), f"{hd_hits}")
     status = page.evaluate("() => document.getElementById('fetchStatus').textContent")
-    test("import: status reports found-of-selected", "Imported 1 UTXO(s)" in status and "1 of 3 selected" in status, status)
-    test("import: empty addresses listed by chain/index", "No UTXOs on: 0/1, 1/1" in status, status)
+    test("import: status reports found-of-selected", "Imported 1 coin " in status and "1 of 3 selected" in status, status)
+    test("import: empty addresses listed by chain/index", "No coins on: 0/1, 1/1" in status, status)
     r = page.evaluate("""() => { const row = document.querySelector('#utxoContainer [data-utxo]');
         return { addr: row.querySelector('.utxo-fetched-addr').textContent, path: row.querySelector('.hw-path').value,
                  pub: row.querySelector('.hw-pubkey').value.length, xpub: row.querySelector('.hw-xpub').value,
@@ -3975,7 +3975,7 @@ def run_tests(page, base_url):
     test("partial: funded address imported", s["rows"] == 1 and s["labels"] == 1, f"{s}")
     test("partial: failed path named with its reason and a funds warning",
          "Could not check: 0/3 (API error: 500). These may hold funds." in s["status"], s["status"])
-    test("partial: a failed lookup is never worded as empty", "No UTXOs" not in s["status"], s["status"])
+    test("partial: a failed lookup is never worded as empty", "No coins" not in s["status"], s["status"])
     test("partial: status is visible inside the open dialog",
          s["open"] and s["dialogStatusOnTop"] and "Could not check: 0/3" in s["dialogStatus"], f"{s}")
     test("partial: only the failed address stays ticked", s["selected"] == ["0/3"] and s["ticked"] == ["0/3"], f"{s}")
@@ -4013,7 +4013,7 @@ def run_tests(page, base_url):
     test("all fail: nothing added", s["rows"] == 0 and s["labels"] == 0, f"{s}")
     test("all fail: says both could not be checked and nothing was imported",
          "0/0 (API error: 503), 0/1 (API error: 503)" in s["status"] and "Nothing was imported." in s["status"]
-         and "No UTXOs" not in s["status"], s["status"])
+         and "No coins" not in s["status"], s["status"])
     test("all fail: dialog stays open with both ticked", s["open"] and s["selected"] == ["0/0", "0/1"], f"{s}")
 
     # --- truly empty addresses: wording unchanged ---
@@ -4023,7 +4023,7 @@ def run_tests(page, base_url):
     run_import()
     s = fetch_state()
     test("empty: wording unchanged and dialog closes",
-         s["status"] == "No UTXOs found on the 2 selected address(es). No UTXOs on: 0/1, 0/2." and not s["open"], f"{s}")
+         s["status"] == "No coins found on the 2 selected addresses. No coins on: 0/1, 0/2." and not s["open"], f"{s}")
 
     # --- malformed responses add nothing, in all three paths ---
     good = utxo_row("b1")
@@ -4091,17 +4091,17 @@ def run_tests(page, base_url):
     run_import()
     s = fetch_state()
     test("skip existing (HD): row and label not duplicated, user told how to replace",
-         s["rows"] == 1 and s["labels"] == 1 and "Skipped 1 UTXO(s) already on this page" in s["status"]
+         s["rows"] == 1 and s["labels"] == 1 and "Skipped 1 coin already on this page" in s["status"]
          and "remove the existing row first" in s["status"], f"{s}")
     fetch_value(hd_addr[0])
     s = fetch_state()
     test("skip existing (address): re-fetch adds nothing",
-         s["rows"] == 1 and s["labels"] == 1 and s["status"].startswith("No new UTXOs added."), f"{s}")
+         s["rows"] == 1 and s["labels"] == 1 and s["status"].startswith("No new coins added."), f"{s}")
     set_reply(lambda a: (200, json.dumps([utxo_row("d1", 4000)]) if a.startswith("bc1q") else "[]"))
     fetch_value(wif)
     s = fetch_state()
     test("skip existing (WIF): re-fetch adds nothing",
-         s["rows"] == 1 and s["labels"] == 1 and s["status"].startswith("No new UTXOs added."), f"{s}")
+         s["rows"] == 1 and s["labels"] == 1 and s["status"].startswith("No new coins added."), f"{s}")
 
     # --- the key or network changing mid-import must not mislabel rows ---
     reset_fetch()
@@ -4261,20 +4261,20 @@ def run_tests(page, base_url):
     GO_ON = "\n\nGo ahead anyway?"
     no_digits = "{}: the amount must be a whole number of sats, digits only.".format
     receives_nothing = ("Output #{} has an address but would receive nothing. "
-                        "Enter an amount, lower the tip or fee rate, or remove the output.").format
+                        "Enter an amount, lower the tip or network fee, or remove the output.").format
     wipe_nothing = ("Output #1 has an address but would receive nothing. "
-                    "Lower the tip or fee rate, or add more coins.")
+                    "Lower the tip or network fee, or add more coins.")
     dust = ("Output #{} would receive {:,} sats, below the {} sat minimum for its address type. "
             "Nodes would not relay the transaction. Raise the amount or remove the output.").format
     dust_wipe = ("Output #{} would receive {:,} sats, below the 294 sat minimum for its address type. "
-                 "Nodes would not relay the transaction. Lower the tip or fee rate, or add more coins.").format
+                 "Nodes would not relay the transaction. Lower the tip or network fee, or add more coins.").format
     tip_dust = ("Tip: {} sats is below the 294 sat minimum. "
                 "Nodes would not relay the transaction. Raise the tip or choose No Tip.").format
     ask_fee = ("The miner fee would be {:,} sats ({}% of the inputs), but your fee rate needs about {:,}.\n\n"
-               "Anything not assigned to an output goes to the miner. To keep it, tick Wipe on an output." + GO_ON).format
+               "Anything not assigned to an address goes to the miner. To keep it, tick \"Send everything\" next to one of your addresses under \"Send to\"." + GO_ON).format
     ask_share = ("The miner fee would be {:,} sats ({}% of the inputs) at a fee rate of {} sat/vB." + GO_ON).format
     ask_share_wipe = ("The miner fee would be {:,} sats ({}% of the inputs), but your fee rate of {} sat/vB needs about {:,}. "
-                      "Ticking Wipe on an output keeps the rest." + GO_ON).format
+                      "Ticking \"Send everything\" under \"Send to\" keeps the rest." + GO_ON).format
     ask_rate = ("The fee rate is {} sat/vB, which is unusually high. "
                 "The miner fee would be {:,} sats ({}% of the inputs)." + GO_ON).format
     ask_rate_now = ("The fee rate is {} sat/vB, which is unusually high. The fastest current rate is {} sat/vB. "
@@ -4294,7 +4294,7 @@ def run_tests(page, base_url):
         ("destination address forgotten", ["Output #1 has 98,728 sats but no address. Enter the destination address."],
          None, dict(to=[("", W)])),
         ("tip uses up the coin", [wipe_nothing], None, dict(coins=[5200], tip=5000)),
-        ("nothing filled in", ["Add at least one output with address and value."], None, dict(to=[("", NONE)])),
+        ("nothing filled in", ["Enter the address to send to first."], None, dict(to=[("", NONE)])),
         ("address with a blank amount", [receives_nothing(1)], None, dict(to=[("wpkh", NONE)])),
         ("address with amount 0", [receives_nothing(2)], None, dict(to=[("wpkh", W), ("wpkh", "0")])),
         ("empty extra row", [], [98666, 990], dict(to=[("wpkh", W), ("", NONE)])),
@@ -4607,8 +4607,8 @@ def run_tests(page, base_url):
          and said == [ask_share(77000, "77.00", 700)] and gp.is_visible("#cardCreate"), f"{first} {asked} {said}")
     said.clear()
     gp.click('.step[data-step="2"]')
-    changed = ("The form changed after you clicked Create. Those changes are NOT in this transaction.\n\n"
-               "To use the changed form, go back and click Create again.\n\n"
+    changed = ("The form changed after you created this transaction. Those changes are NOT in this transaction.\n\n"
+               "To use the changed form, go back to step 1 and press \"Sign and review (nothing is sent yet)\".\n\n"
                "It will actually send 1 output, 99,780 sats:\n#1: 99,780 sats (0.0009978 BTC)\n" + gp.input_value(".output-address"))
     gp.click("#broadcastTx")
     gp.wait_for_timeout(300)
@@ -4824,9 +4824,17 @@ def run_tests(page, base_url):
     ui.set_viewport_size({"width": 320, "height": 844})
     test("phone: the fetch placeholder fits its box", ui.evaluate("""() => {
       const i = document.getElementById('fetchAddress'), s = getComputedStyle(i), c = document.createElement('canvas').getContext('2d');
-      c.font = s.fontSize + ' ' + s.fontFamily;
+      c.font = getComputedStyle(i, '::placeholder').fontSize + ' ' + s.fontFamily;
       return c.measureText(i.placeholder).width <= i.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight);
     }"""))
+    for width in (320, 360, 390):
+        ui.set_viewport_size({"width": width, "height": 844})
+        fits = ui.evaluate("""() => { const v = document.querySelector('.output-value'), was = [v.value, v.disabled];
+          v.disabled = false; v.value = '123456789012';
+          const x = document.querySelector('[data-output] .remove').getBoundingClientRect(), r = v.getBoundingClientRect();
+          const seen = [v.scrollWidth <= v.clientWidth, x.left >= r.right && x.top < r.bottom && x.bottom > r.top];
+          [v.value, v.disabled] = was; return seen; }""")
+        test(f"{width}px: an amount of 12 digits is not cut, and the remove button is beside it", fits == [True, True], f"{fits}")
     ui.set_viewport_size({"width": 390, "height": 844})
 
     ui.click("#addInputButton")
@@ -4861,7 +4869,7 @@ def run_tests(page, base_url):
                text: hw.querySelector('.hw-toggle').textContent, keyOnly: x(key, '.wif-toggle'), hw: x(hw, '.hw-toggle') };
     }""")
     test("check marks are plain, in the success colour, and still in the toggle text",
-         len(marks["colours"]) >= 2 and all(marks["colours"]) and marks["text"].startswith("\u2714\ufe0e HW wallet info"), f"{marks}")
+         len(marks["colours"]) >= 2 and all(marks["colours"]) and marks["text"].startswith("\u2714\ufe0e Hardware wallet details"), f"{marks}")
     test("a key-only card's toggle lines up with the others", abs(marks["keyOnly"] - marks["hw"]) < 1, f"{marks}")
 
     ui.evaluate("(z) => { window._fn.openHdImport(z); }", ZPUB84)
@@ -4876,7 +4884,7 @@ def run_tests(page, base_url):
     spacing = ui.evaluate("""() => {
       const box = s => document.querySelector(s).getBoundingClientRect();
       return { intro: box('#utxoFetchGroup').top - box('#cardCreate .intro').bottom - box('#cardCreate h3').height,
-               outputs: box('#outputsHeading + p').top - box('#outputsHeading').bottom };
+               outputs: box('#outputsHeading + *').top - box('#outputsHeading').bottom };
     }""")
     test("spacing around the two headings", spacing["intro"] >= 18 and spacing["outputs"] >= 5, f"{spacing}")
     label = ui.evaluate("""() => [...document.querySelectorAll('.step')].filter(s => s.offsetWidth).map(s => {
@@ -4895,7 +4903,7 @@ def run_tests(page, base_url):
     ui.evaluate(set_result, "02" * 120)
     done = ui.evaluate(combine)
     test("combined: a sentence replaces the hex and Combine turns secondary",
-         done["done"] == "Combined and finalized. Review below, then broadcast." and not done["hex"]
+         done["done"] == "Signatures combined. Review below, then send." and not done["hex"]
          and done["text"] == "02" * 120 and not done["primary"], f"{done}")
     ui.click("#combinedRawToggle")
     test("combined: the raw transaction opens on request", ui.evaluate(combine)["hex"])
@@ -5089,7 +5097,7 @@ def run_tests(page, base_url):
     ui.click("#combinePsbt")
     ui.wait_for_selector("#broadcastTx", state="visible")
     seen = broadcast_card()
-    test("combined, not sent: ready to broadcast", seen["primary"] and seen["done"].startswith("Combined and finalized"), f"{seen}")
+    test("combined, not sent: ready to broadcast", seen["primary"] and seen["done"].startswith("Signatures combined"), f"{seen}")
     answer["as"] = "rejected"
     ui.click("#broadcastTx")
     ui.wait_for_function("() => document.getElementById('broadcastResult').textContent.startsWith('Broadcast REJECTED')")
@@ -5122,7 +5130,7 @@ def run_tests(page, base_url):
     ui.click("#combinePsbt")
     ui.wait_for_selector("#broadcastTx", state="visible")
     seen = broadcast_card()
-    test("the new combine is ready to broadcast", seen["txid"] not in (None, "", sent) and seen["primary"] and seen["said"] == "" and seen["done"].startswith("Combined and finalized"), f"{seen}")
+    test("the new combine is ready to broadcast", seen["txid"] not in (None, "", sent) and seen["primary"] and seen["said"] == "" and seen["done"].startswith("Signatures combined"), f"{seen}")
 
     ui.evaluate("() => { window._fn.resetAll(); window._fn.showCard('cardBroadcast'); document.getElementById('combineSection').style.display = ''; document.getElementById('broadcastSection').style.display = ''; }")
     ui.evaluate(set_result, "02" * 120)
@@ -5140,7 +5148,7 @@ def run_tests(page, base_url):
         ui.evaluate(said, text)
         seen = ui.evaluate(combine)
         test(f"combined, {text[:7]!r}: the sentence and button do not change",
-             seen["done"].startswith("Combined and finalized") and ui.evaluate(state)["primary"], f"{seen}")
+             seen["done"].startswith("Signatures combined") and ui.evaluate(state)["primary"], f"{seen}")
     unknown = "TXID:\n" + "ab" * 32 + "\n\nLook up its TXID before spending the same coins again."
     ui.evaluate(said, unknown)
     test("no scroll for a rejection, an unknown outcome or offline guidance",
@@ -5161,7 +5169,7 @@ def run_tests(page, base_url):
     ui.wait_for_timeout(50)
     seen = ui.evaluate(combine)
     test("a new combine restores the first state",
-         seen["done"].startswith("Combined and finalized") and ui.evaluate(state)["primary"], f"{seen}")
+         seen["done"].startswith("Signatures combined") and ui.evaluate(state)["primary"], f"{seen}")
 
     toggle = ui.evaluate("""() => [...['#combinedRawToggle', '#psbtResult summary']].map(s => {
       const e = document.querySelector(s), c = getComputedStyle(e);
@@ -5302,6 +5310,51 @@ def run_tests(page, base_url):
     test("tools/qr-scanner.html: no external requests", qr_non_local == [], f"{qr_non_local}")
 
     # ========================================================
+    section("46b. No text names a button or heading that no longer exists")
+    # ----------------------------------------------------------
+    import html as _html
+    old_names = ("Create PSBT", "Create, Sign & Finalize", "Combine & Finalize", "Fetch Unspent", "+ Add Input", "+ Add Output",
+                 "Next: Broadcast", "Broadcast via", "Broadcasting…", "Broadcast Transaction", "Back to Create", "the Create button",
+                 "the Create step", "clicked Create", "click Create", "press Broadcast", "PSBT Hex", "Download PSBT", "Show QR Code",
+                 "Hide QR Code", "Transaction Preview", "Full details in PSBT Decoder", "HW wallet info", "WIF private key",
+                 "Import HD Wallet", "Signed PSBTs ready to combine", "Fee Rate", "Scan QR Code", "Choose Files", "Please upload", "UTXO(s)", "UTXOs", "address(es)")
+
+    def old_names_in(text):
+        text = re.sub(r"\s+", " ", _html.unescape(re.sub(r"</?(?:strong|span)[^>]*>", "", text)))
+        # "Wipe" as a word of its own: the code has names such as handleWipeToggle
+        return [n for n in old_names if n in text] + re.findall(r"\bWipe\b", text)
+
+    with open(os.path.join(_PROJECT_ROOT, "index.html"), encoding="utf-8") as f:
+        shell = re.sub(r"<!--.*?-->|<style.*?</style>", "", f.read(), flags=re.S)
+    with open(os.path.join(_PROJECT_ROOT, "app.js"), encoding="utf-8") as f:
+        code = re.sub(r"/\*.*?\*/|<!--.*?-->|(?:^|(?<=\s))//(?=\s).*?$", "", f.read(), flags=re.S | re.M)
+    test("index.html names nothing by its old name", "Create transaction to sign" in shell and old_names_in(shell) == [], f"{old_names_in(shell)}")
+    test("app.js names nothing by its old name outside comments",
+         "Combine signatures and review" in code and "no network access to send with" in code and old_names_in(code) == [], f"{old_names_in(code)}")
+    test("control: the scan finds every old name", all(n in old_names_in(f"'{n} ▸'") for n in old_names)
+         and old_names_in("<button>+ Add Input <span>(manual)</span></button> tick Wipe, handleWipeToggle()") == ["+ Add Input", "Wipe"])
+
+    names = page.context.new_page()
+    names.add_init_script("window.__TEST_MODE__ = true;")
+    open_settled(names, base_url)
+    shown = names.evaluate("""() => {
+      window._fn.addInput();
+      window._fn.addFetchedInput('a'.repeat(64), 0, 1000, '0014' + 'ab'.repeat(20), 'tb1qtest', { xfp: '', path: '0/0', pubkey: '' });
+      window._fn.addFetchedInput('b'.repeat(64), 0, 1000, '0014' + 'ab'.repeat(20), 'tb1qtest');
+      const all = [...document.body.querySelectorAll('*')].filter(e => !e.matches('script, style'));
+      return all.flatMap(e => [...[...e.childNodes].filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.data),
+        ...['placeholder', 'title', 'aria-label'].map(a => e.getAttribute(a) || '')]).filter(t => t.trim()).join(' | '); }""")
+    test("the loaded page, with coins on it, shows no old name", "Hardware wallet details" in shown and "Private key (WIF)" in shown
+         and "Send everything" in shown and "Send now via" in shown and old_names_in(shown) == [], f"{old_names_in(shown)}")
+    removes = names.evaluate("""() => { const bytes = new Uint8Array([0x70, 0x73, 0x62, 0x74, 0xff]);
+      window._fn.addPsbtToList('signed.psbt', 'file', bytes);
+      return [...document.querySelectorAll('#psbtList .remove, #utxoContainer .remove, #outputContainer .remove')]
+        .map(b => b.title === b.getAttribute('aria-label') && b.title).sort(); }""")
+    test("every remove button says what it removes",
+         removes == ["Remove this address"] + ["Remove this coin"] * 3 + ["Remove this file"], f"{removes}")
+    names.close()
+
+    # ----------------------------------------------------------
     section("47. Offline build (tools/build-offline.py)")
     # ========================================================
     # The real Tails scenario: Tor Browser there can't reach localhost, can't
@@ -5358,6 +5411,8 @@ def run_tests(page, base_url):
     test("offline: networkDetected still resolves", offline_page.evaluate("() => window._fn.networkDetected") is True)
 
     # --- (c) fetch UI hidden, hint shown, OFFLINE badge visible ---
+    test("offline: the introduction promises no Send button",
+         offline_page.text_content("#whenSent") == "Nothing is sent from this page.")
     test("offline: fetch/UTXO row hidden",
          offline_page.evaluate("() => getComputedStyle(document.getElementById('utxoFetchGroup')).display") == "none")
     test("offline: manual-entry hint shown in its place",

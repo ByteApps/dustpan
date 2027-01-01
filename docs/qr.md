@@ -12,10 +12,10 @@ All pages use `qr_generator.js` — a custom pure-JS QR code generator shared wi
 **Version range**: 1–20. Versions 7+ include BCH(18,6)-encoded version information in two 6×3 blocks.
 
 ## PSBT QR Code Display (BBQr and UR)
-After creating a PSBT, results are shown in a collapsible area with PSBT hex, Download button, and a Show/Hide QR Code toggle. Above the code, a **BBQr | UR** switch (`.qr-format`): Coldcard Q reads BBQr only, Passport Prime UR only, SeedSigner both. BBQr is the default; the choice stays while the page is open and `resetAll()` returns it to BBQr (no storage). `drawPsbtQr()` is the only drawer and keeps at most one timer (`window._qrInterval`). The QR is rendered using `qr_generator.js` on a 350×350 canvas with fixed 16px pixel margins. `.qr-box` and the two-line `#qrPartInfo` keep their size, so a switch moves nothing.
+After creating a PSBT, results are shown in a collapsible area with PSBT hex, Download button, and a "Show QR code to sign" / "Hide QR code" toggle. Above the code, a **BBQr | UR** switch (`.qr-format`): Coldcard Q reads BBQr only, Passport Prime UR only, SeedSigner both. BBQr is the default; the choice stays while the page is open and `resetAll()` returns it to BBQr (no storage). `drawPsbtQr()` is the only drawer and keeps at most one timer (`window._qrInterval`). The QR is rendered using `qr_generator.js` on a 350×350 canvas with fixed 16px pixel margins. `.qr-box` and the two-line `#qrPartInfo` keep their size, so a switch moves nothing.
 
 - **BBQr**: `bbqr` (vendored) with `splitQRs(data, 'P', { encoding: 'Z', maxVersion: 20 })`; multi-part codes cycle every 250ms.
-- **UR**: `URDecoder.createEncoder(bytes)`; each frame is made when it is due, every 250ms, endlessly when `total > 1`. A `RangeError` (over 2 MB) shows "Too large for a UR code. Use Download PSBT." in place of the code.
+- **UR**: `URDecoder.createEncoder(bytes)`; each frame is made when it is due, every 250ms, endlessly when `total > 1`. A `RangeError` (over 2 MB) shows "Too large for a UR code. Use "Download for signing (PSBT)"." in place of the code.
 - **Too large for BBQr** (over 1,295 parts, about 1 MB that does not compress): `splitQRs()` throws, and the page says so. The canvas is blanked before every drawing and on hiding, so an older PSBT's code never stays.
 - The final transaction's QR (`#showFinalTxQr`, offline page) is BBQr only.
 - `renderQrToCanvas(matrix, canvas, fixedPixels)` uses fixed pixel margins so the pattern boundary stays identical across frames with different module counts.

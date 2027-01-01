@@ -1,15 +1,15 @@
 # Steps, questions, running work, Broadcast
 
 ## Step Indicator Wizard UI
-The UI uses a 2-step wizard layout with numbered circles connected by a line: Create → Broadcast.
+The UI uses a 2-step wizard layout with numbered circles connected by a line: Build → Send.
 
 **Step indicator**: `#stepIndicator` div with `.step` circles and `.step-line` connectors. Always shows 2 steps. States: active (orange `#f7931a`), done (green `#4caf50`), inactive (gray).
 
 **Cards**: Two card divs (`#cardCreate`, `#cardBroadcast`) — only one visible at a time via `showCard(id)`. The broadcast card contains two sections: `#combineSection` (upload/combine PSBTs) and `#broadcastSection` (download/broadcast final tx).
 
 **Dynamic layout** (`updateStepLayout()`):
-- **All WIFs**: `#combineSection` hidden, `#broadcastSection` visible, button says "Create, Sign & Finalize"
-- **Some or no WIFs**: `#combineSection` visible, `#broadcastSection` hidden (revealed after combine), button says "Create PSBT"
+- **All WIFs**: `#combineSection` hidden, `#broadcastSection` visible, button says "Sign and review (nothing is sent yet)"
+- **Some or no WIFs**: `#combineSection` visible, `#broadcastSection` hidden (revealed after combine), button says "Create transaction to sign"
 
 Called on init and whenever UTXOs change (add/remove/fetch/WIF entry).
 
@@ -23,7 +23,7 @@ Called on init and whenever UTXOs change (add/remove/fetch/WIF entry).
 
 **Download Transaction**: The broadcast card's download button offers the finalized raw transaction hex (`.txn` file) instead of the PSBT.
 
-**Signing hint**: A hint paragraph below the PSBT hex on the create card tells users to sign the PSBT with each wallet separately, then click Next: Broadcast to upload and combine.
+**Signing hint**: A hint paragraph below the PSBT hex on the create card tells users to sign the PSBT with each wallet separately, then click "Next: add signed files" to add and combine them.
 
 ## Confirmations and Running Lookups
 - `isUnusualFeeRate()`: Create asks on mainnet above `min(200, max(10, 3 x fastest fetched rate))`, or
@@ -66,7 +66,7 @@ Called on init and whenever UTXOs change (add/remove/fetch/WIF entry).
 - `rowCoin(row)` is the only reader of a row's txid and output index. The txid is lower case, like the keys
   of `rawTxCache`. The index is digits only, at most 4294967295, else NaN: `parseInt` reads "0zz" as 0. A WIF
   row edited to such an index after Create matches no input at Combine and is reported.
-- A new "Create PSBT" after a confirmed broadcast takes the sent transaction off the Broadcast card
+- A new "Create transaction to sign" after a confirmed broadcast takes the sent transaction off the Broadcast card
   (`forgetSentTransaction()`), so it is neither offered again nor taken for the new one. A transaction that
   was rejected, or whose outcome is unknown, stays.
 - Messages count inputs from 1 ("Input #1"). bitcoinjs counts from 0: `countingFromOne()` corrects its errors.

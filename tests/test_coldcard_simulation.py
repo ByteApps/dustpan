@@ -495,7 +495,7 @@ def run_tests():
                     timeout=30000)
                 # Wait for the fetch to fully complete (the status line is the last step).
                 page.wait_for_function(
-                    "() => /^Added \\d+ UTXO\\(s\\)\\.(?! Fetching)/.test(document.getElementById('fetchStatus').textContent)",
+                    "() => /^Added \\d+ coins?\\.(?! Checking)/.test(document.getElementById('fetchStatus').textContent)",
                     timeout=10000)
 
                 # Fetch WIF UTXOs

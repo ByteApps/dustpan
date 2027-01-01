@@ -324,6 +324,17 @@
     #dialogButtons button { flex: 1 1 0; min-height: 44px; margin: 0; }
     #dialogButtons button[aria-disabled="true"] { opacity: 0.6; cursor: default; }
     #dialogButtons button:focus-visible { outline-color: #fff; }  /* orange is lost on the orange button */
+    /* With two answers the safe one is filled and the other outlined. */
+    #dialogButtons:has(#dialogYes:not([hidden])) #dialogNo {
+      background: linear-gradient(135deg, var(--btc-orange), #e8850f); border-color: transparent;
+      color: var(--on-orange); font-weight: 600;
+    }
+    #dialogButtons #dialogYes, #dialogButtons #dialogYes:disabled {
+      background: transparent; border: 1px solid rgba(255,255,255,0.35); color: var(--text-primary);
+      transform: none; box-shadow: none;
+    }
+    #dialogButtons #dialogYes:not(:disabled):hover { background: rgba(255,255,255,0.1); }
+    #dialogButtons #dialogYes:disabled { opacity: 0.6; }
     @media (max-width: 480px) {
       #dialogButtons { flex-direction: column-reverse; }  /* the button that says yes on top */
       #dialogButtons button { flex: 0 0 auto; }
@@ -340,9 +351,11 @@
       #dialogNo, #dialogNo:hover { order: 2; position: sticky; bottom: 0; background: #2d3751;
         box-shadow: 0 0.75rem 0 0.75rem var(--btc-blue); }  /* no text beside or below it */
       #dialogButtons #dialogNo[aria-disabled="true"] { opacity: 1; color: var(--text-secondary); }
+      #dialogButtons:has(#dialogYes:not([hidden])) #dialogNo[aria-disabled="true"] { background: #8a5a1c; color: #fff; }
     }
     /* Spacing */
-    .intro { margin-bottom: 1.25rem; }
+    .intro { margin: 0.5rem 0 1.25rem; }
+    #combineSection > p:first-child { margin-top: 0.5rem !important; }  /* not touching the heading */
     #outputsHeading { margin-bottom: 0.35rem; }
     #outputsHeading + p { margin-bottom: 0.2rem; }
     #uploadRow { margin-top: 0.8rem; }
@@ -365,12 +378,42 @@
       /* Room for the progress labels on one line at 360 px. */
       #createPsbt, #combinePsbt { padding-left: 0.5rem; padding-right: 0.5rem; }
     }
+    /* Touch: at least 44 px to tap. The targets grow, the type does not. */
+    @media (max-width: 480px), (pointer: coarse) {
+      button, select, [data-output] input { min-height: 44px; }
+      button { min-width: 44px; }
+      label.btn-secondary { line-height: 26px; }
+      #backendToggle, #feeRateToggle, #tipToggle, #locktimeToggle, .tx-preview-toggle { min-height: 44px; }
+      summary { line-height: 44px; }
+      .hw-toggle, .wif-toggle, .utxo-fetched .hw-toggle, .utxo-fetched .wif-toggle { line-height: 44px; margin-top: 0; }
+      .utxo-fetched .remove, .psbt-list-item .remove { width: 44px; flex: 0 0 44px; }
+      .psbt-list-item .psbt-inspect { min-height: 44px; display: inline-flex; align-items: center; padding: 0 0.25rem; }
+      .utxo-txid { flex-basis: 7rem; }  /* the ✕ stays on the first line at 360 px */
+      .wipe-label { min-height: 44px; margin-top: 0.5rem; padding: 0; }
+      #hdSelectPage + label { line-height: 44px; }
+      .hd-addr-row { min-height: 44px; }
+      .hw-toggle { margin-right: 0.8rem; }
+      .hw-toggle ~ .wif-toggle { margin-left: 0; }  /* no indent when it wraps */
+      #feeRateGroup, #tipGroup, #locktimeGroup { margin-top: 0.25rem !important; }  /* the rows are tall enough */
+      #feeRateGroup:has(#feeRateBody:not([style*="none"])) + #tipGroup { margin-top: 1rem !important; }  /* not right under Undo */
+    }
+    /* Very narrow: amounts of 10 and more digits need the line, so "Send everything" goes under them. */
+    @media (max-width: 380px) { [data-output] .row > .wipe-label { order: 1; flex: 1 1 100%; margin-top: 0; } }
+    /* The whole placeholder stays readable; what is typed keeps its size. */
+    @media (max-width: 385px) { #fetchAddress::placeholder { font-size: 3.7vw; } }
+    #offlineFetchHint { margin-top: 0.4rem; }
+    /* Narrow: the dialog's title keeps the width, the shortened key goes under it. */
+    @media (max-width: 480px) {
+      #hdImportDialog > div:first-child { flex-wrap: wrap; }
+      #hdImportDialog > div:first-child h3 { flex: 1 1 0; }
+      #hdImportXpubShort { order: 1; width: 100%; }
+    }
   </style>
 </head>
 <body>
 <div class="container">
   <h1><span style="color:var(--btc-orange);">Dust</span>pan <span id="offlineBadge" style="display:none;font-size:0.62rem;font-weight:700;letter-spacing:0.05em;vertical-align:middle;padding:0.2rem 0.5rem;border-radius:999px;background:rgba(231,76,60,0.15);border:1px solid var(--danger);color:var(--danger);">OFFLINE</span></h1>
-  <p class="subtitle">Sweep bitcoin across hardware, hot & paper wallets</p>
+  <p class="subtitle">Move bitcoin from several wallets into one</p>
 
   <div class="network-bar">
     <label for="network" style="margin:0;">Network:</label>
@@ -407,27 +450,28 @@
   </div>
 
   <div class="step-indicator" id="stepIndicator">
-    <div class="step active" data-step="1"><span>1</span><small>Create</small></div>
+    <div class="step active" data-step="1"><span>1</span><small>Build</small></div>
     <div class="step-line"></div>
-    <div class="step" data-step="2"><span>2</span><small>Sign</small></div>
+    <div class="step" data-step="2"><span>2</span><small>Send</small></div>
     <div class="step-line"></div>
     <div class="step" data-step="3"><span>3</span><small>Combine</small></div>
     <div class="step-line"></div>
-    <div class="step" data-step="4"><span>4</span><small>Broadcast</small></div>
+    <div class="step" data-step="4"><span>4</span><small>Send</small></div>
   </div>
 
   <div class="card" id="cardCreate">
-    <h2>1. Create PSBT</h2>
-    <p class="intro" style="color:var(--text-secondary);font-size:0.85rem;margin-top:0;">Add inputs from each wallet by fetching UTXOs, set the outputs and fee, then download the unsigned PSBT file. Remove individual UTXOs from the list if you don't want to spend the entire wallet.</p>
+    <h2>1. Build the transaction</h2>
+    <p class="intro" style="color:var(--text-secondary);font-size:0.85rem;">Collect the bitcoin from one or more wallets and send it to one address. <span id="whenSent">Nothing is sent until you press Send in step 2.</span></p>
 
     <div>
-      <h3>Add addresses, WIFs, xpubs, etc.</h3>
+      <h3>Where is the bitcoin now?</h3>
       <div id="utxoFetchGroup" style="margin-bottom:1rem;">
         <div class="row">
-          <input class="grow" type="text" id="fetchAddress" placeholder="address, xpub/zpub, or WIF key">
+          <input class="grow" type="text" id="fetchAddress" placeholder="Address, private key or wallet public key" aria-describedby="fetchHelp">
           <button type="button" id="fetchScanQrBtn" class="btn-secondary" style="width:auto;flex:0 0 auto;padding:0.4rem 0.6rem;" title="Scan QR code">&#x1F4F7;</button>
-          <button type="button" id="fetchUtxosBtn" class="btn-secondary" style="width:140px;flex:0 0 140px;">Fetch Unspent</button>
+          <button type="button" id="fetchUtxosBtn" class="btn-secondary" style="width:140px;flex:0 0 140px;">Find coins</button>
         </div>
+        <div id="fetchHelp" style="font-size:0.75rem;color:var(--text-secondary);margin-top:0.3rem;">Private key = WIF. Wallet public key = xpub or zpub.</div>
         <div id="fetchScannerArea" style="display:none; margin-top:0.5rem;">
           <div style="position:relative; max-width:350px; margin:0 auto; border:3px solid var(--btc-orange); border-radius:8px; overflow:hidden;">
             <video id="fetchQrVideo" autoplay playsinline muted style="width:100%; display:block;"></video>
@@ -441,17 +485,17 @@
         <div id="fetchStatus" style="font-size:0.85rem;color:var(--text-secondary);margin-top:0.3rem;"></div>
       </div>
       <div id="offlineFetchHint" style="display:none;color:var(--text-secondary);font-size:0.85rem;margin-bottom:1rem;">
-        Offline build &mdash; UTXO lookups need a network, so add each one manually with
-        <strong>+ Add Input</strong> (txid, vout, value in sats, scriptPubKey), or build the PSBT on
-        another device and upload/scan it below to sign.
+        Offline build &mdash; coin lookups need a network, so add each coin with
+        <strong>+ Add a coin by hand</strong> (txid, vout, value in sats, scriptPubKey), or build the PSBT on
+        another device and add it in step 2 to sign.
       </div>
       <div id="utxoContainer"></div>
-      <button type="button" id="addInputButton" class="btn-secondary">+ Add Input <span style="color:var(--text-secondary);font-size:0.82rem;font-weight:normal;">(manual entry)</span></button>
+      <button type="button" id="addInputButton" class="btn-secondary">+ Add a coin by hand <span style="color:var(--text-secondary);font-size:0.82rem;font-weight:normal;">(advanced)</span></button>
     </div>
 
     <div id="feeRateGroup" style="margin-top:1rem;">
       <div style="display:flex;align-items:center;gap:0.5rem;cursor:pointer;" id="feeRateToggle">
-        <h3 style="margin:0;white-space:nowrap;flex-shrink:0;">Fee Rate</h3>
+        <h3 style="margin:0;white-space:nowrap;flex-shrink:0;">Network fee</h3>
         <span id="feeRateChevron" style="font-size:0.7rem;color:var(--text-secondary);transition:transform 0.2s;transform:rotate(-90deg);">&#9660;</span>
         <span id="feeRateSummary" style="color:var(--text-secondary);font-size:0.85rem;min-width:0;"></span>
       </div>
@@ -511,13 +555,12 @@
     </div>
 
     <div style="margin-top:1rem;">
-      <h3 id="outputsHeading">Outputs</h3>
-      <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0;">Gifting Bitcoin? Create an awesome <a href="https://byteapps.com/bitcoin-gift-paper-wallet/" target="_blank">Paper Wallet!</a></p>
+      <h3 id="outputsHeading">Send to</h3>
       <div id="outputContainer"></div>
-      <button type="button" id="addOutputButton" class="btn-secondary">+ Add Output</button>
+      <button type="button" id="addOutputButton" class="btn-secondary">+ Add another address</button>
     </div>
 
-    <button id="createPsbt" class="btn-primary" style="margin-top:1rem;">Create PSBT</button>
+    <button id="createPsbt" class="btn-primary" style="margin-top:1rem;">Create transaction to sign</button>
     <div class="busy-anchor"><p id="createBusy" class="busy-note" role="status"></p></div>
     <label id="softwareSignerOverrideLabel" style="display:flex;gap:0.5rem;align-items:flex-start;margin-top:0.6rem;font-size:0.8rem;color:var(--text-secondary);cursor:pointer;">
       <input type="checkbox" id="softwareSignerOverride" style="margin-top:0.15rem;flex:0 0 auto;width:auto;">
@@ -526,14 +569,14 @@
 
     <div id="psbtResult" style="display:none; margin-top:1rem;">
       <details style="margin-bottom:0.5rem;">
-        <summary style="cursor:pointer; color:var(--text-secondary); font-size:0.85rem;">PSBT Hex</summary>
+        <summary style="cursor:pointer; color:var(--text-secondary); font-size:0.85rem;">PSBT as text (hex)</summary>
         <pre id="psbtHex" style="font-size:0.7rem; word-break:break-all; max-height:200px; overflow-y:auto; background:rgba(0,0,0,0.2); padding:0.5rem; border-radius:4px; user-select:all;"></pre>
       </details>
-      <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0.5rem;margin-bottom:0.5rem;">Check the <strong>Transaction Preview</strong> below, then sign this PSBT separately with each wallet (hardware wallet, Bitcoin Core, etc.) and click <strong>Next: Broadcast</strong> to upload and combine the signed copies.</p>
+      <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0.5rem;margin-bottom:0.5rem;">Check <strong>Review what will be sent</strong> below, then sign this PSBT separately with each wallet (hardware wallet, Bitcoin Core, etc.) and click <strong>Next: add signed files</strong> to add and combine the signed files.</p>
       <div id="psbtActions" style="display:flex; gap:0.5rem; flex-wrap:wrap;">
-        <button id="downloadPsbt" class="btn-secondary">Download PSBT</button>
-        <button id="showQrPsbt" class="btn-secondary">Show QR Code (Air-gap signing)</button>
-        <button id="nextToSign" class="btn-primary" style="width:auto;">Next: Broadcast &rarr;</button>
+        <button id="downloadPsbt" class="btn-secondary">Download for signing (PSBT)</button>
+        <button id="showQrPsbt" class="btn-secondary">Show QR code to sign</button>
+        <button id="nextToSign" class="btn-primary" style="width:auto;">Next: add signed files &rarr;</button>
       </div>
       <div id="qrDisplay" style="display:none; text-align:center; margin-top:1rem;">
         <div class="fee-presets qr-formats" role="group" aria-label="QR code type">
@@ -553,19 +596,19 @@
 
     <div id="wifSignResult" style="display:none; margin-top:1rem;">
       <pre id="wifSignedTxHex" style="font-size:0.7rem; word-break:break-all; max-height:200px; overflow-y:auto; background:rgba(0,0,0,0.2); padding:0.5rem; border-radius:4px; user-select:all;"></pre>
-      <button id="nextToBroadcast" class="btn-primary" style="margin-top:0.5rem;width:auto;">Next: Broadcast &rarr;</button>
+      <button id="nextToBroadcast" class="btn-primary" style="margin-top:0.5rem;width:auto;">Next: review and send &rarr;</button>
     </div>
   </div>
 
   <div class="card hidden" id="cardBroadcast">
-    <h2 id="broadcastHeading">2. Broadcast Transaction</h2>
+    <h2 id="broadcastHeading">2. Review and send</h2>
 
     <div id="combineSection">
-      <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0;">Upload the signed PSBT(s) from your hardware wallet (via file or QR scan), then combine and finalize. Any hot wallet (WIF) inputs are signed automatically.</p>
+      <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0;">Add the signed file (PSBT) from each wallet, or scan its QR code. Private keys you entered in step 1 sign by themselves.</p>
       <div id="uploadRow" style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap;">
-        <label for="psbtFiles" class="btn-secondary" style="width:auto; flex:0 0 auto; white-space:nowrap; cursor:pointer; display:inline-block; text-align:center;">&#128194; Choose Files</label>
+        <label for="psbtFiles" class="btn-secondary" style="width:auto; flex:0 0 auto; white-space:nowrap; cursor:pointer; display:inline-block; text-align:center;">&#128194; Choose files</label>
         <input type="file" id="psbtFiles" multiple class="psbt-upload" style="display:none;"/>
-        <button type="button" id="scanQrBtn" class="btn-secondary" style="width:auto; flex:0 0 auto; white-space:nowrap; margin-top:0; padding-top:0.5rem; padding-bottom:0.5rem;">&#128247; Scan QR Code</button>
+        <button type="button" id="scanQrBtn" class="btn-secondary" style="width:auto; flex:0 0 auto; white-space:nowrap; margin-top:0; padding-top:0.5rem; padding-bottom:0.5rem;">&#128247; Scan QR code</button>
       </div>
 
       <div id="qrScannerArea" style="display:none; margin-top:0.8rem;">
@@ -583,11 +626,11 @@
       </div>
 
       <div id="psbtListContainer" style="display:none; margin-top:0.8rem;">
-        <div style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:0.3rem;">Signed PSBTs ready to combine:</div>
+        <div style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:0.3rem;">Signed files added (PSBT):</div>
         <div id="psbtList"></div>
       </div>
 
-      <button id="combinePsbt" class="btn-primary" style="margin-top:0.8rem;">Combine & Finalize</button>
+      <button id="combinePsbt" class="btn-primary" style="margin-top:0.8rem;">Combine signatures and review</button>
       <div class="busy-anchor"><p id="combineBusy" class="busy-note" role="status"></p></div>
       <p id="combinedDone" role="status"></p>
       <details id="combinedRaw"><summary id="combinedRawToggle" aria-controls="combinedResult">Raw transaction</summary></details>
@@ -596,23 +639,25 @@
 
     <div id="broadcastSection">
       <div id="finalTxPreview" class="tx-preview"></div>
-      <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0;">Download the finalized transaction for your records or broadcast it to the Bitcoin network.</p>
+      <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0;">Download the finalized transaction for your records or send it to the Bitcoin network.</p>
       <button id="downloadFinalPsbt" class="btn-secondary">Download Transaction</button>
-      <button id="showFinalTxQr" class="btn-secondary" style="display:none;margin-top:0.5rem;">Show QR Code</button>
+      <button id="showFinalTxQr" class="btn-secondary" style="display:none;margin-top:0.5rem;">Show QR code</button>
       <div id="finalTxQrDisplay" style="display:none; text-align:center; margin-top:1rem;">
         <canvas id="finalTxQrCanvas" style="display:block; margin:0 auto;"></canvas>
         <div id="finalTxQrPartInfo" style="color:var(--text-secondary); font-size:0.8rem; margin-top:0.3rem;"></div>
       </div>
-      <button id="broadcastTx" class="btn-success" style="margin-top:0.5rem;">Broadcast via mempool.space</button>
+      <button id="broadcastTx" class="btn-success" style="margin-top:0.5rem;">Send now via mempool.space</button>
       <pre id="broadcastResult"></pre>
     </div>
 
-    <button type="button" id="backToCreate" class="btn-secondary" style="width:auto;">&larr; Back to Create</button>
+    <button type="button" id="backToCreate" class="btn-secondary" style="width:auto;">&larr; Back to step 1</button>
   </div>
+
+  <p style="text-align:center;color:var(--text-secondary);font-size:0.85rem;">Gifting Bitcoin? Create an awesome <a href="https://byteapps.com/bitcoin-gift-paper-wallet/" target="_blank">Paper Wallet!</a></p>
 
   <div style="text-align: center; padding: 24px 16px 12px; margin-top: 32px; border-top: 1px solid rgba(255,255,255,0.1); color: var(--text-secondary); font-size: 12px; line-height: 1.6;">
     &#9888;&#65039; <strong>No Warranty &middot; Use at Your Own Risk</strong><br>
-    Dustpan is provided as-is, without warranty of any kind. The author is not responsible for any loss of funds from transactions created with this tool. Always verify addresses, amounts, and fees before signing and broadcasting.
+    Dustpan is provided as-is, without warranty of any kind. The author is not responsible for any loss of funds from transactions created with this tool. Always verify addresses, amounts, and fees before signing and sending.
   </div>
 </div><!-- /.container -->
 
@@ -630,9 +675,9 @@
   <div id="hdImportOverlay" style="display:none; position:fixed; inset:0; background:rgba(8,12,20,0.72); z-index:50; align-items:center; justify-content:center; padding:16px;">
     <div id="hdImportDialog" style="width:min(560px, 100%); max-height:86vh; display:flex; flex-direction:column; background:#161d2b; border:1px solid rgba(255,255,255,0.14); border-radius:12px; box-shadow:0 18px 60px rgba(0,0,0,0.5);">
       <div style="display:flex; align-items:baseline; gap:0.6rem; padding:1rem 1.2rem 0.6rem;">
-        <h3 style="margin:0;">Import HD Wallet</h3>
+        <h3 style="margin:0;">Choose addresses from this wallet</h3>
         <span id="hdImportXpubShort" style="color:var(--text-secondary); font-family:'Courier New',monospace; font-size:0.78rem;"></span>
-        <button type="button" id="hdImportClose" class="remove" style="margin-left:auto;">✕</button>
+        <button type="button" id="hdImportClose" class="remove" style="margin-left:auto;" aria-label="Close" title="Close">✕</button>
       </div>
 
       <div id="hdImportStatus" role="alert" style="display:none; margin:0 1.2rem 0.6rem; padding:0.6rem 0.8rem; border:1px solid var(--btc-orange); border-radius:8px; font-size:0.85rem; max-height:20vh; overflow-y:auto; flex:0 0 auto;"></div>

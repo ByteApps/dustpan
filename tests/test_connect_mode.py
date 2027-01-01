@@ -391,7 +391,7 @@ def run_tests(page, base_url, server_url, node):
         "() => document.getElementById('fetchStatus').textContent.includes('Added')",
         timeout=15000)
     status_text = page.text_content("#fetchStatus")
-    test("browser: UTXO fetched via the UI through the bridge", "Added 1 UTXO" in status_text,
+    test("browser: UTXO fetched via the UI through the bridge", "Added 1 coin" in status_text,
          f"got: {status_text}")
 
     utxo_rows = page.query_selector_all("[data-utxo]")

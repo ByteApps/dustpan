@@ -219,7 +219,7 @@ def sweep(browser, base, w, cli, tag, title, sources, outputs, app_js=None,
             page.fill("#fetchAddress", w.wif)
             page.click("#fetchUtxosBtn")
             page.wait_for_function(
-                "() => /^(Added|Error|No UTXO)/.test(document.getElementById('fetchStatus').textContent)",
+                "() => /^(Added|Error|No (new )?coins)/.test(document.getElementById('fetchStatus').textContent)",
                 timeout=30000)
             test(f"{tag} WIF: P2WPKH and P2TR coins import",
                  page.locator("#utxoContainer [data-utxo]").count() - before >= 2,

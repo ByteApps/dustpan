@@ -351,9 +351,9 @@ def run_tests():
         page.wait_for_timeout(300)
 
         # Mixed WIF + HW mode: WIF signing is deferred to the combine step,
-        # so the button reads plain "Create PSBT".
+        # so the button reads plain "Create transaction to sign".
         btn_text = page.locator("#createPsbt").inner_text()
-        test("button says Create PSBT (mixed mode)", btn_text.strip() == "Create PSBT", f"got: '{btn_text}'")
+        test("button says Create transaction to sign (mixed mode)", btn_text.strip() == "Create transaction to sign", f"got: '{btn_text}'")
 
         # Click Create (may fetch nonWitnessUtxo from mempool.space)
         print("  Creating PSBT...")
