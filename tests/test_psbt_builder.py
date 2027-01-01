@@ -216,6 +216,12 @@ def section(title):
 # Tests
 # ============================================================
 
+def open_settled(page, url):
+    """Detection sets the network late, which also clears the rows: wait until it has."""
+    page.goto(url)
+    page.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=20000)
+
+
 def run_tests(page, base_url):
     """Run all tests against the loaded page."""
 
@@ -237,8 +243,7 @@ def run_tests(page, base_url):
     page.route("**/v1/fees/recommended", lambda route, req: route.fulfill(
         status=200, content_type="application/json",
         body='{"fastestFee":3,"halfHourFee":2,"hourFee":1,"economyFee":1,"minimumFee":1}'))
-    page.goto(base_url)
-    page.wait_for_function("() => window._fn !== undefined", timeout=15000)
+    open_settled(page, base_url)
     # Settle one stubbed fetch so tipHeight is deterministic from here on.
     page.evaluate("() => window._fn.fetchTipHeight()")
 
@@ -701,8 +706,7 @@ def run_tests(page, base_url):
     # ========================================================
 
     # Reload page to check default state
-    page.goto(base_url)
-    page.wait_for_function("() => window._fn !== undefined", timeout=15000)
+    open_settled(page, base_url)
     count = page.evaluate("() => document.querySelectorAll('#outputContainer [data-output]').length")
     test("default output row on load", count == 1)
 
@@ -2349,8 +2353,7 @@ def run_tests(page, base_url):
     # ========================================================
 
     # Clear accumulator by reloading page
-    page.goto(base_url)
-    page.wait_for_function("() => window._fn !== undefined", timeout=15000)
+    open_settled(page, base_url)
     _all_dialogs.clear()
 
     accum_len = page.evaluate("() => window._fn.psbtAccumulator.length")
@@ -2387,8 +2390,7 @@ def run_tests(page, base_url):
     section("30. WIF Detection (isWif)")
     # ========================================================
 
-    page.goto(base_url)
-    page.wait_for_function("() => window._fn !== undefined", timeout=15000)
+    open_settled(page, base_url)
 
     # Select testnet for WIF tests (c/9 prefixes)
     page.select_option("#network", "testnet")
@@ -2425,8 +2427,7 @@ def run_tests(page, base_url):
     section("31. Step Indicator Wizard")
     # ========================================================
 
-    page.goto(base_url)
-    page.wait_for_function("() => window._fn !== undefined", timeout=15000)
+    open_settled(page, base_url)
 
     # Step indicator should exist
     step_count = page.evaluate("() => document.querySelectorAll('.step-indicator .step').length")
@@ -2458,8 +2459,7 @@ def run_tests(page, base_url):
     section("32. allUtxosHaveWif")
     # ========================================================
 
-    page.goto(base_url)
-    page.wait_for_function("() => window._fn !== undefined", timeout=15000)
+    open_settled(page, base_url)
 
     # Empty → false
     result = page.evaluate("() => window._fn.allUtxosHaveWif()")
@@ -2498,8 +2498,7 @@ def run_tests(page, base_url):
     # ========================================================
 
     # Reload for fresh state
-    page.goto(base_url)
-    page.wait_for_function("() => window._fn !== undefined", timeout=15000)
+    open_settled(page, base_url)
 
     # Default: 2-step layout (Create → Broadcast), button says "Create PSBT"
     create_btn_text = page.evaluate("() => document.getElementById('createPsbt').textContent")
@@ -2572,8 +2571,7 @@ def run_tests(page, base_url):
     # ========================================================
 
     # Reload for fresh state
-    page.goto(base_url)
-    page.wait_for_function("() => window._fn !== undefined", timeout=15000)
+    open_settled(page, base_url)
 
     # Default: 0.99% preset active
     active_pct = page.evaluate("""() => {
@@ -2673,8 +2671,7 @@ def run_tests(page, base_url):
     section("35. Fetch QR Scanner (parseFetchQrData)")
     # ========================================================
 
-    page.goto(base_url)
-    page.wait_for_function("() => window._fn !== undefined", timeout=15000)
+    open_settled(page, base_url)
 
     # Select regtest for validation (regtest accepts bcrt1q addresses)
     page.select_option("#network", "regtest")
@@ -2781,8 +2778,7 @@ def run_tests(page, base_url):
     section("36. resetAll, Clickable Steps, Network Switch")
     # ========================================================
 
-    page.goto(base_url)
-    page.wait_for_function("() => window._fn !== undefined", timeout=15000)
+    open_settled(page, base_url)
 
     # Add a UTXO and verify it exists
     page.evaluate("""() => {

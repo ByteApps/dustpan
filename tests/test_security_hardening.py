@@ -4602,7 +4602,8 @@ def large_sections(browser, base):
         .filter(e => e.offsetHeight && getComputedStyle(e).visibility === 'visible').map(e => e.getBoundingClientRect().bottom);
       return document.getElementById('tipToggle').getBoundingClientRect().top - Math.max(...seen); }"""
     EDGE = "() => document.getElementById('removeSmallest').getBoundingClientRect().bottom"
-    gaps = []
+    NOTE_GAP = "() => document.getElementById('undoRemove').getBoundingClientRect().top - document.getElementById('removedNote').getBoundingClientRect().bottom"
+    gaps, above = [], []
     for width in (360, 390, 820, 1280):
         page.set_viewport_size({"width": width, "height": 900})
         few()
@@ -4616,6 +4617,7 @@ def large_sections(browser, base):
             page.click(REMOVE)
             page.wait_for_timeout(100)
             gap.append(round(page.evaluate(GAP), 1))
+            above.append((width, round(page.evaluate(NOTE_GAP), 1)))
             low.append(round(page.evaluate(TIP) - edge, 1))
         before = page.evaluate(TIP)
         page.evaluate("() => { R.rows()[0].querySelector('.wif-key').dispatchEvent(new Event('input', { bubbles: true })); }")
@@ -4623,6 +4625,7 @@ def large_sections(browser, base):
         low.append(round(page.evaluate(TIP) - before, 1))
         gaps.append((width, gap, low))
     test("the space above Tip stays small: after each removal and after the offer's end", all(12 <= g <= (50 if width == 360 else 36) for width, gap, _ in gaps for g in gap), f"{gaps}")
+    test("nor is the space just moved to above Undo", all(7 <= g <= 36 for _, g in above), f"{above}")
     test("and Tip never rises above the button that was pressed", all(min(low[:-1]) >= 0 and abs(low[-1]) <= 1 for _, _, low in gaps), f"{gaps}")
     print(f"    gap above Tip (removal, second, offer ended), Tip from the button's edge: {gaps}")
     few()
@@ -6805,8 +6808,13 @@ def dialog_sections(browser, base):
     # ----------------------------------------------------------
     section("Dialogs E. The same when the final transaction leaves the page")
     # ----------------------------------------------------------
-    EDITED = """() => { T.form([[T.key('p2wpkh'), true]]); return document.getElementById('createPsbt').onclick().then(() => {
-      window.HEX = window._fn.finalTxHex; document.querySelector('.output-value').value = '70000'; document.getElementById('showFinalTxQr').style.display = ''; }); }"""
+    # The preview reports its height a little later and pushes the buttons down: a click made
+    # meanwhile lands in its frame. So the setup ends 300 ms after the last report.
+    EDITED = """() => { T.form([[T.key('p2wpkh'), true]]);
+      const grown = new Promise(done => { let last; setTimeout(done, 10000);
+        window.addEventListener('message', e => { if (e.data && e.data.type === 'psbt-decoder:height') { clearTimeout(last); last = setTimeout(done, 300); } }); });
+      return document.getElementById('createPsbt').onclick().then(() => {
+        window.HEX = window._fn.finalTxHex; document.querySelector('.output-value').value = '70000'; document.getElementById('showFinalTxQr').style.display = ''; return grown; }); }"""
     OTHER = "() => { const k = T.key('p2wpkh'); window._fn.finalTxHex = T.finalHex(T.sign(T.psbt(k), 0, k, 1)); }"
     for button, act, nothing in (("#broadcastTx", "Broadcast", "Not broadcast: "), ("#downloadFinalPsbt", "Download", "Nothing was downloaded: "),
                                  ("#showFinalTxQr", "Show", "The QR code was not shown: ")):
