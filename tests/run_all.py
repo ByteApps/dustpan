@@ -156,6 +156,7 @@ def build_plan(args):
                         timeout=300, needs_results=False),
         "server": Suite("server", [py, t("test_server_hardening.py")], timeout=300),
         "sign-cli": Suite("sign-cli", [py, t("test_sign_psbt_cli.py")], timeout=180),
+        "release-sign": Suite("release-sign", [py, t("test_release_signing.py")], timeout=300),
         **{f"security-{part}": Suite(f"security-{part}", [py, t("test_security_hardening.py"), "--part", part], timeout=1200)
            for part in SECURITY_PARTS},
         "pages": Suite("pages", [py, t("test_pages_static.py")], timeout=600),
@@ -185,7 +186,7 @@ def build_plan(args):
     # (phase, [suite names]); suites inside a phase run in PARALLEL,
     # phases run in order. See the module docstring for why.
     phases = [
-        ("parallel: no bitcoind", ["vendor", "decoder", "server", "sign-cli"]),
+        ("parallel: no bitcoind", ["vendor", "decoder", "server", "sign-cli", "release-sign"]),
         ("parallel: Playwright static", ["unit", "comparison", "pages", "decoder-int"]
          + [s for s in SECURITY if s != "security-clicks"]),
         # It clicks within fractions of a second, which a busy processor makes too late.

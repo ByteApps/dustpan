@@ -98,30 +98,52 @@ The server provides a faucet and auto-mining, and exposes mempool.space-compatib
 
 Tor Browser on [Tails](https://tails.net/) can't reach `localhost` (no dev server) and can't install a PWA, so the offline deliverable is **one self-contained HTML file** opened straight from disk (`file://`) -- no server, no install. UTXOs and PSBTs move by manual entry, file upload, or QR code only; everything that needs a network call (fetching UTXOs by address/xpub, fee-rate/tip-height lookups, broadcasting) is disabled or replaced with a manual hand-off.
 
-**Download it (recommended):** every tagged release on the [Releases page](https://github.com/ByteApps/dustpan/releases) ships `dustpan-offline.html` with a `.sha256` checksum and a GPG detached signature (`.asc`) -- grab the latest, then jump to *Verify before trusting it* below. Building it yourself from a reviewed checkout is the more paranoid alternative:
+**Download it (recommended):** every tagged release on the [Releases page](https://github.com/ByteApps/dustpan/releases) ships `dustpan-offline.html` with a `.sha256` checksum and a GPG detached signature (`.asc`) -- grab all three files of the latest, then [verify them](#verify-a-release). Building it yourself from a reviewed checkout is the more paranoid alternative:
 
 **Build it:**
 
 ```bash
 python3 tools/build-offline.py            # writes dist/dustpan-offline.html
-python3 tools/build-offline.py --release  # + dist/dustpan-offline.html.sha256,
-                                           #   and prints (does not run) the
-                                           #   gpg detached-sign command
+python3 tools/build-offline.py --release  # + dist/dustpan-offline.html.sha256
 ```
 
 Requires the `psbt-decoder` submodule to be checked out (`git submodule update --init`) -- it's composed into the offline file's Transaction Preview at build time, never modified.
 
-**Verify before trusting it:**
-
-```bash
-cd dist
-shasum -a 256 -c dustpan-offline.html.sha256   # integrity
-gpg --verify dustpan-offline.html.asc dustpan-offline.html  # authenticity, if you signed a release
-```
-
-**Get it onto Tails:** copy `dustpan-offline.html` (and its `.sha256`/`.asc` if you built `--release`) to a USB drive, then copy it from the USB drive into your Tails **Home** or **Persistent Storage** folder -- Tor Browser's sandbox can't read arbitrary USB mount paths directly. Open it with `File → Open File...` (a `file://` URL). Tor Browser's **Security Level** must be **Standard** or **Safer** -- **Safest disables JavaScript**, and this is a JavaScript wallet, so it can't run at all under Safest.
+**Get it onto Tails:** copy `dustpan-offline.html` (and its `.sha256` and `.asc`, if you want to verify it again there) to a USB drive, then copy it from the USB drive into your Tails **Home** or **Persistent Storage** folder -- Tor Browser's sandbox can't read arbitrary USB mount paths directly. Open it with `File → Open File...` (a `file://` URL). Tor Browser's **Security Level** must be **Standard** or **Safer** -- **Safest disables JavaScript**, and this is a JavaScript wallet, so it can't run at all under Safest.
 
 **What's different offline:** an **OFFLINE** badge appears next to the title; the network defaults to Mainnet with no server probe; the "Fetch Unspent" row is replaced with a hint to add inputs manually (`+ Add Input`: txid/vout/value/scriptPubKey) or build the PSBT elsewhere and sign it here; the fee rate is manual-only (defaults to 1 sat/vB); lock time still defaults to Block mode but you type the current height yourself (no tip-height fetch); and the Broadcast step drops the mempool.space POST for a QR code of the raw transaction (BBQr, same pipeline as PSBT display) plus the existing Download button, so you can move the finished transaction to any online device to actually broadcast it. Manual UTXO/output entry, WIF signing, and PSBT upload/scan/combine all keep working exactly as online -- they never needed a network. The offline file also carries a stricter Content-Security-Policy than the online page (`connect-src 'none'`) -- see "Content Security Policy" below -- so nothing in it can make a network connection even if something tried. See `CLAUDE.md`'s "Offline build (Tails)" architecture notes for the guard-by-guard breakdown.
+
+#### Verify a release
+
+You need [GnuPG](https://gnupg.org/download/) and the three files of the release in one folder. Get the public key once; it is [`ci/release-key.asc`](ci/release-key.asc) in this repository:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/ByteApps/dustpan/main/ci/release-key.asc
+gpg --import release-key.asc
+```
+
+Then, in the folder with the files:
+
+```bash
+gpg --status-fd 1 --verify-options show-notations --verify dustpan-offline.html.asc dustpan-offline.html |
+  awk -v key=DBCD295B174628A6E07601224D1336EAA15448AB '
+    $2 == "NEWSIG" { n++ } $2 == "GOODSIG" { g++ } $2 == "VALIDSIG" && $3 == key { v++ }
+    END { if (n == 1 && g == 1 && v == 1) print "SIGNATURE OK, now check the version above"
+          else { print "DO NOT USE THIS FILE"; exit 1 } }'
+```
+
+- Go by the last line: "SIGNATURE OK" or "DO NOT USE THIS FILE". It is OK only for exactly one signature, by exactly this key, which has neither expired nor been revoked. gpg's own "Good signature" is not enough: gpg says that for any key you have.
+- "SIGNATURE OK" does not check the version. The line "Signature notation" must name the version you wanted, like `v1.6.1`, and after it the commit the file was built from.
+- gpg shows the key as `DBCD 295B 1746 28A6 E076  0122 4D13 36EA A154 48AB`.
+- "This key is not certified with a trusted signature" is expected: you have not told gpg that you trust this key.
+- **Once a key has expired, every file it signed is refused**, also one signed before that date; gpg then says "Note: This key has expired!". The key up to v1.6.0 expires on 2027-09-29, the newer one on 2028-01-01. When its owner has extended the date, get the key again the same way and repeat the command. Until then, and always when gpg says that the key was revoked, do not use the file.
+
+| Version | Signed with | Public key |
+|---------|-------------|------------|
+| v1.6.1 and later | `DBCD295B174628A6E07601224D1336EAA15448AB`, by GitHub Actions ([`release.yml`](.github/workflows/release.yml)) | [`ci/release-key.asc`](ci/release-key.asc) |
+| v1.0.0 to v1.6.0 | `4126D4976F437302AD9CAE452682D314DF5F6579`, by the author | [keys.openpgp.org](https://keys.openpgp.org/search?q=4126D4976F437302AD9CAE452682D314DF5F6579) |
+
+For a version up to v1.6.0, use that key and its fingerprint in the command; those signatures have no notation. The checksum alone (`shasum -a 256 -c dustpan-offline.html.sha256`) only finds a damaged download.
 
 #### Example 1 -- sweep a paper wallet, fully air-gapped (the WIF never touches an online machine)
 
@@ -240,6 +262,9 @@ python3 tests/test_connect_mode.py
 # Security / Pages / CLI (also covered by CI)
 python3 tests/test_server_hardening.py
 python3 tests/test_sign_psbt_cli.py
+
+# Release signing: scripts and workflow, with a throwaway key (needs gpg and PyYAML)
+python3 tests/test_release_signing.py
 python3 tests/test_security_hardening.py
 python3 tests/test_pages_static.py          # dustpan.byteapps.com domain root, mocked APIs, no server.py
 python3 tools/build-offline.py             # offline single-file build
@@ -334,7 +359,7 @@ Every pull request and push to `main` runs GitHub Actions (`.github/workflows/ci
 |-----|----------------|
 | Vendor audit + smoke | `tools/audit-vendor.py` + `tools/vendor-smoke.mjs` |
 | psbt-decoder tests | Pinned submodule’s `node test/test-*.js` |
-| Server hardening + sign-psbt CLI | Localhost bind/CORS/allowlist; WIF via env/`--wif-file` |
+| Server hardening + sign-psbt CLI + release signing | Localhost bind/CORS/allowlist; WIF via env/`--wif-file`; the release scripts and `release.yml`, with a throwaway key |
 | Playwright (4 jobs side by side: unit + pages, and the parts of the security suite) | Browser unit suite, security hardening, domain-root static hosting (`dustpan.byteapps.com`) with mocked APIs, decoder embed/signature integration |
 | Offline build | `tools/build-offline.py` + CSP/`__OFFLINE_BUILD__` checks |
 | Regtest E2E + connect + Coldcard sim | Bitcoin Core (sha256-verified download), byte-for-byte comparison with its transactions, `server.py --regtest` / `--connect`, bitcoin-cli Coldcard simulation |
@@ -342,11 +367,13 @@ Every pull request and push to `main` runs GitHub Actions (`.github/workflows/ci
 
 The merge gate job is named exactly **`All checks passed`**. It fails if any required job failed, was cancelled, or was skipped. No path filters; fork PRs get a read-only `GITHUB_TOKEN` and no secrets.
 
-**Real testnet4 transactions** (`testnet4`, `cc-testnet4`, `cc-website`) run in a workflow of their own, [`testnet4.yml`](.github/workflows/testnet4.yml), started by hand and before each release, never on a pull request. Its key is for testnet4 only and is kept in a GitHub environment that only branches of this repository can use:
+**Real testnet4 transactions** (`testnet4`, `cc-testnet4`, `cc-website`) run in a workflow of their own, [`testnet4.yml`](.github/workflows/testnet4.yml), started by hand and by each release, never on a pull request. Its key is for testnet4 only and is kept in a GitHub environment that only branches of this repository can use:
 
 ```bash
 gh api -X POST repos/ByteApps/dustpan/actions/workflows/testnet4.yml/dispatches -f ref=main
 ```
+
+**Releases** are made by [`release.yml`](.github/workflows/release.yml) when a merge to `main` changes the file `VERSION`: both workflows above run again on that commit, the offline page is built twice and compared, signed, and put into a draft. Publishing the draft is a decision of the owner.
 
 Not automated: interactive tests with a mounted Coldcard disk, and a real Coldcard.
 

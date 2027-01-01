@@ -1,0 +1,161 @@
+# Makes a signed DRAFT release when a merge to main changes VERSION. Publishing it is a separate act, by the owner's word.
+# There is no other trigger: run a failed one again from the Actions page.
+# The signing key is in the "release" environment, which only main can use. Its public half is ci/release-key.asc.
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Is there a new version?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      new: ${{ steps.gate.outputs.new }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/release.py gate
+
+  # The tests run here, on this commit, and "needs" waits for them. A check that somebody posts on the commit counts for nothing.
+  ci:
+    name: CI
+    needs: check
+    if: needs.check.outputs.new == 'yes'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  testnet4:
+    name: testnet4
+    needs: check
+    if: needs.check.outputs.new == 'yes'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/testnet4.yml
+    # Empty here: the values come from the environment of the called job, but only for names that are passed.
+    secrets:
+      TESTNET4_WIF: ${{ secrets.TESTNET4_WIF }}
+      TESTNET4_ADDRESS: ${{ secrets.TESTNET4_ADDRESS }}
+
+  build:
+    name: Build twice
+    needs: check
+    if: needs.check.outputs.new == 'yes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: one
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: two
+          submodules: recursive
+          persist-credentials: false
+      - name: Both builds must be the same, byte for byte
+        id: build
+        shell: bash
+        run: |
+          python3 one/tools/build-offline.py --release
+          python3 two/tools/build-offline.py --release
+          cmp one/dist/dustpan-offline.html two/dist/dustpan-offline.html
+          cd one/dist
+          shasum -a 256 -c dustpan-offline.html.sha256
+          echo "sha256=$(cut -c1-64 dustpan-offline.html.sha256)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-page
+          path: |
+            one/dist/dustpan-offline.html
+            one/dist/dustpan-offline.html.sha256
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  sign:
+    name: Sign
+    needs: [check, ci, testnet4, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-page
+          path: dist
+      # "Re-run failed jobs" does not run the first job again, and a newer version may be out by now.
+      - name: Ask again
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/release.py gate-again
+      # Only this step is given the key. Its shell unsets the variable before it starts a program, and passes the key on
+      # stdin: no child process gets it in its environment or arguments.
+      # SHA256 comes from the build job itself: any job of this run could have replaced the artifact.
+      - name: Sign
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        shell: bash
+        run: |
+          key=$RELEASE_SIGNING_KEY
+          unset RELEASE_SIGNING_KEY
+          printf '%s\n' "$key" |
+            ci/sign-release.sh sign "$(cat VERSION)" "$GITHUB_SHA" "$SHA256" dist/dustpan-offline.html
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-signature
+          path: dist/dustpan-offline.html.asc
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  draft:
+    name: Verify and draft
+    needs: [check, ci, testnet4, build, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-page
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-signature
+          path: dist
+      - name: Verify with the public key, make the draft, download it and verify again
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/release.py draft
