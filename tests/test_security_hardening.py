@@ -6480,6 +6480,9 @@ def dialog_sections(browser, base):
     section("Dialogs A. Who answers a question, and when (the real 700 ms)")
     # ----------------------------------------------------------
     page = open_page(quick=False)
+    # Longer for the two Escapes only: on a busy machine 700 ms can be over before they are
+    # pressed, and then Escape rightly means no. The real time is measured further down.
+    page.evaluate("() => { window.__DIALOG_WAIT_MS__ = 5000; }")
     s = ask(page)
     test("a question names the act on its buttons, and the safe one has the focus",
          [s["yes"], s["no"], s["focus"]] == ["Sign anyway", "Go back", "dialogNo"] and s["text"].startswith(RATE), f"{s}")
@@ -6506,6 +6509,7 @@ def dialog_sections(browser, base):
          and page.is_disabled("#createPsbt") and len(dialogs) == 2, f"{s} {dialogs}")
     dialogs.clear()
     usable()
+    page.evaluate("() => { delete window.__DIALOG_WAIT_MS__; }")
     page.keyboard.press("Escape")
     page.wait_for_timeout(200)
     s = page.evaluate(STATE)

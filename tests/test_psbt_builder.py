@@ -156,6 +156,9 @@ def ur_sweep(pg, sweep, start=0):
             break
     items = pg.evaluate("""() => window._fn.psbtAccumulator.map(i =>
         [i.label, i.source, window._Buffer.from(i.data).toString('base64')])""")
+    # Once, on a busy machine, this click did nothing. A failure says where it landed.
+    pg.evaluate("""() => { window._clicks = []; for (const type of ['mousedown', 'mouseup', 'click'])
+        addEventListener(type, e => window._clicks.push([type, e.target.id || e.target.tagName, e.clientX, e.clientY]), true); }""")
     pg.click("#combinePsbt")
     try:
         pg.wait_for_function("() => window._fn.finalTxHex", timeout=10000)
@@ -164,7 +167,9 @@ def ur_sweep(pg, sweep, start=0):
     # The signatures are checked here once more, against the coins of the rows
     final = pg.evaluate("""s => {
         const hex = window._fn.finalTxHex;
-        if (!hex) return { said: document.getElementById('cardBroadcast').innerText.slice(0, 400) };
+        if (!hex) return { clicks: window._clicks, button: document.getElementById('combinePsbt').getBoundingClientRect().toJSON(),
+            disabled: document.getElementById('combinePsbt').disabled, scrolled: scrollY,
+            said: document.getElementById('cardBroadcast').innerText.slice(0, 400) };
         const tx = window._bitcoin.Transaction.fromHex(hex), B = window._Buffer;
         const scripts = s.rows.map(r => B.from(r.script, 'hex')), values = s.rows.map(r => BigInt(r.value));
         return { outs: tx.outs.map(o => Number(o.value)), signed: tx.ins.map((input, i) =>
