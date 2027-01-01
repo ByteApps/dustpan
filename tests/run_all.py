@@ -186,7 +186,10 @@ def build_plan(args):
     # phases run in order. See the module docstring for why.
     phases = [
         ("parallel: no bitcoind", ["vendor", "decoder", "server", "sign-cli"]),
-        ("parallel: Playwright static", ["unit", "comparison", "pages", "decoder-int"] + SECURITY),
+        ("parallel: Playwright static", ["unit", "comparison", "pages", "decoder-int"]
+         + [s for s in SECURITY if s != "security-clicks"]),
+        # It clicks within fractions of a second, which a busy processor makes too late.
+        ("Playwright static, alone: click timing", ["security-clicks"]),
         ("offline build", ["offline"]),
         ("local bitcoind (after the comparison)", ["e2e"]),
         ("local bitcoind", ["connect"]),

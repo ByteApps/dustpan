@@ -4602,7 +4602,8 @@ def large_sections(browser, base):
         .filter(e => e.offsetHeight && getComputedStyle(e).visibility === 'visible').map(e => e.getBoundingClientRect().bottom);
       return document.getElementById('tipToggle').getBoundingClientRect().top - Math.max(...seen); }"""
     EDGE = "() => document.getElementById('removeSmallest').getBoundingClientRect().bottom"
-    gaps = []
+    NOTE_GAP = "() => document.getElementById('undoRemove').getBoundingClientRect().top - document.getElementById('removedNote').getBoundingClientRect().bottom"
+    gaps, above = [], []
     for width in (360, 390, 820, 1280):
         page.set_viewport_size({"width": width, "height": 900})
         few()
@@ -4616,6 +4617,7 @@ def large_sections(browser, base):
             page.click(REMOVE)
             page.wait_for_timeout(100)
             gap.append(round(page.evaluate(GAP), 1))
+            above.append((width, round(page.evaluate(NOTE_GAP), 1)))
             low.append(round(page.evaluate(TIP) - edge, 1))
         before = page.evaluate(TIP)
         page.evaluate("() => { R.rows()[0].querySelector('.wif-key').dispatchEvent(new Event('input', { bubbles: true })); }")
@@ -4623,6 +4625,7 @@ def large_sections(browser, base):
         low.append(round(page.evaluate(TIP) - before, 1))
         gaps.append((width, gap, low))
     test("the space above Tip stays small: after each removal and after the offer's end", all(12 <= g <= (50 if width == 360 else 36) for width, gap, _ in gaps for g in gap), f"{gaps}")
+    test("nor is the space just moved to above Undo", all(7 <= g <= 36 for _, g in above), f"{above}")
     test("and Tip never rises above the button that was pressed", all(min(low[:-1]) >= 0 and abs(low[-1]) <= 1 for _, _, low in gaps), f"{gaps}")
     print(f"    gap above Tip (removal, second, offer ended), Tip from the button's edge: {gaps}")
     few()
