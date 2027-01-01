@@ -48,9 +48,9 @@ What gets inlined:
 
 Usage:
     python3 tools/build-offline.py             # writes dist/dustpan-offline.html
-    python3 tools/build-offline.py --release    # + dist/dustpan-offline.html.sha256,
-                                                 # and PRINTS (does not run) the
-                                                 # gpg detached-sign command
+    python3 tools/build-offline.py --release    # + dist/dustpan-offline.html.sha256
+
+It never signs: release files are built and signed by .github/workflows/release.yml.
 
 Stdlib only. Requires `git submodule update --init` to have been run once
 (psbt-decoder/ must be checked out).
@@ -350,11 +350,11 @@ def main() -> None:
             encoding="utf-8",
         )
         print()
-        print("Release checklist for the human:")
-        print(f"  1. Verify: shasum -a 256 -c {sha_file.name} (from inside {DIST_DIR})")
-        print("  2. Confirm decoder pin matches the reviewed submodule commit")
-        print("  3. Sign (not run automatically -- your key, your call):")
-        print(f"       gpg --armor --detach-sign {OUT_FILE}")
+        print("These files are not signed. The files of a release are built and signed on GitHub by")
+        print(".github/workflows/release.yml, after a merge to main changes VERSION. Do not sign these by hand.")
+        print(f"  Check the sum: shasum -a 256 -c {sha_file.name} (from inside {DIST_DIR})")
+        print("  The decoder pin above must be the reviewed submodule commit")
+        print("  Check a draft or a published release: python3 ci/release.py verify <version>")
 
 
 if __name__ == "__main__":
