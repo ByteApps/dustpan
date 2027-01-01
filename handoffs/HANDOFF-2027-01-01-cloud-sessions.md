@@ -79,7 +79,6 @@ allow are at the top of `ci/cloud-setup.sh`; the owner has added them to the def
 tail -3 /tmp/dustpan-setup.log          # did the setup start by itself and finish?
 git submodule status                    # a leading "-" means: git submodule update --init
 python3 tests/run_all.py --list         # only the three testnet4 suites may say SKIP
-python3 tests/run_all.py > /tmp/run.log 2>&1; echo "exit $?"; tail -30 /tmp/run.log
 ```
 
 Proven in a brand-new cloud session on 2027-01-01: the setup runs by itself and builds everything, Prime's signer included; a commit
@@ -95,7 +94,7 @@ because the machine has no list of trusted signers.
 - The `wt` command and the owner's personal skills are not there. Use a normal branch.
 - The three testnet4 suites: `gh workflow run testnet4.yml --ref main`, or start it on the Actions page. Their key is in
   GitHub's `testnet4` environment and holds testnet coins only. Never print it.
-- **Releases**: see "Releases" in `CLAUDE.md`. The same from everywhere, no key needed in the session.
+- **Releases**: see `docs/releases.md`. The same from everywhere, no key needed in the session.
 
 ## Elsewhere
 
