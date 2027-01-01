@@ -54,7 +54,7 @@ fee rate on legacy coins.
 
 1. **Real devices, blocked on the owner.** Never tried: a phone's camera, a Coldcard Q by QR code, SeedSigner, a real Passport
    Prime. The tests use simulators or the maker's signing code. Next step: one small testnet4 sweep with each.
-2. **Three things not proven in a brand-new cloud session** (see the first-session check below).
+2. **Two things not proven in the cloud** (see the first-session check below).
 
 ## Setup
 
@@ -71,8 +71,10 @@ python3 tests/run_all.py --list         # only the three testnet4 suites may say
 python3 tests/run_all.py > /tmp/run.log 2>&1; echo "exit $?"; tail -30 /tmp/run.log
 ```
 
-Not seen yet: (a) the setup finishing by itself in a new session, (b) a pull request opened from the cloud, (c) whether
-commits made there are signed, as the owner's are. Check with `git log --format='%h %G?' -3` and tell the owner if they are not.
+Proven in a cloud session that was resumed on 2027-01-01: the start hook runs by itself, sets `COLDCARD_FIRMWARE` and finishes;
+commits are signed with the session's own SSH key and GitHub shows them as verified (`%G?` prints `N` there, because the machine
+has no list of trusted signers); `gh api` reads the checks. Not seen yet: (a) the setup in a brand-new session from today's
+`main`, which also builds Prime's signer, (b) a pull request opened from the cloud. A cloud session asks the owner before it pushes.
 
 **What differs from the Mac**
 
