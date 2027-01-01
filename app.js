@@ -5555,7 +5555,7 @@
         if (unchecked) questions.push(unchecked);
 
         const feeRateVal = parseFloat(document.getElementById('feeRate').value);
-        if (!feeRateVal || feeRateVal <= 0) return void tell('Enter a fee rate.');
+        if (!feeRateVal || feeRateVal <= 0) return void alert('Enter a fee rate.');
 
         recalcWipeOutput();
         const outputsProblem = outputRowsProblem();
