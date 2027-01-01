@@ -1,0 +1,103 @@
+# Handoff, 2027-01-01: from the owner's Mac to Claude cloud sessions
+
+Until now the work ran in one long session on the owner's Mac. From here on it runs in cloud sessions, which see only this
+repository. `CLAUDE.md` has the architecture and the working rules; this file has the state, the owner's decisions and
+what is not proven yet.
+
+**Most important:** `main` is the live site, and people sign real money with it. One pull request is open (#43, tests in the
+cloud), no issue, and v1.6.0 is released.
+
+## State
+
+| | |
+|---|---|
+| `main` | `288e22c` (#42) before this file; CI was green on the pull request, and the live pages were compared with it |
+| Latest release | v1.6.0. #40 and #42 came after it and need no release of their own |
+| `testnet4.yml` on `main` | last run 2027-01-01 00:24 UTC, before #40: green |
+
+## Shipped lately
+
+| PR | What |
+|---|---|
+| #28 to #30 | Every suite runs without the owner's Mac |
+| #31, #33 | A page served by `server.py --connect` really uses that node. Before v1.5.0 lookups and broadcasts on mainnet and testnet4 went to mempool.space |
+| #32, #34 | "Remove the N smallest coins" with Undo; the page's own dialogs in place of `confirm()` |
+| #36 | Passport Prime's signing code (`ngwallet`) in `cc-mixed` |
+| #37, #39 | UR codes: scanning, and the "BBQr / UR" switch |
+| #38 | Wrong tables in `qr_generator.js`: QR sizes 10 and 11 could not be read |
+| #40 | One misplaced QR module; the generator never changes the text |
+| #42 | Releases are built, tested, signed and drafted on GitHub after a merge that changes `VERSION` |
+
+Older versions: the offline files of v1.1.0 and v1.2.0 can lose money (dropped outputs); v1.3.0 pays less than the chosen
+fee rate on legacy coins.
+
+## What the owner decided
+
+- **Chrome only.** Firefox and Tor testing was dropped ("Chrome is enough"). Do not propose it again.
+- **Passport Prime, not SeedSigner or Coldcard's EDGE firmware**, signs Taproot in the tests.
+- Refuse what is dangerous rather than warn about it, leave out features that are rarely needed, and automate what repeats.
+- Every fix is tested with the suites it affects before it goes into a pull request.
+- **Sessions may push, open, review and merge pull requests** for work the owner asked for, after the review and green checks.
+  Release code and everything under `.github/workflows/` need the owner's yes to that very change; so does publishing.
+- **GitHub signs releases**, only on `main`, with a key of its own. Not on the owner's computer, and no key in a Claude environment.
+
+## What was learned
+
+- **A green count can hide an aborted run.** Read the exit code and look for `Traceback`. `run_all.py` does both.
+- **A private key must never be put into capitals.** QR codes are smaller in capitals, and a WIF is case-sensitive. The gift
+  wallet printed useless codes that way. `qr_generator.js` must stay identical to `js/qr_generator.js` in
+  [the gift wallet](https://github.com/ByteApps/bitcoin-gift-paper-wallet).
+- **Read a QR code back with another program** (jsQR), and at every size. Our own encoder and its tests shared the same wrong tables.
+- **When a suite outgrows its time limit, split it.** That is why the security suite has parts.
+- Bumping the `psbt-decoder` pin also needs `PINNED_DECODER` in `tests/test_pages_static.py`.
+- `run_all.py --require` works only together with `--only`.
+- An agent started with `isolation: "remote"` on the Mac ran on the Mac. It is no way to test the cloud.
+
+## Open
+
+1. **Real devices, blocked on the owner.** Never tried: a phone's camera, a Coldcard Q by QR code, SeedSigner, a real Passport
+   Prime. The tests use simulators or the maker's signing code. Next step: one small testnet4 sweep with each.
+2. **#43**: a full run in a fresh cloud session had three failures that GitHub's CI does not show: a layout limit in
+   `security-large` (every time, 52.8 px where 50 are allowed), and timing in `unit` and `security-clicks` (both pass alone).
+   Next step: finish and merge #43, then one full green run in the cloud.
+3. **The release workflow has never signed on GitHub.** Its first run stopped as intended, because v1.6.0 exists. With the next
+   version watch first whether the testnet4 wallet reaches the called `testnet4.yml`; if not, it fails before signing.
+4. **Keys expire:** the release key on 2028-01-01, the owner's key of the releases up to v1.6.0 on 2027-09-29.
+
+## Setup
+
+`.claude/settings.json` starts `ci/cloud-session.sh`, which runs `ci/cloud-setup.sh --simulator`. From a clean state it took
+3 min 25 s, and the 15 suites that need no key then passed in 935 s (2026-12-31). The download hosts that the environment must
+allow are at the top of `ci/cloud-setup.sh`; the owner has added them to the default environment.
+
+**First-session check:**
+
+```bash
+tail -3 /tmp/dustpan-setup.log          # did the setup start by itself and finish?
+git submodule status                    # a leading "-" means: git submodule update --init
+python3 tests/run_all.py --list         # only the three testnet4 suites may say SKIP
+python3 tests/run_all.py > /tmp/run.log 2>&1; echo "exit $?"; tail -30 /tmp/run.log
+```
+
+Proven in a brand-new cloud session on 2027-01-01: the setup runs by itself and builds everything, Prime's signer included; a commit
+pushed from there is shown as verified on GitHub; a pull request can be opened and closed (#41). The full run took 15 min 39 s:
+17 suites passed, 3 failed (see "Open"), the 3 testnet4 suites were skipped for want of a key. `git log`'s `%G?` prints `N` there,
+because the machine has no list of trusted signers.
+
+**What differs from the Mac**
+
+- The rule for keys needs the agents in `.claude/agents/`. `key-crypto-reviewer` runs on one fixed model; if that is not
+  available, the merge waits.
+- The `wt` command and the owner's personal skills are not there. Use a normal branch.
+- The three testnet4 suites: `gh workflow run testnet4.yml --ref main`, or start it on the Actions page. Their key is in
+  GitHub's `testnet4` environment and holds testnet coins only. Never print it.
+- **Releases**: see "Releases" in `CLAUDE.md`. The same from everywhere, no key needed in the session.
+
+## Elsewhere
+
+The gift wallet has the same cloud setup, agents and rules. Its second version in Python was removed on 2027-01-01.
+
+## Left behind
+
+Branches of merged pull requests are still on GitHub (`agent/…`). `git branch -r --no-merged origin/main` lists none, so all of
+them are contained in `main`. Delete them only when the owner agrees.

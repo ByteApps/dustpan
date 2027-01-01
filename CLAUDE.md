@@ -740,6 +740,7 @@ physical device, via `tests/coldcard_sim.py`:
 
 ## Working Rules
 
+- **Starting cold**: read the newest file in `handoffs/` first.
 - **Keys and signing**: every change to such code, however small, is written by the `key-crypto-implementer` agent and
   reviewed by `key-crypto-reviewer` before it merges. A must-fix is fixed and reviewed again. If the reviewer's model is
   unavailable, the merge waits.
