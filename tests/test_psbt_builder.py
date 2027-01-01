@@ -1438,6 +1438,8 @@ def run_tests(page, base_url):
         status=200, content_type="application/json",
         body='{"fastestFee":3,"halfHourFee":2,"hourFee":1,"economyFee":1,"minimumFee":1}'))
     on_dialog(qr, lambda d: d.accept())
+    qr_errors = []  # errors that no code of the page caught
+    qr.on("pageerror", lambda exc: qr_errors.append(str(exc)))
     qr.goto(base_url)
     qr.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
 
@@ -1457,6 +1459,14 @@ def run_tests(page, base_url):
 
     def qr_timers():
         return qr.evaluate("() => window._live.size")
+
+    def qr_rethrown():
+        """The uncaught errors since qr_errors was cleared; waits up to 5 s for the first."""
+        for _ in range(50):
+            if qr_errors:
+                break
+            qr.wait_for_timeout(100)
+        return list(qr_errors)
 
     def qr_state():
         return qr.evaluate("""() => ({
@@ -1586,10 +1596,13 @@ def run_tests(page, base_url):
             qr.click(f'.qr-format[data-format="{each}"]')
         drawn = qr_state()["width"], qr_timers()
         qr.evaluate("() => { window._fn.lastPsbt.toBuffer = () => { throw new Error('unexpected, by the test'); }; }")
+        qr_errors.clear()
         qr.click(f'.qr-format[data-format="{other}"]')
         said = qr.text_content("#qrTooLarge")
         test(f"PSBT QR: an unexpected error in {other} leaves no older code", drawn == (350, 1) and qr_state()["width"] == 0
              and qr_timers() == 0 and said == "The QR code could not be made. Use Download PSBT.", f"{drawn} {said!r} {qr_state()}")
+        thrown = qr_rethrown()
+        test(f"PSBT QR: an unexpected error in {other} is rethrown", thrown == ["unexpected, by the test"], f"{thrown}")
     qr.evaluate("() => { const p = window._fn.lastPsbt; p.toBuffer = p._real; }")
 
     # One coin with its key and one of a hardware wallet: the code is the file, without signature or key
@@ -1631,7 +1644,57 @@ def run_tests(page, base_url):
         test(f"PSBT QR ({fmt}), key and hardware coin: no private key", shown != "" and key["raw"] not in shown
              and key["wif"].encode().hex() not in shown and key["wif"].upper() not in got["texts"].upper())
 
-    # The final transaction's code (offline page): the same limit, and nothing older stays
+    # The hardware row gets its key too, so the next Create signs here: the PSBT's open code must go.
+    # Typing the key already hides it, because the form changed. Create must not rely on that, so
+    # the second round sets the key without an input event. Many outputs: UR then needs a timer.
+    for typed in (True, False):
+        qr.evaluate("() => window._fn.resetAll()")
+        qr.evaluate(f"""() => {{
+            const net = window._fn.getSelectedNetwork(), B = window._Buffer;
+            const coin = () => {{ const kp = window._ECPair.makeRandom({{ network: net }});
+                const pay = window._bitcoin.payments.p2wpkh({{ pubkey: B.from(kp.publicKey), network: net }});
+                return {{ kp, script: B.from(pay.output).toString('hex'), address: pay.address }}; }};
+            const own = coin(), hw = window._hwCoin = coin();
+            document.getElementById('utxoContainer').innerHTML = '';
+            document.getElementById('outputContainer').innerHTML = '';
+            window._fn.addFetchedInput('a1'.repeat(32), 0, 100000, own.script, own.address, null, own.kp.toWIF());
+            window._fn.addFetchedInput('a2'.repeat(32), 1, 100000, hw.script, hw.address,
+                {{ xpub: '', path: "m/84'/0'/0'/0/0", pubkey: B.from(hw.kp.publicKey).toString('hex') }});
+            document.querySelector('#utxoContainer .hw-xfp').value = '34c2083e';
+            for (let i = 0; i < 40; i++) window._fn.addOutput(null, "{MAINNET_P2WPKH}", 4900);
+            window._fn.updateStepLayout(); }}""")
+        qr.fill("#feeRate", "1")
+        qr.click("#createPsbt")
+        psbt_shown(qr)
+        qr.click("#showQrPsbt")
+        qr.click('.qr-format[data-format="ur"]')
+        code = """() => ({ shown: document.getElementById('qrDisplay').style.display !== 'none', timer: !!window._qrInterval,
+            live: window._live.size, width: document.getElementById('psbtQrCanvas').width })"""
+        on, off = {"shown": True, "timer": True, "live": 1, "width": 350}, {"shown": False, "timer": False, "live": 0, "width": 0}
+        drawn = qr.evaluate(code)
+        if typed:
+            row = qr.locator("#utxoContainer [data-utxo]").nth(1)
+            row.locator(".wif-toggle").click()
+            row.locator(".wif-key").fill(qr.evaluate("() => window._hwCoin.kp.toWIF()"))
+            after = qr.evaluate(code)
+            test("PSBT QR: typing the other coin's key stops the timer and blanks the code", drawn == on and after == off,
+                 f"{drawn} {after}")
+        else:
+            qr.evaluate("""() => { window._fn.setRowWif(document.querySelectorAll('#utxoContainer [data-utxo]')[1],
+                window._hwCoin.kp.toWIF()); window._fn.updateStepLayout(); }""")
+            after = qr.evaluate(code)
+            test("PSBT QR: the code is still open before the Create that signs here", drawn == on and after == on, f"{drawn} {after}")
+        qr.click("#createPsbt")
+        try:
+            qr.wait_for_selector("#cardBroadcast", state="visible", timeout=10000)
+        except Exception:
+            pass  # the check below reports it
+        signed = qr.is_visible("#cardBroadcast") and bool(qr.evaluate("() => window._fn.finalTxHex"))
+        after = qr.evaluate(code)
+        test(f"PSBT QR: no timer and no code after a Create that signs here ({'key typed' if typed else 'code still open'})",
+             signed and after == off and "Show QR Code" in qr.text_content("#showQrPsbt"), f"{signed} {after}")
+
+    # The final transaction's code (offline page): the same limit
     qr.evaluate("() => window._fn.resetAll()")
     qr.evaluate("""() => { window._fn.finalTxHex = window._noise(5000).toString('hex'); window._fn.showCard('cardBroadcast');
         document.getElementById('broadcastSection').style.display = '';
@@ -1648,9 +1711,24 @@ def run_tests(page, base_url):
     qr.evaluate("() => { window._fn.finalTxHex = window._noise(1200000).toString('hex'); }")
     qr.click("#showFinalTxQr")
     got = qr.evaluate(final_state)
-    test("final transaction QR: too large for BBQr says so and leaves no older code", got == {"shown": True, "width": 0,
+    test("final transaction QR: too large for BBQr says so", got == {"shown": True, "width": 0,
          "info": "Too large for BBQr. Use Download Transaction.", "button": "Hide QR Code", "timers": 0}
          and qr.is_visible("#finalTxQrPartInfo"), f"{got}")
+
+    # Any other error
+    qr.click("#showFinalTxQr")  # hides
+    qr.evaluate("""() => { window._fn.finalTxHex = window._noise(5000).toString('hex');
+        QRGenerator._real = QRGenerator.generateQR;
+        QRGenerator.generateQR = () => { throw new Error('unexpected, by the test'); }; }""")
+    qr_errors.clear()
+    qr.click("#showFinalTxQr")
+    thrown = qr_rethrown()
+    got = qr.evaluate(final_state)
+    qr.evaluate("() => { QRGenerator.generateQR = QRGenerator._real; delete QRGenerator._real; }")
+    test("final transaction QR: an unexpected error says so", got == {"shown": True, "width": 0,
+         "info": "The QR code could not be made. Use Download Transaction.", "button": "Hide QR Code", "timers": 0}
+         and qr.is_visible("#finalTxQrPartInfo"), f"{got}")
+    test("final transaction QR: an unexpected error is rethrown", thrown == ["unexpected, by the test"], f"{thrown}")
     qr.evaluate("() => window._fn.resetAll()")
 
     qr_psbt(40)

@@ -5633,6 +5633,7 @@
           // fee and re-sign; UI checkmarks stay consistent via WeakMap.
 
           document.getElementById('psbtResult').style.display = 'none';
+          hidePsbtQr();  // it showed the earlier PSBT
           document.getElementById('wifSignResult').style.display = '';
           document.getElementById('wifSignedTxHex').textContent = finalTxHex;
           document.getElementById('combinedResult').innerText = '';  // an earlier transaction
