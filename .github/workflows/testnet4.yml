@@ -1,4 +1,4 @@
-# The suites that send real testnet4 transactions. Started by hand, or with
+# The suites that send real testnet4 transactions. Started by release.yml for each release, by hand, or with
 #   gh api -X POST repos/ByteApps/dustpan/actions/workflows/testnet4.yml/dispatches -f ref=main
 # Never on pull requests. The key is for testnet4 only and lives in the "testnet4"
 # environment, which only main, agent/* and claude/* branches of this repo can use.
@@ -6,6 +6,12 @@ name: testnet4
 
 on:
   workflow_dispatch:
+  workflow_call:
+    secrets:  # the values come from the environment below; the caller only has to pass the names
+      TESTNET4_WIF:
+        required: true
+      TESTNET4_ADDRESS:
+        required: true
 
 permissions:
   contents: read
