@@ -6808,8 +6808,13 @@ def dialog_sections(browser, base):
     # ----------------------------------------------------------
     section("Dialogs E. The same when the final transaction leaves the page")
     # ----------------------------------------------------------
-    EDITED = """() => { T.form([[T.key('p2wpkh'), true]]); return document.getElementById('createPsbt').onclick().then(() => {
-      window.HEX = window._fn.finalTxHex; document.querySelector('.output-value').value = '70000'; document.getElementById('showFinalTxQr').style.display = ''; }); }"""
+    # The preview reports its height a little later and pushes the buttons down: a click made
+    # meanwhile lands in its frame. So the setup ends 300 ms after the last report.
+    EDITED = """() => { T.form([[T.key('p2wpkh'), true]]);
+      const grown = new Promise(done => { let last; setTimeout(done, 10000);
+        window.addEventListener('message', e => { if (e.data && e.data.type === 'psbt-decoder:height') { clearTimeout(last); last = setTimeout(done, 300); } }); });
+      return document.getElementById('createPsbt').onclick().then(() => {
+        window.HEX = window._fn.finalTxHex; document.querySelector('.output-value').value = '70000'; document.getElementById('showFinalTxQr').style.display = ''; return grown; }); }"""
     OTHER = "() => { const k = T.key('p2wpkh'); window._fn.finalTxHex = T.finalHex(T.sign(T.psbt(k), 0, k, 1)); }"
     for button, act, nothing in (("#broadcastTx", "Broadcast", "Not broadcast: "), ("#downloadFinalPsbt", "Download", "Nothing was downloaded: "),
                                  ("#showFinalTxQr", "Show", "The QR code was not shown: ")):
