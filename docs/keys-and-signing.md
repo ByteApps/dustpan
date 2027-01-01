@@ -2,7 +2,7 @@
 
 ## PSBT Signing Flows
 Two approaches both work through the UI:
-- **Parallel**: Each party independently signs a copy of the unsigned PSBT → upload both → Combine & Finalize merges signatures
+- **Parallel**: Each party independently signs a copy of the unsigned PSBT → add both → "Combine signatures and review" merges signatures
 - **Serial**: Party A signs → passes to Party B → B signs → upload single fully-signed file → Finalize (combine is no-op)
 
 ## Important: `walletprocesspsbt` requires `finalize=false`
@@ -23,7 +23,7 @@ The fetch input also accepts WIF private keys (Wallet Import Format). `isWif(inp
 
 **Per-UTXO WIF storage**: `addFetchedInput()` accepts optional `wif` parameter. When provided, keeps the key in memory only (`setRowWif()`/`getRowWif()`; the row carries the marker `data-has-wif`, never the key), adds a collapsible readonly WIF field (same pattern as HW wallet toggle), and shows ✔️ prefix on toggle. Manual input rows (`addInput()`) also have an editable WIF field — entering a valid WIF stores it the same way and shows the checkmark.
 
-**Inline signing**: When `allUtxosHaveWif()` returns true, the Create button becomes "Create, Sign & Finalize". Clicking it creates the PSBT, signs each input with its per-UTXO WIF via `ECPair.fromWIF()` + `psbt.signInput()` (try/catch per input), finalizes, extracts the raw transaction, and navigates directly to the Broadcast step.
+**Inline signing**: When `allUtxosHaveWif()` returns true, the Create button becomes "Sign and review (nothing is sent yet)". Clicking it creates the PSBT, signs each input with its per-UTXO WIF via `ECPair.fromWIF()` + `psbt.signInput()` (try/catch per input), finalizes, extracts the raw transaction, and navigates directly to the Broadcast step.
 
 **Deferred WIF signing (mixed mode)**: When `someUtxosHaveWif()` returns true (mixed mode — some UTXOs have WIFs, some don't), WIF inputs are intentionally left unsigned at PSBT creation time. The unsigned PSBT is shown via QR/file for the HW wallet to sign its inputs. After the HW-signed PSBT is uploaded, the combine step signs WIF inputs in the browser via `ECPair.fromWIF()` + `psbt.signInput()`, then finalizes. This deferred approach avoids the Coldcard Q auto-finalize bug: if WIF inputs were pre-signed, the CC Q would see all inputs signed and auto-finalize via QR, incorrectly putting P2WPKH signatures in scriptSig (P2PKH-style) instead of witness.
 
@@ -31,7 +31,7 @@ The fetch input also accepts WIF private keys (Wallet Import Format). `isWif(inp
 
 ## HD Wallet Import Dialog (xpub/zpub)
 The fetch input accepts extended public keys (xpub/zpub/vpub/tpub/ypub/upub). Detecting one
-(`isExtendedKey()`) opens the **Import HD Wallet** dialog (`openHdImport()`) instead of scanning —
+(`isExtendedKey()`) opens the **Choose addresses from this wallet** dialog (`openHdImport()`) instead of scanning —
 the old gap-limit auto-scan (`scanXpubAddresses`/`fetchUtxosFromXpub`) is gone. Deriving addresses
 from an xpub is local and free; only UTXO lookups cost mempool.space requests, so the dialog lists
 unlimited addresses and **only the ticked ones are ever queried**.
@@ -55,7 +55,7 @@ unlimited addresses and **only the ticked ones are ever queried**.
   relative `chain/index` otherwise, which never reaches a PSBT (see "Key-Origin Rule").
   One source label per chain group via the factored `addXpubSourceLabel()` (data-xpub-source stamp +
   fingerprint mirroring across the wallet's labels unchanged). Selected addresses with **no UTXOs
-  are listed in the status** ("No UTXOs on: 0/1, 1/0 …"), so a wrong-type pick is visible.
+  are listed in the status** ("No coins on: 0/1, 1/0 …"), so a wrong-type pick is visible.
 - **Network validation**: mainnet keys rejected on testnet/regtest and vice versa (same messages
   as before), unsupported prefixes rejected — all before the dialog opens.
 - Test hook exposes `openHdImport`, `hdPickType`, `hdDerive`, `hdFullPath`, `importHdAddresses`,
@@ -158,7 +158,7 @@ treated as a claim. The comment above `sighashName()` lists what cannot be detec
 A native segwit input (`0014`/`0020`/`5120`, see `isWitnessProgramScript()`) must be spent with an
 **empty scriptSig**; the Coldcard Q auto-finalize bug produces `<sig> <pubkey>` in scriptSig and an
 empty witness, which the network rejects ("Witness requires empty scriptSig"). Three guards name the
-input and explain the fix (`LEGACY_SCRIPTSIG_HINT`: upload the `-signed.psbt`, not `-final.txn`/QR;
+input and explain the fix (`LEGACY_SCRIPTSIG_HINT`: add the `-signed.psbt`, not `-final.txn`/QR;
 sign with the CC Q first when serial):
 - `checkPsbtFinalizedInputs(psbt)` — run in the combine handler **before** `finalizeAllInputs()`,
   on inputs the device already finalized (`finalScriptSig` on a witness-program prevout).

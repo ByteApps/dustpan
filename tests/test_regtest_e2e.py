@@ -300,7 +300,7 @@ def run_tests(page, base_url, cli, server_url):
         "() => document.getElementById('fetchStatus').textContent.includes('Added')",
         timeout=15000)
     status_text = page.text_content("#fetchStatus")
-    test("wallet_a UTXOs fetched", "Added 1 UTXO" in status_text, f"got: {status_text}")
+    test("wallet_a UTXOs fetched", "Added 1 coin" in status_text, f"got: {status_text}")
 
     # Check the UTXO value in the input row
     utxo_rows = page.query_selector_all("[data-utxo]")
@@ -724,7 +724,7 @@ def run_tests(page, base_url, cli, server_url):
         "() => document.getElementById('fetchStatus').textContent.includes('Added')",
         timeout=15000)
     status_tr = page.text_content("#fetchStatus")
-    test("taproot: wallet_a UTXOs fetched", "Added 1 UTXO" in status_tr,
+    test("taproot: wallet_a UTXOs fetched", "Added 1 coin" in status_tr,
          f"got: {status_tr}")
 
     page.fill("#fetchAddress", addr_tr_b)
@@ -1107,7 +1107,7 @@ def run_tests(page, base_url, cli, server_url):
         timeout=15000)
 
     status_f = page.text_content("#fetchStatus")
-    test("wif fetch: UTXOs fetched", "Added" in status_f and "from WIF" in status_f,
+    test("wif fetch: UTXOs fetched", "Added" in status_f and "from this private key" in status_f,
          f"got: {status_f}")
 
     # Verify WIF was cleared from input
@@ -1150,10 +1150,10 @@ def run_tests(page, base_url, cli, server_url):
     test("wif mode: 2 steps visible", visible_steps == 2,
          f"got {visible_steps}")
 
-    # Button should say "Create, Sign & Finalize"
+    # Button should say "Sign and review (nothing is sent yet)"
     btn_text = page.evaluate("() => document.getElementById('createPsbt').textContent")
-    test("wif mode: button says 'Create, Sign & Finalize'",
-         'Sign' in btn_text, f"got '{btn_text}'")
+    test("wif mode: button says 'Sign and review (nothing is sent yet)'",
+         btn_text.strip() == 'Sign and review (nothing is sent yet)', f"got '{btn_text}'")
 
     # ========================================================
     section("29. Create, Sign & Finalize via WIF (inline)")
@@ -1176,7 +1176,7 @@ def run_tests(page, base_url, cli, server_url):
     value_input = output_row.query_selector("input[placeholder='sats']")
     value_input.fill(str(F_SEND))
 
-    # Click "Create, Sign & Finalize"
+    # Click "Sign and review (nothing is sent yet)"
     clear_tip(page)
     page.click("#createPsbt")
     page.wait_for_timeout(2000)
@@ -1337,8 +1337,8 @@ def run_tests(page, base_url, cli, server_url):
 
     # Verify button text
     btn_text = page.evaluate("() => document.getElementById('createPsbt').textContent")
-    test("mixed: button says 'Create PSBT'",
-         btn_text.strip() == 'Create PSBT', f"got '{btn_text}'")
+    test("mixed: button says 'Create transaction to sign'",
+         btn_text.strip() == 'Create transaction to sign', f"got '{btn_text}'")
 
     # Verify 3-step layout (Create → Combine → Broadcast)
     visible_steps = page.evaluate("""() => {

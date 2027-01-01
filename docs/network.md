@@ -42,7 +42,7 @@ all networks — see "Custom Backend" below for the override mechanism itself.
 Privacy: lets a user route one network's calls to their own esplora-compatible server (electrs, a
 self-hosted mempool instance backed by Fulcrum, Blockstream esplora) instead of mempool.space, so
 addresses never leave their network. A collapsible **Backend** section (chevron + summary, same
-pattern as Fee Rate/Tip/Lock Time) sits near the network dropdown.
+pattern as Network fee/Tip/Lock Time) sits near the network dropdown.
 
 - **Storage**: `localStorage['dustpan.backend.<network>']`, one override per network
   (`BACKEND_STORAGE_PREFIX`). `getBackendOverride(net)`/`setBackendOverride(net, url)` wrap every

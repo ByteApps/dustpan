@@ -1,15 +1,15 @@
 # Steps, questions, running work, Broadcast
 
 ## Step Indicator Wizard UI
-The UI uses a 2-step wizard layout with numbered circles connected by a line: Create → Broadcast.
+The UI uses a 2-step wizard layout with numbered circles connected by a line: Build → Send.
 
 **Step indicator**: `#stepIndicator` div with `.step` circles and `.step-line` connectors. Always shows 2 steps. States: active (orange `#f7931a`), done (green `#4caf50`), inactive (gray).
 
 **Cards**: Two card divs (`#cardCreate`, `#cardBroadcast`) — only one visible at a time via `showCard(id)`. The broadcast card contains two sections: `#combineSection` (upload/combine PSBTs) and `#broadcastSection` (download/broadcast final tx).
 
 **Dynamic layout** (`updateStepLayout()`):
-- **All WIFs**: `#combineSection` hidden, `#broadcastSection` visible, button says "Create, Sign & Finalize"
-- **Some or no WIFs**: `#combineSection` visible, `#broadcastSection` hidden (revealed after combine), button says "Create PSBT"
+- **All WIFs**: `#combineSection` hidden, `#broadcastSection` visible, button says "Sign and review (nothing is sent yet)"
+- **Some or no WIFs**: `#combineSection` visible, `#broadcastSection` hidden (revealed after combine), button says "Create transaction to sign"
 
 Called on init and whenever UTXOs change (add/remove/fetch/WIF entry).
 
@@ -23,7 +23,7 @@ Called on init and whenever UTXOs change (add/remove/fetch/WIF entry).
 
 **Download Transaction**: The broadcast card's download button offers the finalized raw transaction hex (`.txn` file) instead of the PSBT.
 
-**Signing hint**: A hint paragraph below the PSBT hex on the create card tells users to sign the PSBT with each wallet separately, then click Next: Broadcast to upload and combine.
+**Signing hint**: A hint paragraph below the PSBT hex on the create card tells users to sign the PSBT with each wallet separately, then click "Next: add signed files" to add and combine them.
 
 ## Confirmations and Running Lookups
 - `isUnusualFeeRate()`: Create asks on mainnet above `min(200, max(10, 3 x fastest fetched rate))`, or
@@ -34,7 +34,7 @@ Called on init and whenever UTXOs change (add/remove/fetch/WIF entry).
 - **Never use `confirm()` or `alert()`**: `tell(text)` and `ask(text, yes, no)` show the page's own `<dialog>` (text only,
   never HTML). They do not stop the page. Dialogs wait their turn. Buttons name the act ("Sign anyway" / "Go back"). Escape, the
   back gesture and the end of the page session (`endPageSession()`) mean no; messages survive a reset. The safe button has the
-  focus. Neither a button nor Escape answers before the dialog was visible for 700 ms (`lookFirst()`, `madeTooEarly()`, as for Broadcast), and
+  focus. With two answers the safe one is the filled button and "yes" is outlined (CSS only). Neither a button nor Escape answers before the dialog was visible for 700 ms (`lookFirst()`, `madeTooEarly()`, as for Broadcast), and
   closing one holds the Broadcast button back again. Chrome lets a page prevent only one Escape per click or key: a dialog that it closes too
   early all the same is shown again and waits again.
 - **A dialog that the browser cannot show or close** answers no and lets the next one go on; it never stops `endPageSession()`, after which the keys
@@ -51,6 +51,7 @@ Called on init and whenever UTXOs change (add/remove/fetch/WIF entry).
   transactions again after its question.
 - While a question is open (`asking`), Create, Combine, Broadcast, Remove, Undo and a network change do nothing. The late question about the
   server's network waits its turn; until it is answered `serverKnown` stays false, so no lookup goes out.
+- The sentence under the title says when bitcoin moves (`#whenSent`); the offline set-up writes its own text there.
 - Tests answer with `on_dialog(page, handler)` from `tests/_dialogs.py`, never with `page.on("dialog")`. A native dialog, one that cannot be
   answered or one that shows a private key fails the suite. `window.__DIALOG_WAIT_MS__` shortens the 700 ms, in test mode only.
 - `formChangedQuestion()`: if the form was edited after Create, Combine, Broadcast, Download and
@@ -66,14 +67,14 @@ Called on init and whenever UTXOs change (add/remove/fetch/WIF entry).
 - `rowCoin(row)` is the only reader of a row's txid and output index. The txid is lower case, like the keys
   of `rawTxCache`. The index is digits only, at most 4294967295, else NaN: `parseInt` reads "0zz" as 0. A WIF
   row edited to such an index after Create matches no input at Combine and is reported.
-- A new "Create PSBT" after a confirmed broadcast takes the sent transaction off the Broadcast card
+- A new "Create transaction to sign" after a confirmed broadcast takes the sent transaction off the Broadcast card
   (`forgetSentTransaction()`), so it is neither offered again nor taken for the new one. A transaction that
   was rejected, or whose outcome is unknown, stays.
 - Messages count inputs from 1 ("Input #1"). bitcoinjs counts from 0: `countingFromOne()` corrects its errors.
 - Create does its network waits before it reads the form. After that only its questions wait, all of them before any key is used; without a question it is synchronous.
 - Above 50 coins the clicked button says "Signing 60 coins…" ("Creating…" for a PSBT); above 200 `signingLabel()` adds a rough time ("Signing 1,468 coins, about a minute…"). `afterPaint()` waits for that to show, 200 ms at most: in Create and Combine (`combining`) before anything is read, and again after a question, before `stopIfChanged()`. Never wait between that check and signing. Above 200 coins being signed, a line under the clicked button (`showBusyNote()`) says the page will not respond; it lies over what follows (`.busy-anchor`), and what it covers is hidden meanwhile (without a transition), so nothing moves.
 - **Broadcast is disabled until the final transaction has been on the screen for 700 ms**, however fast the work was: otherwise the second click of a double-click on Create, or one made during a freeze, sends it. Everything that puts a final transaction on the page calls `finalTransactionShown()`; `showCard('cardBroadcast')` does too, and so do the answer to a POST, a hidden tab that is shown again, and `updateStepLayout()` when it brings back a hidden `#broadcastSection` (only then: it runs on every change of the rows). `clickedTooEarly()` is the second line of defence. Tests click with Playwright, which waits for an enabled button; `element.click()` in the page does nothing on a disabled one.
-- **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms (which start again whenever `broadcastDestination()`, the label plus the base URL, changes: a Backend applied or removed, also in another tab (`storage` event), another network, an answer of this page's own server; the click handler compares it with `destinationShown` before anything else and sends nothing if it differs; a change during a question is found by `stopIfChanged()`, whose message is the only one) and from `sends`, the transactions whose POST is not answered yet ("Broadcasting…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
+- **`updateBroadcastButton()` alone sets the button's text and `disabled`**, from the 700 ms (which start again whenever `broadcastDestination()`, the label plus the base URL, changes: a Backend applied or removed, also in another tab (`storage` event), another network, an answer of this page's own server; the click handler compares it with `destinationShown` before anything else and sends nothing if it differs; a change during a question is found by `stopIfChanged()`, whose message is the only one) and from `sends`, the transactions whose POST is not answered yet ("Sending…"). One POST at a time per transaction; a newer transaction is not held back. A POST is given up after 2 minutes: its outcome is then unknown and it can be sent again.
 - Broadcast shows the locally computed TXID. Another TXID from the node means "outcome unknown", and
   the keys stay. If the page was reset or another transaction was created or combined during the send, the
   answer is told in a dialog only and changes no key or intent. Test mocks for `POST /tx` must answer with the real one (`tests/_txid.py`).

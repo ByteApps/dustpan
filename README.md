@@ -12,39 +12,39 @@ This tool lets multiple wallet holders collaborate on a single Bitcoin transacti
 
 ### Workflow
 
-1. **Create** -- Add inputs (UTXOs) from multiple wallets by address, xpub (HD wallet import dialog), or WIF, set outputs and fee, then download the unsigned PSBT or display it as a QR code
+1. **Build** -- Add inputs (UTXOs) from multiple wallets by address, xpub (HD wallet import dialog), or WIF, set outputs and fee, then download the unsigned PSBT or display it as a QR code
 2. **Sign** -- Each wallet holder signs the PSBT with their own wallet (hardware wallet, Bitcoin Core, hot wallet, or paper wallet)
-3. **Combine & Finalize** -- Upload all signed PSBTs, the tool merges signatures and produces the raw transaction
-4. **Broadcast** -- Send the finalized transaction to the Bitcoin network via mempool.space
+3. **Combine signatures and review** -- Add all signed PSBTs, the tool merges signatures and produces the raw transaction
+4. **Send** -- Send the finalized transaction to the Bitcoin network via mempool.space
 
 ### Signing Approaches
 
-| Approach | How it works | Upload |
+| Approach | How it works | In step 2 |
 |----------|-------------|--------|
-| **Parallel** | Each party independently signs a copy of the unsigned PSBT | Upload all signed copies |
-| **Serial** | Party A signs, passes to B, B signs, passes to C... | Upload the single final file |
+| **Parallel** | Each party independently signs a copy of the unsigned PSBT | Add all signed files |
+| **Serial** | Party A signs, passes to B, B signs, passes to C... | Add the one final file |
 
-Both approaches work through the same Combine & Finalize step.
+Both approaches work through the same **Combine signatures and review** step.
 
 ## Features
 
-- **Fetch UTXOs** by address, extended public key (xpub/zpub/vpub/tpub/ypub/upub), or WIF private key from mempool.space (or local regtest server) -- pasting an extended key opens an **Import HD Wallet** dialog that derives receive/change addresses locally (free, unlimited paging) and fetches UTXOs for exactly the addresses you tick; WIF input derives both P2WPKH and P2TR addresses and fetches UTXOs from both
-- **Inline signing** for hot/paper wallets -- when all UTXOs have WIF private keys, signs and finalizes the transaction in-browser without needing external signing tools, going straight from Create to Broadcast
+- **Find coins** (UTXOs) by address, extended public key (xpub/zpub/vpub/tpub/ypub/upub), or WIF private key from mempool.space (or local regtest server) -- pasting an extended key opens the **Choose addresses from this wallet** dialog that derives receive/change addresses locally (free, unlimited paging) and fetches UTXOs for exactly the addresses you tick; WIF input derives both P2WPKH and P2TR addresses and fetches UTXOs from both
+- **Inline signing** for hot/paper wallets -- when all UTXOs have WIF private keys, signs and finalizes the transaction in-browser without needing external signing tools, going straight from **Build** to **Send**
 - **Fee rate presets** pulled live from the network (fast/medium/slow), with estimated fee and available sats display
-- **Transaction preview** on both steps -- verdict, stats, and money-flow diagram rendered by a sandboxed [PSBT Decoder](https://github.com/ByteApps/psbt-decoder) iframe, with a link to the full decoder
+- **Review what will be sent** on both steps -- verdict, stats, and money-flow diagram rendered by a sandboxed [PSBT Decoder](https://github.com/ByteApps/psbt-decoder) iframe, with a link to the full decoder
 - **Anti-fee-sniping lock time** (None / Block / Date presets) defaulting to the current block height, matching Bitcoin Core, Electrum, and Sparrow
 - **Key-origin enforcement** -- every input must carry either its WIF or a complete key origin (fingerprint + path + pubkey, supplied automatically by xpub fetches), plus guards that catch the Coldcard Q legacy-scriptSig finalize bug before broadcast
 - **Optional tip** with preset percentages (0.99%, 0.5%, 0.1%) and per-network donation addresses -- included as a PSBT output only when sats > 0
-- **Output percentage labels** showing each output's share of total input, with a Wipe option to sweep remaining balance
+- **Output percentage labels** showing each output's share of total input, with a **Send everything** option (**Send the rest** with several addresses) to sweep the remaining balance
 - **QR code display** of the unsigned PSBT for air-gapped signing, as [BBQr](https://bbqr.org/) (Coldcard Q, the default) or UR (Passport Prime, SeedSigner); large PSBTs become animated multi-part QR sequences
 - **QR code scanning** to upload signed PSBTs from hardware wallets via camera, with multi-part support (BBQr, and UR as shown by SeedSigner and Passport) and progress bar -- combine QR-scanned and file-uploaded PSBTs from different sources
-- **Camera scanning on the Create step** -- scan an address, WIF, xpub, BIP21 URI, or paper-wallet sweep URL straight into the fetch box
+- **Camera scanning in step 1** -- scan an address, WIF, xpub, BIP21 URI, or paper-wallet sweep URL straight into the field under **Where is the bitcoin now?**
 - **Hardware wallet support** with BIP32 derivation paths, master fingerprint input (per xpub source, auto-propagated to all UTXOs), and xpub auto-derivation of compressed public keys (supports xpub/ypub/zpub/vpub/tpub/upub formats via SLIP-132 normalization)
 - **CLI signing tool** (`tools/sign-psbt.py`) for hot wallet signing with WIF keys
 - **Network auto-selection** -- Mainnet on GitHub Pages, Testnet4 on local static server, Regtest with regtest server
 - **Network support** for Mainnet, Testnet4, and Regtest
 - **Custom backend** -- point any network at your own esplora-compatible server (electrs, a self-hosted mempool instance, Blockstream esplora) instead of mempool.space, so addresses never leave your network (see [Use your own node](#use-your-own-node) above); restricted to same-origin/mempool.space/localhost by the page's CSP, hidden in the offline build
-- **Step indicator wizard** with two steps (Create → Broadcast) -- the Broadcast step adapts to the inputs: all-WIF sweeps sign inline and go straight to broadcast, hardware-wallet flows show upload/combine first
+- **Step indicator wizard** with two steps (Build → Send) -- the Send step adapts to the inputs: all-WIF sweeps sign inline and go straight to sending, hardware-wallet flows show upload/combine first
 - **Guided workflow** with brief instructions under each step
 - **No server required** -- runs entirely in the browser on GitHub Pages
 - **Offline build for Tails** -- `tools/build-offline.py` produces one self-contained `dustpan-offline.html` for `file://` use with no server and no network calls (see [Offline build (Tails)](#offline-build-tails) below)
@@ -64,7 +64,7 @@ Bitcoin nodes don't relay transactions above 100,000 vB. Dustpan can go right up
 
 With only a few coins, one transaction can pay about 3,150 outputs.
 
-**I have more coins than that.** Sweep them in several transactions. When a sweep is too large, **Remove the … smallest coins** under Fee Rate takes out just enough of them, and **Undo** puts them back until you create the transaction or change the coins.
+**I have more coins than that.** Sweep them in several transactions. When a sweep is too large, **Remove the … smallest coins** under **Network fee** takes out just enough of them, and **Undo** puts them back until you create the transaction or change the coins.
 
 **I use a Coldcard.** Keep legacy coins well under 200 per sweep: 670 took 52 minutes on the simulator, and a real device is slower. Files over 2 MB are refused. Standard firmware can't sign Taproot inputs. For big sweeps, use a file or USB instead of QR.
 
@@ -107,11 +107,11 @@ python3 tools/build-offline.py            # writes dist/dustpan-offline.html
 python3 tools/build-offline.py --release  # + dist/dustpan-offline.html.sha256
 ```
 
-Requires the `psbt-decoder` submodule to be checked out (`git submodule update --init`) -- it's composed into the offline file's Transaction Preview at build time, never modified.
+Requires the `psbt-decoder` submodule to be checked out (`git submodule update --init`) -- it's composed into the offline file's **Review what will be sent** section at build time, never modified.
 
 **Get it onto Tails:** copy `dustpan-offline.html` (and its `.sha256` and `.asc`, if you want to verify it again there) to a USB drive, then copy it from the USB drive into your Tails **Home** or **Persistent Storage** folder -- Tor Browser's sandbox can't read arbitrary USB mount paths directly. Open it with `File → Open File...` (a `file://` URL). Tor Browser's **Security Level** must be **Standard** or **Safer** -- **Safest disables JavaScript**, and this is a JavaScript wallet, so it can't run at all under Safest.
 
-**What's different offline:** an **OFFLINE** badge appears next to the title; the network defaults to Mainnet with no server probe; the "Fetch Unspent" row is replaced with a hint to add inputs manually (`+ Add Input`: txid/vout/value/scriptPubKey) or build the PSBT elsewhere and sign it here; the fee rate is manual-only (defaults to 1 sat/vB); lock time still defaults to Block mode but you type the current height yourself (no tip-height fetch); and the Broadcast step drops the mempool.space POST for a QR code of the raw transaction (BBQr, same pipeline as PSBT display) plus the existing Download button, so you can move the finished transaction to any online device to actually broadcast it. Manual UTXO/output entry, WIF signing, and PSBT upload/scan/combine all keep working exactly as online -- they never needed a network. The offline file also carries a stricter Content-Security-Policy than the online page (`connect-src 'none'`) -- see "Content Security Policy" below -- so nothing in it can make a network connection even if something tried. See "Offline Build (Tails)" in `docs/preview-offline-csp.md` for the guard-by-guard breakdown.
+**What's different offline:** an **OFFLINE** badge appears next to the title; the network defaults to Mainnet with no server probe; the "Find coins" row is replaced with a hint to add inputs manually (**+ Add a coin by hand**: txid/vout/value/scriptPubKey) or build the PSBT elsewhere and sign it here; the fee rate is manual-only (defaults to 1 sat/vB); lock time still defaults to Block mode but you type the current height yourself (no tip-height fetch); and the Send step drops the mempool.space POST for a QR code of the raw transaction (BBQr, same pipeline as PSBT display) plus the existing Download button, so you can move the finished transaction to any online device to actually broadcast it. Manual UTXO/output entry, WIF signing, and PSBT upload/scan/combine all keep working exactly as online -- they never needed a network. The offline file also carries a stricter Content-Security-Policy than the online page (`connect-src 'none'`) -- see "Content Security Policy" below -- so nothing in it can make a network connection even if something tried. See "Offline Build (Tails)" in `docs/preview-offline-csp.md` for the guard-by-guard breakdown.
 
 #### Verify a release
 
@@ -156,22 +156,22 @@ On any **online** device (phone is fine), using a block explorer or your own nod
 
 On **Tails**, open `dustpan-offline.html`:
 
-1. `+ Add Input` -- paste txid / vout / value / scriptPubKey; expand the input's **WIF** field and paste the private key (a ✔️ appears on the toggle when it parses).
-2. Repeat for each UTXO. Add your destination address as an output and tick **Wipe** to sweep everything after fees (or enter amounts manually).
-3. Set the **Fee Rate** you noted; under **Lock Time**, type the block height you noted (or choose *None*).
-4. When every input has a WIF, the button reads **Create, Sign & Finalize** -- click it. You land on the Broadcast step with the finished transaction as a QR code and a **Download Transaction** (`.txn`) button. Check the Transaction Preview before moving on.
+1. **+ Add a coin by hand** -- paste txid / vout / value / scriptPubKey; expand the coin's **Private key (WIF)** field and paste the private key (a ✔️ appears on the toggle when it parses).
+2. Repeat for each UTXO. Enter your destination address under **Send to** and tick **Send everything** to sweep everything after fees (or enter amounts manually).
+3. Set the fee rate you noted under **Network fee**; under **Lock Time**, type the block height you noted (or choose *None*).
+4. When every input has a WIF, the button reads **Sign and review (nothing is sent yet)** -- click it. You land on the Send step with the finished transaction as a QR code and a **Download Transaction** (`.txn`) button. Check **Review what will be sent** before moving on.
 5. Broadcast from any online device: scan the QR (or carry the `.txn` file out on the USB stick) and paste the hex into mempool.space's *Broadcast Transaction* page, or run `bitcoin-cli sendrawtransaction <hex>` on your node. The private key stayed on Tails the whole time.
 
 #### Example 2 -- build the PSBT on Tails, sign it with another wallet
 
-Use this when the keys live in a hardware or software wallet rather than on paper. Because there's no network, you type the UTXO details exactly as in Example 1, but leave the WIF field empty:
+Use this when the keys live in a hardware or software wallet rather than on paper. Because there's no network, you type the UTXO details exactly as in Example 1, but leave the **Private key (WIF)** field empty:
 
-1. Add the inputs manually (txid / vout / value / scriptPubKey). For a signer that matches inputs by key origin (e.g. a hardware wallet), also fill the input's fingerprint / derivation path / pubkey fields; for a signer that matches by address (Bitcoin Core's `walletprocesspsbt`, Sparrow or Electrum with the keys loaded), tick the **"Inputs with no private key and no key origin will be signed by a software wallet..."** checkbox instead.
-2. Add outputs, fee rate, and lock time as above, then click **Create PSBT**. Show the PSBT as an animated QR (**Show QR Code**, then **BBQr** or **UR**) or download the `.psbt` file to the USB stick.
-3. Sign it in the other wallet (e.g. a Coldcard Q scans the BBQr code directly, Passport Prime and SeedSigner the UR code; Sparrow opens the file). Bring the signed PSBT back the same way -- the Broadcast step's upload section accepts files and scans QR codes, including multi-part BBQr and UR.
-4. Click **Combine & Finalize**, verify the Transaction Preview, and hand the finished transaction out via QR or `.txn` exactly as in Example 1. Mixed sweeps work too: rows that *do* have a WIF are signed in the page automatically at the combine step.
+1. Add the inputs manually (txid / vout / value / scriptPubKey). For a signer that matches inputs by key origin (e.g. a hardware wallet), also fill the fingerprint / derivation path / pubkey fields under **Hardware wallet details**; for a signer that matches by address (Bitcoin Core's `walletprocesspsbt`, Sparrow or Electrum with the keys loaded), tick the **"Inputs with no private key and no key origin will be signed by a software wallet..."** checkbox instead.
+2. Fill in **Send to**, **Network fee** and **Lock Time** as above, then click **Create transaction to sign**. Show the PSBT as an animated QR (**Show QR code to sign**, then **BBQr** or **UR**) or save the `.psbt` file (**Download for signing (PSBT)**) to the USB stick.
+3. Sign it in the other wallet (e.g. a Coldcard Q scans the BBQr code directly, Passport Prime and SeedSigner the UR code; Sparrow opens the file). Bring the signed PSBT back the same way -- the Send step accepts files and scans QR codes, including multi-part BBQr and UR.
+4. Click **Combine signatures and review**, verify **Review what will be sent**, and hand the finished transaction out via QR or `.txn` exactly as in Example 1. Mixed sweeps work too: rows that *do* have a WIF are signed in the page automatically at the combine step.
 
-**Tip for both flows:** double-check the scriptPubKey you typed -- an input whose script doesn't match its address simply can't be signed, and offline there's no fetch step to catch the typo for you. The Transaction Preview on both steps shows amounts, addresses, and the fee before anything leaves the page.
+**Tip for both flows:** double-check the scriptPubKey you typed -- an input whose script doesn't match its address simply can't be signed, and offline there's no fetch step to catch the typo for you. **Review what will be sent** on both steps shows amounts, addresses, and the fee before anything leaves the page.
 
 ### Use your own node
 
@@ -221,7 +221,7 @@ That page can then use all of `/api`, including address lookups and broadcasting
 
 The server listens on `127.0.0.1` only. Adding `--lan` (with or without `--connect` / `--regtest`) listens on all interfaces, with no authentication, so use it only on a network you trust. Open the page by the machine's IP address (e.g. `http://192.168.1.20:8000/`) or `localhost`: other host names, including `.local` ones, are refused to block DNS rebinding.
 
-Then open `http://localhost:8000/index.html` -- the frontend detects the bridge via `/api/health` (`mode: "connect"`) and auto-selects the bridged chain's network, same as `--regtest` auto-selects regtest. For that network everything goes to your node: UTXO lookups, previous transactions, fees, block height and the broadcast. The Backend section and the Broadcast button say so. Two exceptions, both your choice: a saved [Backend](#use-your-own-node) wins, and another network picked in the dropdown uses mempool.space (or its own saved Backend), because your node does not have that chain. A page opened at `localhost` or an IP address asks nothing of any backend until it knows whether it is on a bridge, unless you have entered a Backend for that network. Normally the answer is there at once. If the page's own server does not answer (within 2, 5 and 8 seconds, three tries, 17 seconds in all), nothing is looked up or sent, the page says so, and your next Fetch, Import, Create, Broadcast or ↻ asks again. An answer that is neither a 404 nor a normal page (a 403 or a 429, say) counts as none. If it turns out late that the network shown uses mempool.space, what you had clicked is not looked up there: the page says so and waits for another click. A page under any other name does not wait: if a reverse proxy serves the bridge under a DNS name, enter that page's own `/api` (e.g. `https://dustpan.example/api`) under Backend.
+Then open `http://localhost:8000/index.html` -- the frontend detects the bridge via `/api/health` (`mode: "connect"`) and auto-selects the bridged chain's network, same as `--regtest` auto-selects regtest. For that network everything goes to your node: UTXO lookups, previous transactions, fees, block height and the broadcast. The Backend section and the **Send now** button say so. Two exceptions, both your choice: a saved [Backend](#use-your-own-node) wins, and another network picked in the dropdown uses mempool.space (or its own saved Backend), because your node does not have that chain. A page opened at `localhost` or an IP address asks nothing of any backend until it knows whether it is on a bridge, unless you have entered a Backend for that network. Normally the answer is there at once. If the page's own server does not answer (within 2, 5 and 8 seconds, three tries, 17 seconds in all), nothing is looked up or sent, the page says so, and your next Fetch, Import, Create, Broadcast or ↻ asks again. An answer that is neither a 404 nor a normal page (a 403 or a 429, say) counts as none. If it turns out late that the network shown uses mempool.space, what you had clicked is not looked up there: the page says so and waits for another click. A page under any other name does not wait: if a reverse proxy serves the bridge under a DNS name, enter that page's own `/api` (e.g. `https://dustpan.example/api`) under Backend.
 
 **How it differs from `--regtest`:** nothing is spawned, owned, faucet-funded, or auto-mined -- this mode only ever runs read-only-ish RPCs (`getblockchaininfo`, `getblockcount`, `getrawtransaction`, `estimatesmartfee`, `scantxoutset`) plus `sendrawtransaction` for the one broadcast you ask for. `/api/faucet` and `/api/mine` are refused with a clear error, exactly as they are on a plain static server. A broadcast that your node refuses is answered with HTTP 400 and its reason; when the node gives no answer (504) or cannot be reached (502), the page says that the outcome is unknown, because the node may still have accepted the transaction.
 
