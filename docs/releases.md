@@ -63,7 +63,7 @@ The findings are in the log and the summary of the run; it posts no comments. It
 
 **Measured on GitHub** (2027-01-01, #50 and #51): without the policy the run does not start. With it, a draft was red within seconds and never reached
 Claude. Ready for review, a planted `alert()` was found as a must-fix, with the right rule, in 17 seconds. The check is attached to the head
-commit. Pull requests of a cloud session carry the owner's account. The download works on the runner, and the real answer has the expected fields.
+commit. Pull requests and later pushes of a cloud session carry the owner's account (#50, #52). The download works on the runner, and the real answer has the expected fields.
 
 **Not yet measured**, replace this list by what later runs show:
 
