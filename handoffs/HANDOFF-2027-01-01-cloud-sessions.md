@@ -4,15 +4,15 @@ Until now the work ran in one long session on the owner's Mac. From here on it r
 repository. `CLAUDE.md` has the architecture and the working rules; this file has the state, the owner's decisions and
 what is not proven yet.
 
-**Most important:** `main` is the live site, and people sign real money with it. One pull request is open (#43, tests in the
-cloud), no issue, and v1.6.0 is released.
+**Most important:** `main` is the live site, and people sign real money with it. No pull request and no issue is open
+(apart from the one that updates this file), and v1.6.0 is released.
 
 ## State
 
 | | |
 |---|---|
-| `main` | `288e22c` (#42) before this file; CI was green on the pull request, and the live pages were compared with it |
-| Latest release | v1.6.0. #40 and #42 came after it and need no release of their own |
+| `main` | `dd0577b` (#45) before this update; CI was green on the pull request. The live `index.html` and `app.js` were compared with `051bcb5` (#43); nothing after it changes them |
+| Latest release | v1.6.0. #40, #42, #43 and #45 came after it and need no release of their own |
 | `testnet4.yml` on `main` | last run 2027-01-01 00:24 UTC, before #40: green |
 
 ## Shipped lately
@@ -27,6 +27,8 @@ cloud), no issue, and v1.6.0 is released.
 | #38 | Wrong tables in `qr_generator.js`: QR sizes 10 and 11 could not be read |
 | #40 | One misplaced QR module; the generator never changes the text |
 | #42 | Releases are built, tested, signed and drafted on GitHub after a merge that changes `VERSION` |
+| #43 | The space around Undo is even in any font (CSS only). Tests wait for the network detection and for the preview; `security-clicks` runs alone |
+| #45 | The dialog test no longer depends on a fast machine |
 
 Older versions: the offline files of v1.1.0 and v1.2.0 can lose money (dropped outputs); v1.3.0 pays less than the chosen
 fee rate on legacy coins.
@@ -57,9 +59,10 @@ fee rate on legacy coins.
 
 1. **Real devices, blocked on the owner.** Never tried: a phone's camera, a Coldcard Q by QR code, SeedSigner, a real Passport
    Prime. The tests use simulators or the maker's signing code. Next step: one small testnet4 sweep with each.
-2. **#43**: a full run in a fresh cloud session had three failures that GitHub's CI does not show: a layout limit in
-   `security-large` (every time, 52.8 px where 50 are allowed), and timing in `unit` and `security-clicks` (both pass alone).
-   Next step: finish and merge #43, then one full green run in the cloud.
+2. **A click on Combine that did nothing, once.** In one full cloud run on `051bcb5` the check "offline: a sweep signed by
+   SeedSigner is scanned as UR and combined" (`unit`) failed: no error, no result. About 440 repetitions did not show it again,
+   so the cause is unknown, and a fault of the page is not ruled out. Since #45 a failure prints where the click landed.
+   Next step: when it fails again, read `clicks` in its output.
 3. **The release workflow has never signed on GitHub.** Its first run stopped as intended, because v1.6.0 exists. With the next
    version watch first whether the testnet4 wallet reaches the called `testnet4.yml`; if not, it fails before signing.
 4. **Keys expire:** the release key on 2028-01-01, the owner's key of the releases up to v1.6.0 on 2027-09-29.
@@ -80,8 +83,9 @@ python3 tests/run_all.py > /tmp/run.log 2>&1; echo "exit $?"; tail -30 /tmp/run.
 ```
 
 Proven in a brand-new cloud session on 2027-01-01: the setup runs by itself and builds everything, Prime's signer included; a commit
-pushed from there is shown as verified on GitHub; a pull request can be opened and closed (#41). The full run took 15 min 39 s:
-17 suites passed, 3 failed (see "Open"), the 3 testnet4 suites were skipped for want of a key. `git log`'s `%G?` prints `N` there,
+pushed from there is shown as verified on GitHub; a pull request can be opened and closed (#41). The first full run had
+three failures, fixed in #43, and the one after #43 had two (see #45 and "Open"). With #45 a full run was green: 21 suites
+passed in 19 min 21 s, the 3 testnet4 suites were skipped for want of a key. `git log`'s `%G?` prints `N` there,
 because the machine has no list of trusted signers.
 
 **What differs from the Mac**
