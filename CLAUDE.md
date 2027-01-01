@@ -7,16 +7,17 @@ This file has the rules that always apply. The details are in `docs/`, and they 
 
 ## Read before you change or review
 
-Read the files of every row that applies, before the first edit. The sub-agents do this too. A comment that names a section of `CLAUDE.md` means the
-section of that name in `docs/` (`grep -rn "^## " docs/`).
+Read the files of every row that applies, before the first edit. The sub-agents do this too. A comment that names a section of `CLAUDE.md`, or a
+"see … above" or "below" in `docs/`, means the section of that name in `docs/` (`grep -rn "^## " docs/`).
 
 | You touch | Read |
 |---|---|
-| WIF or xpub entry, HD import, key origin, PSBT fields, sighash, signing, Combine, finalize | `docs/keys-and-signing.md` |
-| Input or output rows, amounts, Wipe, fee, size, tip, lock time, previous transactions, Remove and Undo | `docs/coins-and-amounts.md` |
-| Steps, reset, network change, `ask()` and `tell()`, anything that waits, Create, Broadcast and its answers | `docs/flow-and-broadcast.md` |
-| Network detection, requests, fee rates, Backend, `server.py` | `docs/network.md`; for `server.py` its two entries in `docs/architecture.md` too |
-| QR codes: showing, scanning, BBQr, UR | `docs/qr.md` |
+| WIF or xpub entry, HD import, key origin, PSBT fields, sighash, signing, Combine, finalize | `docs/keys-and-signing.md` and `docs/flow-and-broadcast.md` |
+| Input or output rows, amounts, Wipe, fee, size, tip, lock time, previous transactions, Remove and Undo | `docs/coins-and-amounts.md`, and "Confirmations and Running Lookups" in `docs/flow-and-broadcast.md` |
+| Steps, reset, network change, `ask()` and `tell()`, anything that waits, Create, Combine, Broadcast and its answers | `docs/flow-and-broadcast.md` |
+| Network detection, requests, fee rates, Backend, `server.py` | `docs/network.md`; for `server.py` its two entries in `docs/architecture.md` too; for lookups also "Previous Transactions" in `docs/coins-and-amounts.md` and "HD Wallet Import Dialog" in `docs/keys-and-signing.md` |
+| QR codes: showing, scanning, BBQr, UR | `docs/qr.md`; for a scanned PSBT, transaction or key also `docs/keys-and-signing.md` |
+| Look, layout or wording | the file for that part of the page, and `docs/flow-and-broadcast.md` |
 | Transaction preview, `psbt-decoder`, offline build, CSP, `tools/build-offline.py` | `docs/preview-offline-csp.md` |
 | Tests, simulator, test wallet, dev server | `docs/testing.md`; what a suite covers: `docs/architecture.md` |
 | A release, or release code | `docs/releases.md` |
@@ -40,7 +41,8 @@ section of that name in `docs/` (`grep -rn "^## " docs/`).
 - **New code that changes the input rows calls `endRemovalUndo()`.** Loop over `#utxoContainer [data-utxo]`, never `.children`.
 - **Never `finalizeAllInputs()` on an upload**: `finalizeRemainingInputs()`. Taproot inputs need `tapInternalKey` and a tweaked key.
 - **Sign WIF inputs at Combine, not at Create**, when another wallet signs too: a Coldcard Q would finalize them wrongly.
-- **Keys are dropped only for a 200 with our own TXID.** Anything unclear is "outcome unknown", never "failed".
+- **After Broadcast, keys are dropped only for a 200 with our own TXID.** Anything unclear is "outcome unknown", never "failed".
+  A reset and a network change always drop them.
 - **Never fall back to mempool.space** while the backend is undecided (`backendDecided()`): a node's user must not leak addresses.
 - **Nothing above a button may move** after the button is shown. `updateBroadcastButton()` alone sets the Broadcast button.
 - `qr_generator.js` stays identical to the gift wallet's `js/qr_generator.js`. Never copy `ngwallet` or SeedSigner's `ur2` into this repository.
@@ -56,7 +58,8 @@ section of that name in `docs/` (`grep -rn "^## " docs/`).
 - **Look and layout**: changes of more than a line or two are written by `design-implementer`. Every one, however small, is
   reviewed by `design-reviewer` from screenshots at 360, 390, 820 and 1280 px.
 - **Before a push**: run the suites the change affects and read their result lines. A green count can hide an aborted run.
-- **The full run is GitHub's job**: the checks of a pull request are the full run. Run everything in a session only when the owner asks,
+- **The full run is GitHub's job**: the checks of a pull request are the full run, except the three testnet4 suites, which run for a
+  release or by hand. Run everything in a session only when the owner asks,
   or when the change is to `run_all.py` or to what the suites share.
 - **Pull requests only**: `main` is the live site. The owner allows a session, in the cloud too, to push branches, open pull
   requests, review them and merge them without asking again, for work the owner asked for. Before a merge: the change is
@@ -77,6 +80,7 @@ Read `docs/releases.md` first. Only when the owner asked for one; publishing nee
   `tools/build-offline.py`, their test, and how `VERSION` is used. The `key-crypto` pair writes and reviews it, and a session merges a change
   to it only with the owner's yes to that very change.
 - **Never** edit environments, secrets or rulesets, and never print or copy the signing secret.
+- **Merging a change of `VERSION` to `main` makes GitHub sign and draft a release**: never change it otherwise.
 - A version that was ever signed is never used again.
 
 ## Running Tests
