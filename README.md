@@ -36,7 +36,7 @@ Both approaches work through the same Combine & Finalize step.
 - **Key-origin enforcement** -- every input must carry either its WIF or a complete key origin (fingerprint + path + pubkey, supplied automatically by xpub fetches), plus guards that catch the Coldcard Q legacy-scriptSig finalize bug before broadcast
 - **Optional tip** with preset percentages (0.99%, 0.5%, 0.1%) and per-network donation addresses -- included as a PSBT output only when sats > 0
 - **Output percentage labels** showing each output's share of total input, with a Wipe option to sweep remaining balance
-- **QR code display** using [BBQr](https://bbqr.org/) protocol for air-gapped signing with hardware wallets like Coldcard Q (auto-splits large PSBTs into animated multi-part QR sequences)
+- **QR code display** of the unsigned PSBT for air-gapped signing, as [BBQr](https://bbqr.org/) (Coldcard Q, the default) or UR (Passport Prime, SeedSigner); large PSBTs become animated multi-part QR sequences
 - **QR code scanning** to upload signed PSBTs from hardware wallets via camera, with multi-part support (BBQr, and UR as shown by SeedSigner and Passport) and progress bar -- combine QR-scanned and file-uploaded PSBTs from different sources
 - **Camera scanning on the Create step** -- scan an address, WIF, xpub, BIP21 URI, or paper-wallet sweep URL straight into the fetch box
 - **Hardware wallet support** with BIP32 derivation paths, master fingerprint input (per xpub source, auto-propagated to all UTXOs), and xpub auto-derivation of compressed public keys (supports xpub/ypub/zpub/vpub/tpub/upub formats via SLIP-132 normalization)
@@ -145,8 +145,8 @@ On **Tails**, open `dustpan-offline.html`:
 Use this when the keys live in a hardware or software wallet rather than on paper. Because there's no network, you type the UTXO details exactly as in Example 1, but leave the WIF field empty:
 
 1. Add the inputs manually (txid / vout / value / scriptPubKey). For a signer that matches inputs by key origin (e.g. a hardware wallet), also fill the input's fingerprint / derivation path / pubkey fields; for a signer that matches by address (Bitcoin Core's `walletprocesspsbt`, Sparrow or Electrum with the keys loaded), tick the **"Inputs with no private key and no key origin will be signed by a software wallet..."** checkbox instead.
-2. Add outputs, fee rate, and lock time as above, then click **Create PSBT**. Show the PSBT as an animated QR (**Show QR Code**) or download the `.psbt` file to the USB stick.
-3. Sign it in the other wallet (e.g. a Coldcard Q scans the QR directly; Sparrow opens the file). Bring the signed PSBT back the same way -- the Broadcast step's upload section accepts files and scans QR codes, including multi-part BBQr and UR.
+2. Add outputs, fee rate, and lock time as above, then click **Create PSBT**. Show the PSBT as an animated QR (**Show QR Code**, then **BBQr** or **UR**) or download the `.psbt` file to the USB stick.
+3. Sign it in the other wallet (e.g. a Coldcard Q scans the BBQr code directly, Passport Prime and SeedSigner the UR code; Sparrow opens the file). Bring the signed PSBT back the same way -- the Broadcast step's upload section accepts files and scans QR codes, including multi-part BBQr and UR.
 4. Click **Combine & Finalize**, verify the Transaction Preview, and hand the finished transaction out via QR or `.txn` exactly as in Example 1. Mixed sweeps work too: rows that *do* have a WIF are signed in the page automatically at the combine step.
 
 **Tip for both flows:** double-check the scriptPubKey you typed -- an input whose script doesn't match its address simply can't be signed, and offline there's no fetch step to catch the typo for you. The Transaction Preview on both steps shows amounts, addresses, and the fee before anything leaves the page.

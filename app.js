@@ -425,7 +425,7 @@
       const progress = document.getElementById('qrScanProgress');
       bbqrParts = [];
       urDecoder.reset();
-      document.getElementById('qrProgressBarContainer').style.display = 'none';
+      document.getElementById('qrProgressBarContainer').style.visibility = 'hidden';
       document.getElementById('qrProgressBar').style.width = '0%';
       progress.textContent = 'Starting camera...';
       const session = pageSession;
@@ -594,7 +594,7 @@
         bbqrParts.push(data);
       }
       const scannedCount = bbqrParts.length;
-      barContainer.style.display = '';
+      barContainer.style.visibility = 'visible';
       bar.style.width = `${(scannedCount / totalParts) * 100}%`;
       progress.textContent = `Scanned ${scannedCount} of ${totalParts} parts`;
       if (scannedCount === totalParts) {
@@ -634,16 +634,16 @@
       const bar = document.getElementById('qrProgressBar');
       const result = urDecoder.receive(data);
       if (result.state === 'progress') {
-        document.getElementById('qrProgressBarContainer').style.display = '';
+        document.getElementById('qrProgressBarContainer').style.visibility = 'visible';
         // Mixed parts count in the bar at once, in the text when they are solved
         bar.style.width = `${(result.useful / result.total) * 100}%`;
         progress.textContent = `Recovered ${result.recovered} of ${result.total} parts`;
       } else if (result.state === 'other-type') {
         const name = Object.hasOwn(UR_TYPE_NAMES, result.type) ? UR_TYPE_NAMES[result.type] : 'something else';
-        progress.textContent = `This QR code is ${name} (${result.type}), not a signed PSBT`;
+        progress.textContent = `This QR code is ${name}, not a signed PSBT. Show the signed transaction on the device.`;
       } else if (result.state === 'refused') {
         if (result.reason === 'too-large') {
-          progress.textContent = 'This UR code is too large (more than 2 MB or 4,000 parts)';
+          progress.textContent = 'This UR code is too large to scan. Upload the signed PSBT file instead.';
         } else if (result.reason === 'damaged') {
           bar.style.width = '0%';
           progress.textContent = 'The scanned parts do not fit together. Starting again...';
@@ -659,7 +659,7 @@
         stopQrScanner();
       } else {
         bar.style.width = '0%';
-        progress.textContent = `This QR code holds other data (${result.type}), not a PSBT`;
+        progress.textContent = 'This QR code holds other data, not a PSBT';
       }
     }
 
@@ -2824,6 +2824,7 @@
       clearIntent();
       clearHdOrigins();
       hidePsbtResult();
+      setPsbtQrFormat('bbqr');
       document.getElementById('psbtHex').textContent = '';
       // Clear accumulator and list
       psbtAccumulator.length = 0;
@@ -5304,11 +5305,111 @@
     function hidePsbtResult() {
       renderTxPreview('psbtPreview', null);
       document.getElementById('psbtResult').style.display = 'none';
+      hidePsbtQr();
+    }
+
+    function hidePsbtQr() {
       document.getElementById('showQrPsbt').textContent = 'Show QR Code (Air-gap signing)';
       if (window._qrInterval) { clearInterval(window._qrInterval); window._qrInterval = null; }
       document.getElementById('qrDisplay').style.display = 'none';
       blankCanvas('psbtQrCanvas');
     }
+
+    // splitQRs() says only this when the data needs more than 1,295 parts
+    const isTooLargeForBBQr = err => err.message === 'Cannot make it fit';
+
+    // Which animated QR code shows the unsigned PSBT: 'bbqr' or 'ur'. Kept while the
+    // page is open; resetAll() goes back to BBQr.
+    let psbtQrFormat = 'bbqr';
+
+    function setPsbtQrFormat(format) {
+      psbtQrFormat = format;
+      document.querySelectorAll('.qr-format').forEach(b => {
+        const on = b.dataset.format === format;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', String(on));
+      });
+    }
+
+    // Draws lastPsbt in the chosen format. Stops the running animation and blanks the
+    // canvas first, so there is never more than one timer, and a failure never leaves
+    // the code of an older PSBT. The box around the canvas keeps its size.
+    function drawPsbtQr() {
+      if (window._qrInterval) { clearInterval(window._qrInterval); window._qrInterval = null; }
+      const canvas = document.getElementById('psbtQrCanvas');
+      const info = document.getElementById('qrPartInfo');
+      const problem = document.getElementById('qrTooLarge');
+      const noCode = text => {
+        blankCanvas('psbtQrCanvas');
+        canvas.style.visibility = 'hidden';
+        info.textContent = '';
+        problem.textContent = text;
+      };
+      blankCanvas('psbtQrCanvas');
+      canvas.style.visibility = '';
+      problem.textContent = '';
+      info.textContent = '';
+      try {
+        drawPsbtQrFrames(canvas, info, noCode);
+      } catch (e) {
+        noCode('The QR code could not be made. Use Download PSBT.');
+        throw e;
+      }
+    }
+
+    function drawPsbtQrFrames(canvas, info, noCode) {
+      const raw = new Uint8Array(lastPsbt.toBuffer());
+
+      if (psbtQrFormat === 'ur') {
+        let encoder;
+        try {
+          encoder = URDecoder.createEncoder(raw);
+        } catch (e) {
+          if (!(e instanceof RangeError)) throw e;
+          noCode('Too large for a UR code. Use Download PSBT.');
+          return;
+        }
+        // One frame at a time, when it is due: with more than one part they never end.
+        const showNext = () => renderQrToCanvas(QRGenerator.generateQR(encoder.next(), QRGenerator.EC_L), canvas, 350);
+        showNext();
+        if (encoder.total > 1) {
+          info.textContent = `UR code, ${encoder.total.toLocaleString('en-US')} parts. Keep scanning until the device has them all.`;
+          window._qrInterval = setInterval(showNext, 250);
+        }
+        return;
+      }
+
+      let parts;
+      try {
+        ({ parts } = splitQRs(raw, 'P', { encoding: 'Z', maxVersion: 20 }));
+      } catch (e) {
+        if (!isTooLargeForBBQr(e)) throw e;
+        noCode('Too large for BBQr. Use Download PSBT.');
+        return;
+      }
+      const qrMatrices = parts.map(data => QRGenerator.generateQR(data, QRGenerator.EC_L));
+
+      if (parts.length === 1) {
+        renderQrToCanvas(qrMatrices[0], canvas, 350);
+      } else {
+        let idx = 0;
+        function showNext() {
+          renderQrToCanvas(qrMatrices[idx], canvas, 350);
+          info.textContent = `Part ${idx + 1} of ${parts.length}`;
+          idx = (idx + 1) % parts.length;
+        }
+        showNext();
+        window._qrInterval = setInterval(showNext, 250);
+      }
+    }
+
+    document.querySelectorAll('.qr-format').forEach(button => {
+      button.addEventListener('click', () => {
+        if (button.dataset.format === psbtQrFormat) return;
+        setPsbtQrFormat(button.dataset.format);
+        if (lastPsbt && document.getElementById('qrDisplay').style.display !== 'none') drawPsbtQr();
+      });
+    });
 
     document.getElementById('downloadPsbt').onclick = () => {
       if (lastPsbt) downloadPsbt(lastPsbt);
@@ -5321,38 +5422,13 @@
 
       // Toggle: hide if already showing
       if (qrDiv.style.display !== 'none') {
-        qrDiv.style.display = 'none';
-        if (window._qrInterval) { clearInterval(window._qrInterval); window._qrInterval = null; }
-        btn.textContent = 'Show QR Code (Air-gap signing)';
+        hidePsbtQr();
         return;
       }
 
-      const qrPsbt = lastPsbt;
-      const raw = qrPsbt.toBuffer();
-      const { parts } = splitQRs(new Uint8Array(raw), 'P', { encoding: 'Z', maxVersion: 20 });
-
-      const qrMatrices = parts.map(data => QRGenerator.generateQR(data, QRGenerator.EC_L));
-
       qrDiv.style.display = '';
       btn.textContent = 'Hide QR Code';
-      if (window._qrInterval) { clearInterval(window._qrInterval); window._qrInterval = null; }
-
-      const canvas = document.getElementById('psbtQrCanvas');
-      const info = document.getElementById('qrPartInfo');
-
-      if (parts.length === 1) {
-        renderQrToCanvas(qrMatrices[0], canvas, 350);
-        info.textContent = '';
-      } else {
-        let idx = 0;
-        function showNext() {
-          renderQrToCanvas(qrMatrices[idx], canvas, 350);
-          info.textContent = `Part ${idx + 1} of ${parts.length}`;
-          idx = (idx + 1) % parts.length;
-        }
-        showNext();
-        window._qrInterval = setInterval(showNext, 250);
-      }
+      drawPsbtQr();
     };
 
     // The largest PSBT a Coldcard Mk4 or Q takes (MAX_TXN_LEN_MK4 in its firmware).
@@ -5557,6 +5633,7 @@
           // fee and re-sign; UI checkmarks stay consistent via WeakMap.
 
           document.getElementById('psbtResult').style.display = 'none';
+          hidePsbtQr();  // it showed the earlier PSBT
           document.getElementById('wifSignResult').style.display = '';
           document.getElementById('wifSignedTxHex').textContent = finalTxHex;
           document.getElementById('combinedResult').innerText = '';  // an earlier transaction
@@ -5582,8 +5659,7 @@
           console.log('[PSBT] Mixed mode: WIF inputs left unsigned for HW wallet signing');
         }
         document.getElementById('psbtHex').textContent = Buffer.from(psbt.toBuffer()).toString('hex');
-        document.getElementById('qrDisplay').style.display = 'none';
-        if (window._qrInterval) { clearInterval(window._qrInterval); window._qrInterval = null; }
+        hidePsbtQr();
         document.getElementById('wifSignResult').style.display = 'none';
         forgetSentTransaction();
         // Hidden while every coin had its key; a broadcast drops the keys without
@@ -6130,24 +6206,31 @@
       const qrDiv = document.getElementById('finalTxQrDisplay');
 
       if (qrDiv.style.display !== 'none') {
-        qrDiv.style.display = 'none';
-        if (window._finalQrInterval) { clearInterval(window._finalQrInterval); window._finalQrInterval = null; }
-        btn.textContent = 'Show QR Code';
+        hideFinalTxQr();
         return;
       }
 
       if (!(await mayUseFinalTx(finalTxFormQuestion(), 'Show', 'The QR code was not shown'))) return;
-      const raw = Buffer.from(finalTxHex, 'hex');
-      // BBQr type 'T' = raw transaction (vs 'P' for PSBT, used above).
-      const { parts } = splitQRs(new Uint8Array(raw), 'T', { encoding: 'Z', maxVersion: 20 });
-      const qrMatrices = parts.map(data => QRGenerator.generateQR(data, QRGenerator.EC_L));
-
-      qrDiv.style.display = '';
-      btn.textContent = 'Hide QR Code';
-      if (window._finalQrInterval) { clearInterval(window._finalQrInterval); window._finalQrInterval = null; }
-
       const canvas = document.getElementById('finalTxQrCanvas');
       const info = document.getElementById('finalTxQrPartInfo');
+      // Blank first, as in drawPsbtQr(): a failure leaves no older code
+      hideFinalTxQr();
+      info.textContent = '';
+      qrDiv.style.display = '';
+      btn.textContent = 'Hide QR Code';
+
+      let parts, qrMatrices;
+      try {
+        const raw = Buffer.from(finalTxHex, 'hex');
+        // BBQr type 'T' = raw transaction (vs 'P' for PSBT, used above).
+        ({ parts } = splitQRs(new Uint8Array(raw), 'T', { encoding: 'Z', maxVersion: 20 }));
+        qrMatrices = parts.map(data => QRGenerator.generateQR(data, QRGenerator.EC_L));
+      } catch (e) {
+        const tooLarge = isTooLargeForBBQr(e);
+        info.textContent = `${tooLarge ? 'Too large for BBQr' : 'The QR code could not be made'}. Use Download Transaction.`;
+        if (!tooLarge) throw e;
+        return;
+      }
 
       if (parts.length === 1) {
         renderQrToCanvas(qrMatrices[0], canvas, 350);
