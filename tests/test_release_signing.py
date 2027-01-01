@@ -551,7 +551,7 @@ def texts(base: Path, env: dict, a: Key, b: Key, old: Key, gone: Key):
     version = (ROOT / "VERSION").read_text()
     test("VERSION is one line like 1.6.1", bool(re.fullmatch(r"(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}\n", version, re.A)), repr(version))
     test("VERSION has its release notes", version == "1.6.0\n" or (ROOT / f"release-notes/{version.strip()}.md").is_file())
-    pages = [ROOT / "README.md", ROOT / "CLAUDE.md", *(ROOT / "release-notes").glob("*.md")]
+    pages = [ROOT / "README.md", ROOT / "CLAUDE.md", *(ROOT / "release-notes").glob("*.md"), *(ROOT / "docs").glob("*.md")]
     test("no template braces in what GitHub Pages builds", not [p.name for p in pages if re.search(r"\{\{|\{%", p.read_text(encoding="utf-8"))])
 
 
