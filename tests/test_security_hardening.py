@@ -2229,7 +2229,12 @@ def signing_sections(browser, base):
 
     ready = build("p2tr", "p2wpkh!")
     page.evaluate("() => { window.ONLY = T.copy([0], 'bare'); ONLY.data.inputs[1] = {}; }")
-    refuses("no UTXO data on a WIF input either, without the original: refused", ready, ["ONLY"],
+    calls = combine_uploads("ONLY")
+    test("no UTXO data on a WIF input either, without the original: taken from the page, valid transaction",
+         ready and calls == 1 and valid(), f"{ready} {calls} {why()}")
+    ready = build("p2tr", "p2wpkh!")
+    page.evaluate("() => { window.ONLY = T.copy([0], 'bare'); ONLY.data.inputs[1] = {}; document.querySelectorAll('#utxoContainer [data-utxo]')[1].remove(); }")
+    refuses("the same when the page does not know that coin: refused", ready, ["ONLY"],
             "Input #1 (", "of every input", "Add the unsigned PSBT")
 
     # A script this page cannot verify: refused, as before
@@ -3463,12 +3468,45 @@ def large_sections(browser, base):
     release(COMBINE)
     test("Combine, reset in the wait: button free at once, nothing signed or said", waiting and now == IDLE and button(COMBINE) == IDLE
          and signed() == 0 and tx() is None and not dialogs, f"{waiting} {now} {signed()} {dialogs}")
-    for count, keys in ((3, True), (51, False)):
+    for count, keys in ((3, True), (50, False)):
         to_combine(count, keys)
         start(COMBINE)
         test(f"control: Combine of {count} coins, keys here: {keys}: does not wait", tx() is not None and button(COMBINE) == IDLE and not dialogs,
              f"{dialogs}")
         page.evaluate("() => T.releasePaint()")
+    to_combine(51, False)
+    start(COMBINE)
+    waiting = [button(COMBINE), tx()]
+    release(COMBINE)
+    test("Combine, 51 signatures and no key here: Checking…, then finished", waiting == [["Checking 51 signatures…", True], None]
+         and tx() is not None and signed() == 0 and not dialogs and button(COMBINE) == IDLE, f"{waiting} {dialogs} {button(COMBINE)}")
+    for what in ("removed", "replaced"):
+        to_combine(51, False)
+        start(COMBINE)
+        waiting = button(COMBINE)[1]
+        page.click("#psbtList button")
+        if what == "replaced":
+            page.evaluate("() => { const p = T.created(); COINS.forEach((k, i) => T.sign(p, i, k, i === 7 ? 0x81 : 1)); T.upload(p); }")
+        release(COMBINE)
+        want = "Add a signed file" if what == "removed" else "Input #8 ("
+        test(f"Combine, the file {what} while it says Checking: what is there after the wait counts", waiting and want in text()
+             and len(dialogs) == 1 and tx() is None and button(COMBINE) == IDLE, f"{waiting} {dialogs}")
+    to_combine(51, False)
+    page.evaluate("() => { document.getElementById('feeRate').value = '3'; window._fn.updateOutputPercentages(); }")
+    accept[0] = False
+    start(COMBINE)
+    release(COMBINE)
+    test("Combine, Checking, the question refused: nothing combined, button back", [t for t, _ in dialogs] == ["confirm"]
+         and tx() is None and button(COMBINE) == IDLE, f"{dialogs} {button(COMBINE)}")
+    accept[0] = True
+    to_combine(201, False)
+    start(COMBINE)
+    note = [button(COMBINE)[0], page.text_content("#combineBusy")]
+    page.evaluate("() => window._fn.resetAll()")
+    release(COMBINE)
+    test("Combine, 201 signatures: the line under the button too; a reset in the wait ends it", note == ["Checking 201 signatures…",
+         "The page does not respond while it checks. Leave this tab open."] and tx() is None and not dialogs and button(COMBINE) == IDLE
+         and page.text_content("#combineBusy") == "", f"{note} {dialogs}")
     sweep("T.coins('p2wpkh', 1001)", True)
     start(CREATE)
     waiting = button(CREATE)
