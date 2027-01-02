@@ -56,6 +56,9 @@ unlimited addresses and **only the ticked ones are ever queried**.
   One source label per chain group via the factored `addXpubSourceLabel()` (data-xpub-source stamp +
   fingerprint mirroring across the wallet's labels unchanged). Selected addresses with **no UTXOs
   are listed in the status** ("No coins on: 0/1, 1/0 …"), so a wrong-type pick is visible.
+- **Short screens**: the dialog may be taller than 86vh there (`min(100%, max(86vh, 608px))`; a higher floor makes Import
+  move at 1280x720 when the status appears). When the list step still does not fit, it scrolls, with the list's own scroll
+  inside it, and Cancel / Import stay at its bottom edge; `scroll-padding-bottom` keeps a focused control from ending up under them.
 - **Network validation**: mainnet keys rejected on testnet/regtest and vice versa (same messages
   as before), unsupported prefixes rejected — all before the dialog opens.
 - Test hook exposes `openHdImport`, `hdPickType`, `hdDerive`, `hdFullPath`, `importHdAddresses`,
