@@ -383,7 +383,7 @@ The merge gate job is named exactly **`All checks passed`**. It fails if any req
 gh api -X POST repos/ByteApps/dustpan/actions/workflows/testnet4.yml/dispatches -f ref=main
 ```
 
-**Releases** are made by [`release.yml`](.github/workflows/release.yml) when a merge to `main` changes the file `VERSION`: both workflows above run again on that commit, the offline page is built twice and compared, signed, and put into a draft. Publishing the draft is a decision of the owner.
+**Releases** are made by [`release.yml`](.github/workflows/release.yml) when a merge to `main` changes the file `VERSION`: both workflows above run again on that commit, the offline page is built twice and compared, signed, and put into a draft. Publishing the draft is a decision of the owner: by hand, or by merging its version and checksum in `ci/approved-release`, after which [`release-publish.yml`](.github/workflows/release-publish.yml) checks the draft again and publishes it.
 
 Not automated: interactive tests with a mounted Coldcard disk, and a real Coldcard.
 

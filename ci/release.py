@@ -8,10 +8,14 @@ For .github/workflows/release.yml only:
     gate-again   the same question again, right before signing: now "already released" is a refusal
     draft        check the signed files in dist/, make the draft release, download it again and check that
 
+For .github/workflows/release-publish.yml only:
+    publish      publish the draft that ci/approved-release names, if it holds exactly the approved page
+
 Needs gh. A question that GitHub does not answer is a refusal.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -162,16 +166,24 @@ def verify(version: str) -> tuple[dict, dict[str, bytes]]:
     return release, files
 
 
+def facts(sha: str, page_sha256: str) -> str:
+    return f"Built from commit `{sha}`. SHA-256 of `{PAGE}`: `{page_sha256}`"
+
+
+def verify_section(sha: str, page_sha256: str) -> str:
+    """The end of the release's text. draft() writes it, and publish() wants to find it."""
+    return (f"## Verify before use\n\n{facts(sha, page_sha256)}.\n\nHow to check the signature: "
+            f"https://github.com/{REPO}#verify-a-release\n")
+
+
 def draft() -> None:
     version, sha = this_commit()
     tag, dist = f"v{version}", ROOT / "dist"
     must_be_free(version, sha)  # only this job's token sees drafts
     sign_release_verify(version, sha, dist)
     digest = (dist / f"{PAGE}.sha256").read_text(encoding="utf-8").split()[0]
-    facts = f"Built from commit `{sha}`. SHA-256 of `{PAGE}`: `{digest}`"
     with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8") as body:
-        body.write(f"{notes(version)}\n\n## Verify before use\n\n{facts}.\n\nHow to check the signature: "
-                   f"https://github.com/{REPO}#verify-a-release\n")
+        body.write(f"{notes(version)}\n\n{verify_section(sha, digest)}")
         body.flush()
         gh("release", "create", tag, "--repo", REPO, "--draft", "--target", sha, "--title", f"Dustpan {tag}",
            "--notes-file", body.name, *(str(dist / f) for f in FILES))
@@ -183,8 +195,56 @@ def draft() -> None:
     if not release["draft"] or release["target_commitish"] != sha or any(files[f] != (dist / f).read_bytes() for f in FILES):
         die(f"What GitHub has for {tag} is not what this run made")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
-        out.write(f"## Draft of {tag}\n\n{facts}.\n\n{release['html_url']}\n\nNot published yet. "
+        out.write(f"## Draft of {tag}\n\n{facts(sha, digest)}.\n\n{release['html_url']}\n\nNot published yet. "
                   f"Check it with `python3 ci/release.py verify {version}`.\n")
+
+
+def publish() -> None:
+    version, run_sha = this_commit()
+    tag, path = f"v{version}", ROOT / "ci" / "approved-release"
+    line = path.read_bytes().decode(errors="replace") if path.is_file() else ""
+    approved = re.fullmatch(r"([0-9.]+) ([0-9a-f]{64})\n?", line, re.A)
+    if not approved:
+        die(f"ci/approved-release must be one line: <version> <SHA-256 of {PAGE}>")
+    if approved[1] != version:
+        die(f"ci/approved-release names {approved[1]}, but VERSION is {version}")
+    release, files = verify(version)
+    if hashlib.sha256(files[PAGE]).hexdigest() != approved[2]:
+        die(f"The {PAGE} of {tag} is not the approved one")
+    if not release["draft"]:
+        print(f"::notice::{tag} is already published; nothing was changed")
+        return
+    if release["target_commitish"] == run_sha:
+        die(f"{tag} was built from the commit that approves it, so nobody saw the draft before")
+    if release["prerelease"]:
+        die(f"{tag} is marked as a pre-release")
+    text = (release["body"] or "").replace("\r\n", "\n")
+    if verify_section(release["target_commitish"], approved[2]).strip() not in text:
+        die(f'The text of {tag} lacks the section "Verify before use" with this commit and SHA-256')
+    must_be_newest(version)
+    # Last, because an old run can be started again after the approval was taken back.
+    if gh("api", "-H", "Accept: application/vnd.github.raw+json",
+          f"repos/{REPO}/contents/ci/approved-release?ref=main") != line.encode():
+        die("ci/approved-release on main is not the one of this run")
+    state = f"GitHub did not confirm the publishing of {tag}, so it may be PUBLISHED or not"
+    try:
+        answer = json.loads(gh("api", "-X", "PATCH", f"repos/{REPO}/releases/{release['id']}",
+                               "-F", "draft=false", "-f", "make_latest=true"))
+        if answer["draft"] is not False:
+            die("its answer does not say that the release is published")
+        state = f"{tag} WAS PUBLISHED, but the check afterwards failed"
+        for _ in range(10):  # GitHub's lists can be a moment behind
+            if find_tag(tag) and any(not r["draft"] for r in find_releases(tag)):
+                break
+            time.sleep(3)
+        # The signature names the commit: with the same files, the tag is at the commit that the draft named.
+        after, files_after = verify(version)
+        if after["draft"] or files_after != files:
+            die("it is still a draft, or its files are not those that were checked before")
+    except (Exception, SystemExit) as e:
+        die(f"{state}. Look at it now, and run: python3 ci/release.py verify {version}. "
+            f"The reason: {str(e).removeprefix('::error::')}")
+    print(f"::notice::Published: {after['html_url']}")
 
 
 if __name__ == "__main__":
@@ -194,6 +254,8 @@ if __name__ == "__main__":
         gate_again()
     elif sys.argv[1:] == ["draft"]:
         draft()
+    elif sys.argv[1:] == ["publish"]:
+        publish()
     elif len(sys.argv) == 3 and sys.argv[1] == "verify":
         verify(checked_version(sys.argv[2].removeprefix("v")))
     else:

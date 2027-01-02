@@ -86,6 +86,7 @@ Read `docs/releases.md` first. Only when the owner asked for one; publishing nee
   to it only with the owner's yes to that very change.
 - **Never** edit environments, secrets or rulesets, and never print or copy the signing secret.
 - **Merging a change of `VERSION` to `main` makes GitHub sign and draft a release**: never change it otherwise.
+- **Merging a change of `ci/approved-release` publishes that draft**: only after the owner's yes to that very version.
 - A version that was ever signed is never used again.
 
 ## Running Tests
