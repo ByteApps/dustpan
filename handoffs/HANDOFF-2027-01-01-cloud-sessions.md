@@ -11,8 +11,8 @@ what is not proven yet.
 
 | | |
 |---|---|
-| `main` | `dd0577b` (#45) before this update; CI was green on the pull request. The live `index.html` and `app.js` were compared with `051bcb5` (#43); nothing after it changes them |
-| Latest release | v1.6.0. #40, #42, #43 and #45 came after it and need no release of their own |
+| `main` | `1c23360` (#50) before this update; CI was green on the pull request. The live `index.html`, `app.js` and `donate.html` are the same as on `main` |
+| Latest release | v1.6.0. What came after it is live, but not in the offline file. #50 changes names there too; whether that deserves a release is the owner's decision |
 | `testnet4.yml` on `main` | last run 2027-01-01 00:24 UTC, before #40: green |
 
 ## Shipped lately
@@ -29,6 +29,9 @@ what is not proven yet.
 | #42 | Releases are built, tested, signed and drafted on GitHub after a merge that changes `VERSION` |
 | #43 | The space around Undo is even in any font (CSS only). Tests wait for the network detection and for the preview; `security-clicks` runs alone |
 | #45 | The dialog test no longer depends on a fast machine |
+| #47, #48 | `CLAUDE.md` is short, the details are in `docs/`; the release test checks `docs/` for template braces |
+| #49 | The check "Claude review": a fresh Claude reads every pull request. See "Review gate" in `docs/releases.md` |
+| #50 | Plain names: "Create transaction to sign", "Send now", "Send everything" or "Send the rest". Larger targets on phones |
 
 Older versions: the offline files of v1.1.0 and v1.2.0 can lose money (dropped outputs); v1.3.0 pays less than the chosen
 fee rate on legacy coins.
@@ -41,6 +44,8 @@ fee rate on legacy coins.
 - Every fix is tested with the suites it affects before it goes into a pull request.
 - **Sessions may push, open, review and merge pull requests** for work the owner asked for, after the review and green checks.
   Release code and everything under `.github/workflows/` need the owner's yes to that very change; so does publishing.
+- **The page should be less intimidating.** Names came first (#50). Proposed, not approved: a summary before sending that also names the tip's
+  recipient, a clear panel after sending, a better message about the fingerprint, and an "Advanced" section.
 - **GitHub signs releases**, only on `main`, with a key of its own. Not on the owner's computer, and no key in a Claude environment.
 
 ## What was learned
@@ -65,7 +70,8 @@ fee rate on legacy coins.
    Next step: when it fails again, read `clicks` in its output.
 3. **The release workflow has never signed on GitHub.** Its first run stopped as intended, because v1.6.0 exists. With the next
    version watch first whether the testnet4 wallet reaches the called `testnet4.yml`; if not, it fails before signing.
-4. **Keys expire:** the release key on 2028-01-01, the owner's key of the releases up to v1.6.0 on 2027-09-29.
+4. **"Claude review" is not a required check yet.** The owner adds it to "Protect main" after one green and one red real run. The red one was #51.
+5. **Keys expire:** the release key on 2028-01-01, the owner's key of the releases up to v1.6.0 on 2027-09-29.
 
 ## Setup
 

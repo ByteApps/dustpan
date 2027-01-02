@@ -57,13 +57,19 @@ The findings are in the log and the summary of the run; it posts no comments. It
 - **The token** is the secret `CLAUDE_CODE_OAUTH_TOKEN` of the environment `review`, which only `main` can use, so that a workflow in a pull request
   cannot ask for it. Only the owner makes and replaces it, with `claude setup-token`.
 
-**Not yet measured on GitHub**, replace this list by what the first runs show:
+- **GitHub blocks `pull_request_target` on public repositories** unless a policy allows it (Settings, Actions, Policies). Without one the run ends as
+  `startup_failure`, with no job and no log, and cannot be run again. The owner made a policy for `.github/workflows/review.yml` only. A policy
+  for all workflows could stop CI and releases.
 
-1. whether the environment's rule "only `main`" lets a `pull_request_target` run in, and keeps a pull request's own workflow out;
-2. whether the check attaches to the head commit of the pull request, and can be required;
-3. which author and sender ids the pull requests and pushes of cloud sessions have;
-4. whether the npm address and the layout of the package work on GitHub's runner (`ci.yml` tries it on every pull request);
-5. whether a real answer has the result fields that `ci/review.py` checks. They were seen with the real program and a fake API only;
-6. whether the runner refuses to let another process of the same user read the memory of `Runner.Worker`.
+**Measured on GitHub** (2027-01-01, #50 and #51): without the policy the run does not start. With it, a draft was red within seconds and never reached
+Claude. Ready for review, a planted `alert()` was found as a must-fix, with the right rule, in 17 seconds. The check is attached to the head
+commit. Pull requests and later pushes of a cloud session carry the owner's account (#50, #52). The download works on the runner, and the real answer has the expected fields.
+
+**Not yet measured**, replace this list by what later runs show:
+
+1. whether the environment `review` keeps out a workflow that a pull request brings along. GitHub lists the run's deployment under the pull
+   request's branch, so look at the environment's rule itself: only `main`;
+2. whether the check can be made required;
+3. whether the runner refuses to let another process of the same user read the memory of `Runner.Worker`.
 
 The check becomes required only after one green and one red run with the real token.
