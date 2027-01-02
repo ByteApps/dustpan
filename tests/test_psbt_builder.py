@@ -6324,6 +6324,472 @@ def run_tests(page, base_url):
     offline_page.close()
 
     # ========================================================
+    section("47b. Offline build: legacy coins, with a file from the online page")
+    # ========================================================
+    # The offline file refuses a P2PKH coin and says how to go on. Follow that text to the
+    # letter: the online page makes an unsigned file from the address alone, and the built
+    # file:// page signs it in step 2.
+    MAKE_COINS = """(specs) => { const B = window._Buffer, btc = window._bitcoin, net = btc.networks.bitcoin;
+      return specs.map(([kind, compressed, value], n) => {
+        const kp = window._ECPair.makeRandom({ network: net, compressed }), pubkey = B.from(kp.publicKey);
+        const wpkh = () => btc.payments.p2wpkh({ pubkey, network: net });
+        const pay = kind === 'p2pkh' ? btc.payments.p2pkh({ pubkey, network: net }) : kind === 'p2wpkh' ? wpkh()
+          : kind === 'p2tr' ? btc.payments.p2tr({ internalPubkey: pubkey.subarray(1), network: net })
+          : btc.payments.p2sh({ redeem: wpkh(), network: net });
+        const prev = new btc.Transaction(); prev.version = 2;
+        prev.addInput(B.from(crypto.getRandomValues(new Uint8Array(32))), n);
+        prev.addOutput(B.from('0014' + '22'.repeat(20), 'hex'), 55555n);  // the coin is output 1
+        prev.addOutput(pay.output, BigInt(value));
+        return { kind, wif: kp.toWIF(), pubkey: pubkey.toString('hex'), address: pay.address, spk: B.from(pay.output).toString('hex'),
+                 txid: prev.getId(), vout: 1, value, prev: prev.toHex() }; }); }"""
+    VERIFY = """([txHex, coins]) => { const B = window._Buffer, btc = window._bitcoin, tx = btc.Transaction.fromHex(txHex);
+      return { outs: tx.outs.map(o => [btc.address.fromOutputScript(o.script, btc.networks.bitcoin), Number(o.value)]), vsize: tx.virtualSize(),
+        ins: tx.ins.map((txIn, i) => {
+          const id = B.from(txIn.hash).reverse().toString('hex'), coin = coins.find(c => c.txid === id && c.vout === txIn.index);
+          if (!coin) return { valid: false };
+          const key = B.from(coin.pubkey, 'hex'), spk = B.from(coin.spk, 'hex'), witness = txIn.witness.map(w => B.from(w));
+          if (coin.kind === 'p2tr') {
+            const all = tx.ins.map(t => coins.find(c => c.txid === B.from(t.hash).reverse().toString('hex')));
+            const hash = tx.hashForWitnessV1(i, all.map(c => B.from(c.spk, 'hex')), all.map(c => BigInt(c.value)), 0);
+            return { valid: witness.length === 1 && witness[0].length === 64 && txIn.script.length === 0 && window._ecc.verifySchnorr(hash, spk.subarray(2), witness[0]) };
+          }
+          // <DER signature + sighash byte> <public key>, in the scriptSig or the witness
+          const script = B.from(txIn.script), legacy = coin.kind === 'p2pkh';
+          const sig = legacy ? script.subarray(1, 1 + script[0]) : witness[0], pubkey = legacy ? script.subarray(2 + sig.length) : witness[1];
+          const code = btc.payments.p2pkh({ pubkey: key, network: btc.networks.bitcoin }).output;
+          const redeem = legacy ? null : B.from(btc.payments.p2wpkh({ pubkey: key, network: btc.networks.bitcoin }).output);
+          const scriptOk = legacy || script.toString('hex') === (coin.kind === 'p2wpkh' ? '' : '16' + redeem.toString('hex'));
+          const number = at => B.from(sig.subarray(at + 1, at + 1 + sig[at])), right = b => B.concat([B.alloc(32), b]).subarray(-32);
+          const r = number(3), signature = B.concat([right(r), right(number(5 + r.length))]), hashType = sig[sig.length - 1];
+          const hash = legacy ? tx.hashForSignature(i, spk, hashType) : tx.hashForWitnessV0(i, code, BigInt(coin.value), hashType);
+          return { type: hashType, sig: sig.length, key: pubkey.length, valid: scriptOk && B.from(pubkey).equals(key) &&
+            window._ECPair.fromPublicKey(pubkey).verify(hash, signature) }; }) }; }"""
+
+    bridge = page.context.browser.new_context()
+    bridge_coins, bridge_said, bridge_yes = {}, [], [True]
+
+    def bridge_answer(d):
+        bridge_said.append((d.type, d.message))
+        d.accept() if bridge_yes[0] else d.dismiss()
+
+    def bridge_route(route, req):
+        cors, by_address = {"Access-Control-Allow-Origin": "*"}, {c["address"]: c for c in bridge_coins.values()}
+        part = req.url.rstrip("/").split("/")
+        if "mempool.space" not in req.url:
+            return route.continue_() if req.url.startswith(base_url.rsplit("/", 1)[0]) else route.abort()
+        if req.url.endswith("/utxo") and part[-2] in by_address:
+            c = by_address[part[-2]]
+            return route.fulfill(status=200, content_type="application/json", headers=cors, body=json.dumps(
+                [{"txid": c["txid"], "vout": c["vout"], "value": c["value"], "status": {"confirmed": True}}]))
+        if req.url.endswith("/hex") and part[-2] in bridge_coins:
+            return route.fulfill(status=200, content_type="text/plain", headers=cors, body=bridge_coins[part[-2]]["prev"])
+        if req.url.endswith("/blocks/tip/height"):
+            return route.fulfill(status=200, content_type="text/plain", headers=cors, body="900000")
+        return route.fulfill(status=404, headers=cors, body="not found")
+
+    online = bridge.new_page()
+    online.add_init_script("window.__TEST_MODE__ = true;")
+    online.route("**/*", bridge_route)
+    on_dialog(online, bridge_answer)
+    online.goto(base_url)
+    online.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=20000)
+    online.select_option("#network", "mainnet")
+
+    tails_requests, tails_log = [], []
+    tails = bridge.new_page()
+    tails.add_init_script("window.__TEST_MODE__ = true;")
+    tails.on("request", lambda req: tails_requests.append(req.url))
+    tails.on("console", lambda m: tails_log.append(m.text))
+    on_dialog(tails, bridge_answer)
+    tails.goto(offline_url)
+    tails.wait_for_function("() => window._fn && window._fn.networkDetected", timeout=15000)
+    tails.evaluate("""() => { window.signCalls = 0; const real = window._bitcoin.Psbt.prototype.signInput;
+      window._bitcoin.Psbt.prototype.signInput = function (...a) { window.signCalls++; return real.apply(this, a); }; }""")
+
+    def new_coins(*specs):
+        made = tails.evaluate(MAKE_COINS, [list(s) for s in specs])
+        bridge_coins.update({c["txid"]: c for c in made})
+        return made
+
+    def say():
+        return "\n".join(m for _, m in bridge_said)
+
+    def find_coins(coins):
+        online.evaluate("() => window._fn.resetAll()")
+        if online.is_checked("#softwareSignerOverride"):  # test mode ticks it, a visitor's page does not
+            online.click("#softwareSignerOverride")
+        for c in coins:
+            online.fill("#fetchAddress", c["address"])
+            online.click("#fetchUtxosBtn")
+            online.wait_for_function("() => document.getElementById('fetchStatus').textContent === 'Added 1 coin.'", timeout=10000)
+        online.fill("#outputContainer .output-address", MAINNET_P2WPKH)
+        online.click('.tip-preset[data-pct="0"]')
+        online.fill("#feeRate", "2")
+
+    def saved_file():
+        with online.expect_download() as got:
+            online.click("#downloadPsbt")
+        with open(got.value.path(), "rb") as f:
+            return f.read()
+
+    def online_file(coins):
+        """What the refusal tells: every coin by its address, the box, the button, the file."""
+        find_coins(coins)
+        online.click("#softwareSignerOverride")
+        online.click("#createPsbt")
+        return saved_file()
+
+    def type_coin(coin, wif=None, value=None):
+        tails.click("#addInputButton")
+        row = tails.locator("#utxoContainer [data-utxo]").last
+        for field, text in enumerate((coin["txid"], coin["vout"], value or coin["value"], coin["spk"])):
+            row.locator("input").nth(field).fill(str(text))
+        if wif != "":
+            row.locator(".wif-toggle").click()
+            row.locator(".wif-key").fill(wif or coin["wif"])
+
+    def retype_key(wif):
+        row = tails.locator("#utxoContainer [data-utxo]").first
+        if not row.locator(".wif-key").is_visible():
+            row.locator(".wif-toggle").click()
+        row.locator(".wif-clear").click()
+        if not row.locator(".wif-key").is_visible():
+            row.locator(".wif-toggle").click()
+        row.locator(".wif-key").fill(wif)
+
+    def offline_form(coins, **typed):
+        """Cleared with a click on step 1, as the page says, then typed by hand."""
+        bridge_yes[0] = True
+        tails.click(".step-indicator .step >> nth=0")
+        bridge_said.clear()
+        for c in coins:
+            type_coin(c, **typed)
+        tails.fill("#outputContainer .output-address", MAINNET_P2WPKH)
+        tails.click('.tip-preset[data-pct="0"]')
+        tails.click(".locktime-preset[data-mode=none]")
+        if tails.is_checked("#softwareSignerOverride"):
+            tails.click("#softwareSignerOverride")
+        tails.fill("#feeRate", "2")
+        tails.evaluate("() => { window.signCalls = 0; }")
+
+    def step2():
+        tails.click(".step-indicator .step >> nth=1")
+        return send_card()
+
+    def send_card():
+        return [tails.is_visible("#combineSection"), tails.is_visible("#broadcastSection")]
+
+    def add_file(data, name="sweep.psbt"):
+        tails.set_input_files("#psbtFiles", {"name": name, "mimeType": "application/octet-stream", "buffer": data})
+        tails.wait_for_selector("#psbtList .psbt-list-item")
+
+    def nothing_final():
+        return tails.evaluate("() => [window._fn.finalTxHex, window._fn.finalPsbt, document.getElementById('combinedResult').textContent]") == [None, None, ""]
+
+    def final():
+        return tails.evaluate("() => window._fn.finalTxHex")
+
+    def calls():
+        return tails.evaluate("() => window.signCalls")
+
+    BOX = "Inputs with no private key and no key origin will be signed by a software wallet"
+    test("the box that the refusal names is there, with these words",
+         " ".join(online.text_content("#softwareSignerOverrideLabel").split()).startswith(BOX))
+    WITHOUT = "cannot be signed without {}, which this offline build cannot look up: {}.\n\nNothing was created."
+    ENTER = "Enter the destination address and the fee rate there."
+    ROUTE = ("\n\n1. On the online page, add {} by its address. Never enter a private key there. Remove any coin there that is not entered here. " + ENTER + "{}"
+             "\n2. Tick \"" + BOX + "\u2026\", click \"Create transaction to sign\" and download the file."
+             "\n3. Back on this offline page, open step 2 (Send), add the file and click \"Sign and review\".")
+    LOCK_OFFLINE = ("Lock time: it can be sent once block {} is mined. That should be about the current block; a much higher number means a long wait.\n\n")
+    LARGER = " Choose a fee rate about a quarter higher, because a key starting with 5 makes the transaction larger."
+    one_said = ("1 legacy coin (its address starts with 1) " + WITHOUT.format("its previous transaction", "Input #1")
+                + ROUTE.format("this coin", ""))
+
+    sizes = {}
+    for name, compressed in (("compressed", True), ("uncompressed", False)):
+        coins = new_coins(("p2pkh", compressed, 100000), ("p2pkh", compressed, 70000))
+        find_coins(coins)
+        bridge_said.clear()
+        online.click("#createPsbt")
+        test(f"{name}: the online page refuses the address without the box", len(bridge_said) == 1 and "no private key and no complete key origin" in say()
+             and not online.is_visible("#psbtResult"), f"{bridge_said}")
+        bridge_said.clear()
+        online.click("#softwareSignerOverride")
+        online.click("#createPsbt")
+        unsigned = saved_file()
+        estimate = online.evaluate("() => window._fn.estimateVsize()")
+        fields = online.evaluate("""hex => { const p = window._bitcoin.Psbt.fromHex(hex); return [p.data.inputs.map(i => Object.keys(i)), Number(p.txOutputs[0].value)]; }""",
+                                 unsigned.hex())
+        test(f"{name}: with the box ticked it makes the file, with both previous transactions and nothing signed, and asks nothing",
+             fields[0] == [["nonWitnessUtxo"]] * 2 and not bridge_said, f"{fields} {bridge_said}")
+
+        offline_form(coins)
+        before = step2()
+        empty = [tails.text_content(s) for s in ("#combineIntro", "#psbtListHeading", "#combinePsbt")]
+        test(f"{name}: step 2 takes a file and offers no transaction to send", before == [True, False] and empty == [
+             "Only if step 1 sent you to the online page: add the file (PSBT) it made, or scan its QR code. The private keys you entered in step 1 sign it here. "
+             "Otherwise go back to step 1 and click \"Sign and review\".",
+             "Files added (PSBT):", "Sign and review"], f"{before} {empty}")
+        tails.click("#combinePsbt")
+        test(f"{name}: without a file it says what to add", say() == "Add the file (PSBT) from the online page first, or go back to step 1.", say())
+        tails.click("#backToCreate")
+        bridge_said.clear()
+        tails.click("#createPsbt")
+        want = "2 legacy coins (addresses starting with 1) " + WITHOUT.format("their previous transactions", "Input #1, Input #2") + ROUTE.format("every coin", "" if compressed else LARGER)
+        test(f"{name}: Create refuses and says what to do", bridge_said == [("alert", want)] and calls() == 0 and final() is None, say())
+
+        # Answering no signs nothing
+        test(f"{name}: after the refusal step 2 takes the file", step2() == [True, False])
+        add_file(unsigned)
+        bridge_said.clear()
+        bridge_yes[0] = False
+        tails.click("#combinePsbt")
+        total, fee = 170000, 170000 - fields[1]
+        test(f"{name}: asked before any key signs, with totals, fee and destination; a no signs nothing", bridge_said[0][0] == "confirm"
+             and f"Total in: {total:,} sats\nTotal out: {fields[1]:,} sats\nFee: {fee:,} sats\n\n{LOCK_OFFLINE.format('900,000')}It will actually send 1 output" in bridge_said[0][1] and MAINNET_P2WPKH in bridge_said[0][1]
+             and f"{fields[1]:,} sats" in bridge_said[0][1] and calls() == 0 and final() is None and send_card() == [True, False], f"{bridge_said} {calls()}")
+        bridge_said.clear()
+        bridge_yes[0] = True
+        tails.evaluate("""() => { const b = document.getElementById('broadcastTx'), s = document.getElementById('broadcastSection'); window.held = {};
+          new MutationObserver(() => { if (s.style.display !== 'none') held.shown ??= [performance.now(), b.disabled]; }).observe(s, { attributes: true });
+          new MutationObserver(() => { if (!b.disabled && held.shown) held.free ??= performance.now(); }).observe(b, { attributes: true }); }""")
+        tails.click("#combinePsbt")
+        tails.wait_for_function("() => held.free", timeout=5000)
+        held = tails.evaluate("() => [held.shown[1], held.free - held.shown[0]]")
+        test(f"{name}: the hand-off button waits 700 ms after the transaction is shown", held[0] is True and held[1] > 650, f"{held}")
+        got = tails.evaluate(VERIFY, [final(), coins])
+        test(f"{name}: signed after one question: both signatures are valid, by the coins' own keys, sighash ALL, and it pays what was asked",
+             [t for t, _ in bridge_said] == ["confirm"] and calls() == 2 and got["outs"] == [[MAINNET_P2WPKH, fields[1]]]
+             and len(got["ins"]) == 2 and all(i["valid"] and i["type"] == 1 and i["key"] == (33 if compressed else 65) for i in got["ins"]), f"{got} {bridge_said}")
+        test(f"{name}: the transaction is on the screen, to review, save and show as a QR code", send_card() == [True, True]
+             and all(tails.is_visible(s) for s in ("#finalTxPreview", "#downloadFinalPsbt", "#showFinalTxQr", "#broadcastTx", "#combinedDone"))
+             and tails.text_content("#combinedDone") == "Signed. Review below, then send.")
+        # DER signatures vary by a byte or two, so they are left out
+        sizes[name] = (got["vsize"] - sum(i["sig"] for i in got["ins"]), estimate, got["vsize"])
+
+        # Back to step 1, an edit that redraws the steps, and forward again
+        signed = final()
+        tails.click("#backToCreate")
+        tails.fill("#feeRate", "3")
+        again = step2()
+        tails.click("#backToCreate")
+        retype_key(coins[0]["wif"])
+        redrawn = step2()
+        test(f"{name}: the transaction stays when step 1 is visited and edited", again == redrawn == [True, True] and final() == signed
+             and tails.is_visible("#finalTxPreview"), f"{again} {redrawn}")
+        seen = tails.content() + "".join(tails_log) + say()
+        test(f"{name}: no key in the page, the console or a message", not any(c["wif"] in seen for c in coins))
+        bridge_yes[0] = True
+        tails.click(".step-indicator .step >> nth=0")
+        cleared = step2()
+        test(f"{name}: clearing the page takes everything away, and the words are the general ones again", final() is None and cleared == [True, False]
+             and tails.text_content("#combinePsbt") == "Combine signatures and review" and tails.text_content("#psbtListHeading") == "Signed files added (PSBT):"
+             and tails.text_content("#combineIntro").startswith("Add the signed file (PSBT) from each wallet"), f"{cleared}")
+    test("an uncompressed key makes each input exactly 32 vB larger, which the online page cannot know", sizes["uncompressed"][0] - sizes["compressed"][0] == 64
+         and sizes["uncompressed"][1] == sizes["compressed"][1] and sizes["compressed"][2] <= sizes["compressed"][1] < sizes["uncompressed"][2], f"{sizes}")
+
+    # Each of these is refused and nothing is signed
+    coin = new_coins(("p2pkh", True, 100000))[0]
+    other = new_coins(("p2pkh", True, 100000))[0]
+    unsigned = online_file([coin])
+    strangers = new_coins(*[("p2pkh", True, 100000)] * 5)
+
+    def edit_psbt(js, lock=900000, sequence=0xfffffffd, pays=99000):
+        """A file as the online page makes it, then changed: p the PSBT, c the coin, s coins of others."""
+        return bytes.fromhex(online.evaluate("""([c, s, lock, sequence, pays, to, js]) => { const B = window._Buffer, btc = window._bitcoin;
+          let p = new btc.Psbt({ network: btc.networks.bitcoin }); p.setLocktime(lock);
+          const add = k => p.addInput({ hash: k.txid, index: k.vout, sequence, nonWitnessUtxo: B.from(k.prev, 'hex') });
+          add(c); p.addOutput({ address: to, value: BigInt(pays) });
+          p = btc.Psbt.fromHex(p.toHex(), { network: btc.networks.bitcoin });  // a field can be deleted only from a file that was read
+          ({ bare: () => { delete p.data.inputs[0].nonWitnessUtxo; },
+             claim: () => { delete p.data.inputs[0].nonWitnessUtxo; p.data.inputs[0].witnessUtxo = { script: B.from(c.spk, 'hex'), value: 100000n }; },
+             none: () => p.updateInput(0, { sighashType: 2 }), one: () => add(s[0]), many: () => s.forEach(add),
+             signed: () => { add(s[0]); p.addOutput({ address: s[1].address, value: 88000n });
+               p.signInput(1, window._ECPair.fromWIF(s[0].wif, btc.networks.bitcoin)); },
+             same: () => {} })[js]();
+          return p.toHex(); }""", [coin, strangers, lock, sequence, pays, MAINNET_P2WPKH, js]))
+    at = [f"{c['txid']}:{c['vout']}" for c in strangers]
+    for name, typed, data, says, asked in (
+            ("a typed amount that contradicts the previous transaction", {"value": 90000}, unsigned, "but 100,000 sats according to the previous transaction", 0),
+            ("a file without the previous transaction", {}, edit_psbt("bare"), "Could not sign", 1),
+            ("a file that has only a witnessUtxo for it", {}, edit_psbt("claim"), "Could not sign", 1),
+            ("the key of another coin", {"wif": other["wif"]}, unsigned, "Could not sign", 1),
+            ("a file that declares SIGHASH_NONE", {}, edit_psbt("none"), "NONE", 0),
+            ("a file with a coin nobody has a key for", {}, edit_psbt("one"), "The file spends 1 coin that is not in step 1:\n" + at[0]
+             + "\n\nNothing was signed. Add it with its private key, or make the file again without it.", 0),
+            ("a file with five of them", {}, edit_psbt("many"), "The file spends 5 coins that are not in step 1:\n" + "\n".join(at[:3])
+             + "\nand 2 more\n\nNothing was signed. Add them with their private keys, or make the file again without them.", 0)):
+        offline_form([coin], **typed)
+        step2()
+        add_file(data)
+        tails.click("#combinePsbt")
+        kinds = [t for t, _ in bridge_said]
+        test(f"{name}: refused, nothing signed", kinds == ["confirm"] * asked + ["alert"] and says in bridge_said[-1][1] and nothing_final()
+             and (asked or calls() == 0) and send_card() == [True, False], f"{bridge_said} {calls()}")
+
+    def question(data, pg=None):
+        """What Combine asks about this file; the answer is no."""
+        pg = pg or tails
+        if pg is tails:
+            offline_form([coin])
+            step2()
+        bridge_said.clear()
+        bridge_yes[0] = False
+        pg.set_input_files("#psbtFiles", {"name": "sweep.psbt", "mimeType": "application/octet-stream", "buffer": data})
+        pg.wait_for_selector("#psbtList .psbt-list-item")
+        pg.click("#combinePsbt")
+        bridge_yes[0] = True
+        pg.click("#psbtList .remove")
+        return bridge_said[0][1] if bridge_said and bridge_said[0][0] == "confirm" else ""
+    asked = question(edit_psbt("signed"))
+    test("a coin of somebody else, signed, and an output more: the question lists both outputs, and a no signs nothing", "It will actually send 2 outputs, 187,000 sats in all" in asked
+         and MAINNET_P2WPKH in asked and strangers[1]["address"] in asked and "88,000 sats" in asked and calls() == 0 and nothing_final(), asked)
+    HIGH = "Fee: 26,000 sats\n\nThe miner fee would be 26,000 sats (26.00% of the inputs), which is unusually high.\n\n"
+    LOCK = "Lock time: it cannot be sent before block {}.\n\n"
+    ends = lambda q: q[q.index("Fee: "):q.index("It will actually")] if "Fee: " in q else q
+    got = [ends(question(edit_psbt("same", **k))) for k in ({"pays": 74000, "lock": 950000}, {"pays": 75000, "lock": 950000}, {"pays": 75000, "lock": 0},
+           {"pays": 75000, "lock": 950000, "sequence": 0xffffffff}, {"pays": 75000, "lock": 1600000000})]
+    test("offline, the question names a fee above 25% and any block height, unless the lock time has no effect or is a past date",
+         got == [HIGH + LOCK_OFFLINE.format("950,000"), "Fee: 25,000 sats\n\n" + LOCK_OFFLINE.format("950,000")] + ["Fee: 25,000 sats\n\n"] * 3 and calls() == 0, f"{got}")
+    date = question(edit_psbt("same", lock=4000000000))
+    test("a future date is named too", "Lock time: it cannot be sent before " in date and "block" not in date[date.index("Lock time"):].split("\n")[0] and "2096" in date, date)
+    online.evaluate("() => window._fn.resetAll()")
+    online.click(".step-indicator .step >> nth=1")
+    got = [ends(question(edit_psbt("same", **k), online)) for k in ({"lock": 900000}, {"lock": 950000}, {"pays": 74000, "lock": 900000})]
+    test("online, the height is known: only a later block and the high fee are named", got == ["Fee: 1,000 sats\n\n", "Fee: 1,000 sats\n\n" + LOCK.format("950,000"), HIGH], f"{got}")
+
+    # The file as QR codes, through the page's scan handler
+    offline_form([coin])
+    step2()
+    for part in bbqr_parts(unsigned, "P", 3):
+        tails.evaluate("part => window._fn.handleScannedQR(part, [])", part)
+    tails.wait_for_selector("#psbtList .psbt-list-item")
+    tails.click("#combinePsbt")
+    got = tails.evaluate(VERIFY, [final(), [coin]]) if final() else {}
+    test("the unsigned file scanned as QR codes: signed", got and got["ins"][0].get("valid"), f"{got} {bridge_said}")
+
+    offline_form([coin, other])
+    step2()
+    add_file(unsigned)
+    tails.click("#combinePsbt")
+    test("a coin typed here that the file lacks: said without calling the file signed", "1 WIF input in step 1 is not in the file, so it cannot be signed" in say()
+         and "Add the file that contains this input" in say() and final() is None, say())
+
+    # One coin: the whole text, then a sweep with every kind of coin
+    offline_form([coin])
+    tails.click("#createPsbt")
+    test("one coin: the text fits the number", bridge_said == [("alert", one_said)], say())
+    mix = new_coins(("p2pkh", True, 50000), ("p2wpkh", True, 60000), ("p2sh-p2wpkh", True, 70000), ("p2tr", True, 80000))
+    unsigned = online_file(mix)
+    offline_form(mix)
+    tails.click("#createPsbt")
+    step2()
+    add_file(unsigned)
+    tails.click("#combinePsbt")
+    got = tails.evaluate(VERIFY, [final(), mix]) if final() else {}
+    test("every kind of coin by its address, all keys here: signed together, every signature valid", got and len(got["ins"]) == 4 and all(i["valid"] for i in got["ins"])
+         and "add every coin by its address" in bridge_said[0][1], f"{got} {bridge_said}")
+
+    # A one-click sweep stands alone on step 2
+    native = new_coins(("p2wpkh", True, 100000))[0]
+    offline_form([native])
+    tails.click("#createPsbt")
+    tails.wait_for_selector("#cardBroadcast", state="visible")
+    first = final()
+    test("control: one click still signs native SegWit, and shows only the transaction", first and send_card() == [False, True] and not bridge_said, f"{bridge_said}")
+    tails.click("#backToCreate")
+    row = tails.locator("#utxoContainer [data-utxo]").first
+    for field, value in enumerate((coin["txid"], coin["vout"], coin["value"], coin["spk"])):
+        row.locator("input").nth(field).fill(str(value))
+    retype_key(coin["wif"])
+    tails.click("#createPsbt")
+    clear = one_said.replace("page, open step 2", "page, click step 1 (Build) to clear the page, and enter the coins and keys again. Then open step 2")
+    test("a legacy coin after it: the text says to clear the page first", bridge_said == [("alert", clear)], say())
+    test("step 2 then shows the earlier transaction alone, with no place for a file above it", step2() == [False, True] and final() == first)
+    file = online_file([coin])
+    offline_form([coin])  # clears the page with a click on step 1
+    shown = step2()
+    add_file(file)
+    tails.click("#combinePsbt")
+    got = tails.evaluate(VERIFY, [final(), [coin]]) if final() else {}
+    test("cleared and entered again as the text says: the file is signed", shown == [True, False] and got and got["ins"][0].get("valid"), f"{shown} {got} {bridge_said}")
+    # Back to step 1 and only the rows change
+    offline_form([native])
+    tails.click("#createPsbt")
+    tails.click("#backToCreate")
+    retype_key(native["wif"])
+    test("a one-click transaction, then a row changed: it still stands alone", step2() == [False, True] and final() is not None)
+    # A Create that fails takes the earlier transaction away, so a file can be added again
+    tails.click("#backToCreate")
+    retype_key(other["wif"])
+    bridge_said.clear()
+    tails.click("#createPsbt")
+    test("a Create that fails after it: step 2 takes a file again", "Could not sign" in say() and final() is None and step2() == [True, False], f"{send_card()} {say()}")
+
+    # Coins without a key here belong to another wallet
+    offline_form([coin], wif="")
+    row = tails.locator("#utxoContainer [data-utxo]").first
+    row.locator(".hw-toggle").click()
+    for field, value in ((".hw-xfp", "aabbccdd"), (".hw-path", "m/44'/0'/0'/0/0"), (".hw-pubkey", coin["pubkey"])):
+        row.locator(field).fill(value)
+    tails.click("#createPsbt")
+    test("a hardware wallet's coin: add it there by hand, and no word of private keys or the box", say() == one_said.split("\n\n1.")[0]
+         + "\n\n1. On the online page, add every coin by hand with the details you entered here. " + ENTER + " Then click \"Create transaction to sign\" and download the file."
+         "\n2. Sign that file with your wallet.\n3. Open step 2 (Send) there or on this offline page, add the signed file and click \"Combine signatures and review\".", say())
+    type_coin(other)
+    bridge_said.clear()
+    tails.click("#createPsbt")
+    test("with a key for one of two: both ways, and the other wallet signs first", "each coin that has a private key here by its address, and the others by hand" in say()
+         and "\n3. Sign that file with the wallet of the other coins.\n4. Back on this offline page, open step 2 (Send), add the signed file and click \"Combine signatures and review\"." in say(), say())
+    offline_form([native])
+    tails.click("#createPsbt")  # one click, signed
+    tails.click("#backToCreate")
+    row = tails.locator("#utxoContainer [data-utxo]").first
+    row.locator(".wif-toggle").click() if not row.locator(".wif-clear").is_visible() else None
+    row.locator(".wif-clear").click()
+    for field, value in enumerate((coin["txid"], coin["vout"], coin["value"], coin["spk"])):
+        row.locator("input").nth(field).fill(str(value))
+    row.locator(".hw-toggle").click()
+    for field, value in ((".hw-xfp", "aabbccdd"), (".hw-path", "m/44'/0'/0'/0/0"), (".hw-pubkey", coin["pubkey"])):
+        row.locator(field).fill(value)
+    tails.click("#createPsbt")
+    test("a hardware wallet's coin after an earlier Create: only there, because Combine here would refuse the file",
+         say().endswith("\n3. Open step 2 (Send) there, add the signed file and click \"Combine signatures and review\"."), say())
+    # That hand-typed row works on the online page, as the text promises
+    find_coins([])
+    online.click("#addInputButton")
+    row = online.locator("#utxoContainer [data-utxo]").last
+    for field, value in enumerate((coin["txid"], coin["vout"], coin["value"], coin["spk"])):
+        row.locator("input").nth(field).fill(str(value))
+    row.locator(".hw-toggle").click()
+    for field, value in ((".hw-xfp", "aabbccdd"), (".hw-path", "m/44'/0'/0'/0/0"), (".hw-pubkey", coin["pubkey"])):
+        row.locator(field).fill(value)
+    bridge_said.clear()
+    online.click("#createPsbt")
+    fields = online.evaluate("""() => { const i = window._bitcoin.Psbt.fromHex(document.getElementById('psbtHex').textContent).data.inputs[0];
+      return Object.keys(i).sort(); }""") if online.is_visible("#psbtResult") else None
+    test("the online page takes that coin by hand, without the box", fields == ["bip32Derivation", "nonWitnessUtxo"] and not bridge_said, f"{fields} {bridge_said}")
+    # A P2SH coin with a key that does not fit: no route, because that key signs it nowhere
+    nested = new_coins(("p2sh-p2wpkh", True, 100000))[0]
+    offline_form([nested], wif=other["wif"])
+    tails.click("#createPsbt")
+    test("a P2SH coin with another coin's key: only the way out that helps", "Nothing was created.\n\nA nested SegWit coin (its address starts with 3)" in say()
+         and "online page" not in say(), say())
+
+    # The online page keeps its layout and words
+    online.evaluate("() => window._fn.resetAll()")
+    online.click("#addInputButton")
+    online.locator("#utxoContainer .wif-toggle").last.click()
+    online.locator("#utxoContainer .wif-key").last.fill(native["wif"])
+    online.click(".step-indicator .step >> nth=1")
+    test("control: online, with a key for every coin, step 2 takes no files", not online.is_visible("#combineSection") and online.is_visible("#broadcastSection")
+         and online.text_content("#combinePsbt") == "Combine signatures and review" and online.text_content("#psbtListHeading") == "Signed files added (PSBT):"
+         and online.text_content("#combineIntro").startswith("Add the signed file (PSBT) from each wallet"))
+    away = [r for r in tails_requests if r != offline_url and not r.startswith(("data:", "blob:", "about:"))]
+    test("the offline page made no request in all of this", away == [], f"{away[:3]}")
+    bridge.close()
+
+    # ========================================================
     section("48. Content Security Policy")
     # ========================================================
     # A meta CSP turns "no exfil call found by scanning" into "no exfil

@@ -2679,10 +2679,15 @@ def large_sections(browser, base):
         sweep("T.coins('p2pkh', 2)", wif, "T.addCoin" if wif else ORIGIN, on=away)
         away.evaluate("() => document.querySelector('.locktime-preset[data-mode=none]').click()")
         create(away)
+        way = ("1. On the online page, add every coin by its address. Never enter a private key there. Remove any coin there that is not entered here. "
+                 "Enter the destination address and the fee rate there.\n2. Tick \"Inputs with no private key and no key "
+                 "origin will be signed by a software wallet\u2026\", click \"Create transaction to sign\" and download the file.\n3. Back on this offline page, open step 2 "
+                 "(Send), add the file and click \"Sign and review\"." if wif else "1. On the online page, add every coin by hand with the details you entered here. Enter the destination address and the fee rate there. Then click "
+                 "\"Create transaction to sign\" and download the file.\n2. Sign that file with your wallet.\n3. Open step 2 (Send) there or on this offline page, add the signed file and click \"Combine signatures and review\".")
         test(f"offline build, P2PKH (WIF: {wif}): refused, sends the user online", made(away) == NOTHING and not asked()
              and text() ==
              "2 legacy coins (addresses starting with m or n) cannot be signed without their previous transactions, which this offline "
-             "build cannot look up: Input #1, Input #2.\n\nNothing was created. Create the transaction to sign with the online page, then sign it here.", f"{made(away)} {dialogs}")
+             "build cannot look up: Input #1, Input #2.\n\nNothing was created.\n\n" + way, f"{made(away)} {dialogs}")
     sweep("T.coins('p2wpkh', 2)", True, on=away)
     away.evaluate("() => document.querySelector('.locktime-preset[data-mode=none]').click()")
     create(away)
