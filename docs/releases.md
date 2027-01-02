@@ -23,6 +23,8 @@ approval click would protect nothing: the protections are `main` only, the visib
      Take the checksum from the release run on `main` that made the draft, never from the draft, whose files could have been replaced:
      it is the line `SHA256:` in the log of the job "Sign", step "Sign", and comes from the job "Build twice". That job's own log shows
      only the digest of the zip, which is another number.
+     Read the draft's title and notes too: the workflow checks only their last section. Changing this file alone needs no `key-crypto` review,
+     because the workflow refuses everything but the approved file; it needs the owner's yes.
 
    Afterwards run the command of step 3 again: it must say PUBLISHED, and now compares the tag too.
 

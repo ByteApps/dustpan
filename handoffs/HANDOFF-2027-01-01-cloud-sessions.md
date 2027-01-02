@@ -11,7 +11,7 @@ what is not proven yet.
 
 | | |
 |---|---|
-| `main` | `7fdfc64` (#54) before this update; all checks were green in its release run. The live `index.html`, `app.js` and `donate.html` are the same as on `main` |
+| `main` | `2a84445` (#56) before this update. It has the fix for legacy coins in the offline file (#57), which is not in v1.7.0 |
 | Latest release | v1.7.0 is signed and drafted (2027-01-02), built from `7fdfc64` (#54); it was still a draft when this was written. The first real signing on GitHub worked, and the testnet4 wallet does reach the called `testnet4.yml`. Until it is published, v1.6.0 is the latest, without the fixes of #53 |
 | `testnet4.yml` on `main` | last run by hand 2027-01-02 02:26 UTC, on `fb6bc7e`: green. Green again in the release run on `7fdfc64`, the same day |
 
@@ -72,10 +72,8 @@ fee rate on legacy coins.
    SeedSigner is scanned as UR and combined" (`unit`) failed: no error, no result. About 440 repetitions did not show it again,
    so the cause is unknown, and a fault of the page is not ruled out. Since #45 a failure prints where the click landed.
    Next step: when it fails again, read `clicks` in its output.
-3. **The offline file cannot sweep a legacy coin (address starting with 1) with its WIF.** Create refuses and says to create the
-   transaction with the online page, "then sign it here". But when every row has a key, `updateStepLayout()` hides the section where
-   a PSBT is added, so there is no "here". README's Example 1 sends people there. Seen in a real browser on the built file. No money is at risk:
-   nothing is created. Not fixed; the notes of v1.7.0 say so.
+3. **v1.7.0 lacks #57**: its offline file cannot sweep a legacy coin (address starting with 1) with its WIF, and its notes say so. The fix
+   is on `main` and needs the next version.
 4. **Publishing by a merged `ci/approved-release` has never run on GitHub.** The tests use a fake `gh`. Watch the first run.
 5. **Keys expire:** the release key on 2028-01-01, the owner's key of the releases up to v1.6.0 on 2027-09-29.
 
