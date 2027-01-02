@@ -5,15 +5,15 @@ repository. `CLAUDE.md` has the architecture and the working rules; this file ha
 what is not proven yet.
 
 **Most important:** `main` is the live site, and people sign real money with it. No pull request and no issue is open
-(apart from the one that updates this file), and v1.7.0 is released.
+(apart from the one that updates this file), and v1.7.1 is released.
 
 ## State
 
 | | |
 |---|---|
-| `main` | `d04fe02` (#58) before this update. It has the fix for legacy coins in the offline file (#57), which is not in v1.7.0 |
-| Latest release | v1.7.0, built from `7fdfc64` (#54), signed by GitHub and published on 2027-01-02 by the merge of `ci/approved-release` (#58): the first real run of both. Its tag and files were verified afterwards |
-| `testnet4.yml` on `main` | last run by hand 2027-01-02 02:26 UTC, on `fb6bc7e`: green. Green again in the release run on `7fdfc64`, the same day |
+| `main` | `76dbf6a` (#61) before this update. Nothing in it waits for a release |
+| Latest release | v1.7.1, built from `9b112fa` (#60), published on 2027-01-02 by the merge of `ci/approved-release` (#61). It has the fix for legacy coins in the offline file (#57). Its tag and files were verified afterwards. v1.7.0 (#54, #58), the same day, was the first release that GitHub signed and published |
+| `testnet4.yml` on `main` | last run by hand 2027-01-02 02:26 UTC, on `fb6bc7e`: green. Green again in the release runs on `7fdfc64` and `9b112fa`, the same day |
 
 ## Shipped lately
 
@@ -72,9 +72,7 @@ fee rate on legacy coins.
    SeedSigner is scanned as UR and combined" (`unit`) failed: no error, no result. About 440 repetitions did not show it again,
    so the cause is unknown, and a fault of the page is not ruled out. Since #45 a failure prints where the click landed.
    Next step: when it fails again, read `clicks` in its output.
-3. **v1.7.0 lacks #57**: its offline file cannot sweep a legacy coin (address starting with 1) with its WIF, and its notes say so. The fix
-   is on `main` and needs the next version.
-4. **Keys expire:** the release key on 2028-01-01, the owner's key of the releases up to v1.6.0 on 2027-09-29.
+3. **Keys expire:** the release key on 2028-01-01, the owner's key of the releases up to v1.6.0 on 2027-09-29.
 
 ## Setup
 
