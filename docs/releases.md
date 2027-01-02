@@ -25,6 +25,12 @@ approval click would protect nothing: the protections are `main` only, the visib
   Renewing takes both: the new public key in `ci/release-key.asc`, and the secret with the new date, which only the owner replaces.
 - **Only the signing step is given the key**, and passes it to stdin of `ci/sign-release.sh`. The file's SHA-256 comes from the build job's output,
   because any job of the run could replace the artifact.
+- **A merge may publish a release** (the owner's decision, 2027-01-02). `.github/workflows/release-publish.yml` may have `contents: write` in
+  its one job, to publish an existing draft after a merged change of `ci/approved-release`, without a click or an environment that asks the owner.
+  The owner knows that GitHub cannot check who approved: whoever can merge can publish. What stands against misuse:
+  the workflow publishes only the signed draft of `VERSION` whose checksum the line names, and a session writes that line only after the owner's yes
+  to that very version. The permission is for this workflow and this purpose only. It does not cover making, changing or deleting
+  another release, nor any other workflow; each of those needs a decision of its own.
 
 ## Review gate
 
