@@ -3328,6 +3328,15 @@ def run_tests(page, base_url):
     down = lambda route, request: route.fulfill(status=500, body="down")
     shows = "() => document.getElementById('hdImportStatus').textContent"
     boxes = []
+    # Import inside the dialog and the screen, and what a press at its centre hits
+    reach = """() => { const go = document.getElementById('hdImportGo');
+        go.style.transition = go.style.transform = 'none';
+        const g = go.getBoundingClientRect(), d = document.getElementById('hdImportDialog').getBoundingClientRect();
+        const ok = g.top >= Math.max(0, d.top) && g.bottom <= Math.min(innerHeight, d.bottom)
+            && document.elementFromPoint(g.x + g.width / 2, g.y + g.height / 2) === go;
+        go.style.transition = go.style.transform = '';
+        return [ok, Math.round(g.bottom), Math.round(d.bottom), innerHeight]; }"""
+    reached = []
     ss.set_viewport_size({"width": 360, "height": 740})
     ss.route("**/address/*/utxo", down)
     for text in (bare, vpub):
@@ -3341,11 +3350,16 @@ def run_tests(page, base_url):
             const { y, height } = el.getBoundingClientRect();
             el.style.transition = el.style.transform = '';
             return { y, height }; })""")))
+        for w, h in ((360, 640), (740, 360)):
+            ss.set_viewport_size({"width": w, "height": h})
+            reached.append(ss.evaluate(reach))
+        ss.set_viewport_size({"width": 360, "height": 740})
         ss.click("#hdImportCancel")
     ss.unroute("**/address/*/utxo", down)
     r = ss_state()
     test("a failed lookup: text and size of the dialog are those of the plain key", "Could not check: 0/1" in boxes[0][0] and boxes[0] == boxes[1], f"{boxes}")
     test("a failed lookup: Import is on a screen of 360 x 740", boxes[1][2]["y"] + boxes[1][2]["height"] <= 740, f"{boxes[1]}")
+    test("a failed lookup: Import can be pressed at 360 x 640 and 740 x 360", all(x[0] for x in reached), f"{reached}")
     test("a failed lookup: the note can be read after the dialog is closed", not r["open"] and "Could not check: 0/1" in r["status"]
          and f"\n⚠ This key came with the fingerprint {XFP}" in r["status"] and r["labels"] == ["aabbccdd"], f"{r}")
     ss.set_viewport_size({"width": 1280, "height": 720})
