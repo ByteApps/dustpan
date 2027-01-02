@@ -326,7 +326,7 @@
       done.textContent = !isTx ? '' : broadcastConfirmed()
         ? 'Sent to the network. The transaction ID is below.'
         : finalPsbt
-        ? 'Signatures combined. Review below, then send.'
+        ? `${signsAddedFile() ? 'Signed' : 'Signatures combined'}. Review below, then send.`
         : 'Signed transaction scanned. Review below, then send.';
       done.style.display = isTx ? 'block' : 'none';
       const toggle = document.getElementById('combinedRaw');
@@ -2799,6 +2799,12 @@
       return withWif.length > 0 && withWif.length < rows.length;
     }
 
+    // The offline file cannot look up what a legacy coin needs, so Create refuses it and
+    // sends the user to the online page for an unsigned file. This page signs that in step 2.
+    function signsAddedFile() {
+      return !!window.__OFFLINE_BUILD__ && allUtxosHaveWif();
+    }
+
     function escapeHtml(s) {
       return String(s)
         .replace(/&/g, '&amp;')
@@ -2847,10 +2853,18 @@
       // Show/hide combine section in broadcast card
       const combineSection = document.getElementById('combineSection');
       const broadcastSection = document.getElementById('broadcastSection');
+      const addsFile = signsAddedFile();
+      // A one-click transaction stands alone: it has nothing to do with a file.
+      const oneClick = !!finalTxHex && !document.getElementById('combinedResult').textContent;
+      document.getElementById('combineIntro').textContent = addsFile
+        ? 'Only if step 1 sent you to the online page: add the file (PSBT) it made, or scan its QR code. The private keys you entered in step 1 sign it here. ' +
+          'Otherwise go back to step 1 and click "Sign and review".'
+        : 'Add the signed file (PSBT) from each wallet, or scan its QR code. Private keys you entered in step 1 sign by themselves.';
+      document.getElementById('psbtListHeading').textContent = addsFile ? 'Files added (PSBT):' : 'Signed files added (PSBT):';
       if (wifMode) {
         const wasHidden = broadcastSection.style.display === 'none';
-        combineSection.style.display = 'none';
-        broadcastSection.style.display = '';
+        combineSection.style.display = addsFile && !oneClick ? '' : 'none';
+        broadcastSection.style.display = addsFile && !finalTxHex ? 'none' : '';
         // Only then: this runs on every change of the rows.
         if (wasHidden && finalTxHex) finalTransactionShown();
       } else {
@@ -2908,7 +2922,7 @@
       const running = combining && combining.session === pageSession ? combining : null;
       const button = document.getElementById('combinePsbt');
       button.disabled = !!running;
-      button.textContent = (running && running.progress) || 'Combine signatures and review';
+      button.textContent = (running && running.progress) || (signsAddedFile() ? 'Sign and review' : 'Combine signatures and review');
       showBusyNote('combineBusy', running && (running.signing || running.checking), running && running.checking ? 'checks' : 'signs');
       updateRemoveButton();
     }
@@ -3927,35 +3941,41 @@
       return feeRate > Math.min(200, Math.max(10, 3 * fastest));
     }
 
+    // For Create, and for Combine of a file that was not built here.
+    const isLargeFee = (totalIn, fee) => fee * 4 > totalIn;
+    const percentOf = (totalIn, sats) => (sats / totalIn * 100).toFixed(2);
+    function minerFee(totalIn, fee) {
+      return `The miner fee would be ${fee.toLocaleString('en-US')} sats (${percentOf(totalIn, fee)}% of the inputs)`;
+    }
+
     // Amounts that are valid but look like a mistake. Returns the questions to
     // ask before Create; `fee` is what the transaction would really pay.
     function costlyAmountQuestions(totalIn, fee) {
       const questions = [];
-      const pct = sats => (sats / totalIn * 100).toFixed(2);
       const n = sats => sats.toLocaleString('en-US');
       const feeRate = parseFloat(document.getElementById('feeRate').value);
       if (isUnusualFeeRate(feeRate)) {
         const fastest = fastestFeeRate();
         questions.push(`The fee rate is ${feeRate} sat/vB, which is unusually high. ` +
           (fastest ? `The fastest current rate is ${fastest} sat/vB. ` : '') +
-          `The miner fee would be ${n(fee)} sats (${pct(fee)}% of the inputs).`);
+          `${minerFee(totalIn, fee)}.`);
       }
       const estimate = Math.ceil(feeRate * estimateVsize());
       // Whatever the outputs do not claim goes to the miner.
       if (fee - estimate > Math.max(1000, Math.min(estimate / 2, 10000))) {
-        questions.push(`The miner fee would be ${n(fee)} sats (${pct(fee)}% of the inputs), ` +
+        questions.push(`${minerFee(totalIn, fee)}, ` +
           `but your fee rate needs about ${n(estimate)}.\n\n` +
           `Anything not assigned to an address goes to the miner. To keep it, tick "${wipeLabel()}" next to one of your addresses under "Send to".`);
       }
       // Small coins can lose a large share to a rate that is not unusual.
-      if (questions.length === 0 && fee * 4 > totalIn) {
-        questions.push(`The miner fee would be ${n(fee)} sats (${pct(fee)}% of the inputs)` + (fee > estimate
+      if (questions.length === 0 && isLargeFee(totalIn, fee)) {
+        questions.push(minerFee(totalIn, fee) + (fee > estimate
           ? `, but your fee rate of ${feeRate} sat/vB needs about ${n(estimate)}. Ticking "${wipeLabel()}" under "Send to" keeps the rest.`
           : ` at a fee rate of ${feeRate} sat/vB.`));
       }
       const tipSats = parseInt(document.getElementById('tipSats').value) || 0;
       if (tipSats * 20 > totalIn) {
-        questions.push(`The tip is ${n(tipSats)} sats, ${pct(tipSats)}% of the inputs.`);
+        questions.push(`The tip is ${n(tipSats)} sats, ${percentOf(totalIn, tipSats)}% of the inputs.`);
       }
       return questions;
     }
@@ -5220,6 +5240,32 @@
         `its private key (WIF) in its row, or add it with the wallet's ${start === '3' ? 'ypub' : 'upub'} instead of its address.`;
     }
 
+    // How the online page helps with coins that the offline file refuses. '' when all are P2SH:
+    // a fitting key would have made them nested SegWit, so what nestedHint() says is the only way.
+    function offlineRoute(utxos, missing) {
+      if (missing.every(u => isP2shScript(u.scriptPubKey))) return '';
+      const keys = utxos.filter(u => u.wif).length, others = utxos.length - keys;
+      const create = 'click "Create transaction to sign" and download the file.';
+      const combine = 'click "Combine signatures and review".';
+      const enter = 'Enter the destination address and the fee rate there.';
+      if (!keys) {
+        return `\n\n1. On the online page, add every coin by hand with the details you entered here. ${enter} Then ${create}` +
+          '\n2. Sign that file with your wallet.' +
+          `\n3. Open step 2 (Send) there${intentSnapshot ? '' : ' or on this offline page'}, add the signed file and ${combine}`;
+      }
+      const network = getSelectedNetwork();
+      const uncompressed = missing.some(u => u.wif && !ECPair.fromWIF(u.wif, network).compressed);
+      return `\n\n1. On the online page, add ${!others ? `${keys === 1 ? 'this coin' : 'every coin'} by its address`
+        : 'each coin that has a private key here by its address, and the others by hand with the details you entered here'}. ` +
+        `Never enter a private key there. Remove any coin there that is not entered here. ${enter}` +
+        (uncompressed ? ` Choose a fee rate about a quarter higher, because a key starting with ${network.pubKeyHash === 0 ? '5' : '9'} makes the transaction larger.` : '') +
+        `\n2. Tick "Inputs with no private key and no key origin will be signed by a software wallet…", ${create}` +
+        (others ? '\n3. Sign that file with the wallet of the other coins.\n4. ' : '\n3. ') +
+        // A file for another transaction than the one created before is refused.
+        'Back on this offline page, ' + (intentSnapshot ? 'click step 1 (Build) to clear the page, and enter the coins and keys again. Then ' : '') +
+        `open step 2 (Send), add the ${others ? 'signed ' : ''}file and ${others ? combine : 'click "Sign and review".'}`;
+    }
+
     function missingPrevTxProblem(utxos) {
       const softwareSigner = document.getElementById('softwareSignerOverride').checked;
       const missing = coinsMissingPrevTx(utxos).filter(u => u.wif || !softwareSigner);
@@ -5229,7 +5275,7 @@
       const what = `${countLegacy(missing)} cannot be signed without ${one ? 'its previous transaction' : 'their previous transactions'}`;
       if (window.__OFFLINE_BUILD__) {
         return `${what}, which this offline build cannot look up: ${names}.\n\n` +
-          `Nothing was created. Create the transaction to sign with the online page, then sign it here.${nestedHint(missing)}`;
+          `Nothing was created.${offlineRoute(utxos, missing)}${nestedHint(missing)}`;
       }
       return `${what}, and ${one ? 'that' : 'those'} could not be fetched: ${names}.\n\n` +
         `Nothing was created. Try again in a moment. If it keeps failing, ${!usesMempoolSpace() ? 'your node needs txindex=1'
@@ -5315,12 +5361,27 @@
       });
       const totalOut = psbt.txOutputs.reduce((s, o) => s + Number(o.value), 0);
       const sats = (n) => n.toLocaleString('en-US');
+      const lockTime = lockTimeWarning(psbt);
       if (unknown.length) {
-        return `Total in: unknown (no amount for input ${unknown.join(', ')})\nTotal out: ${sats(totalOut)} sats\nFee: unknown`;
+        return `Total in: unknown (no amount for input ${unknown.join(', ')})\nTotal out: ${sats(totalOut)} sats\nFee: unknown` + lockTime;
       }
       return `Total in: ${sats(totalIn)} sats\nTotal out: ${sats(totalOut)} sats\n` +
         (totalIn < totalOut ? 'Fee: unknown (the outputs exceed the inputs)' : `Fee: ${sats(totalIn - totalOut)} sats`) +
-        (claimed ? '\n(Some input amounts are only what the added PSBT says.)' : '');
+        (claimed ? '\n(Some input amounts are only what the added PSBT says.)' : '') +
+        (isLargeFee(totalIn, totalIn - totalOut) ? `\n\n${minerFee(totalIn, totalIn - totalOut)}, which is unusually high.` : '') + lockTime;
+    }
+
+    // '' when it can be sent now. A lock time counts only while an input's sequence is not
+    // final. Without a known height (always offline) the block is named, whatever it is.
+    function lockTimeWarning(psbt) {
+      const value = psbt.locktime, height = value < LOCKTIME_THRESHOLD;
+      if (!value || psbt.txInputs.every(txIn => txIn.sequence === 0xffffffff)) return '';
+      if (!locktimeIsFuture(value) && !(height && tipHeight === null)) return '';
+      const block = `block ${value.toLocaleString('en-US')}`;
+      if (height && tipHeight === null) {
+        return `\n\nLock time: it can be sent once ${block} is mined. That should be about the current block; a much higher number means a long wait.`;
+      }
+      return `\n\nLock time: it cannot be sent before ${height ? block : new Date(value * 1000).toLocaleString()}.`;
     }
 
     // totals: extra lines, given when nothing has been signed here yet.
@@ -5943,6 +6004,7 @@
           if (!broadcastConfirmed()) dropFinalTransaction();
           clearIntent();
           hidePsbtResult();
+          if (signsAddedFile()) updateStepLayout();  // step 2 takes a file again
         }
         tell('Error creating the transaction: ' + e.message);
       }
@@ -6059,7 +6121,7 @@
         if (pageSession !== session) return;
       }
       if (psbtAccumulator.length === 0) {  // after the wait: a file can be removed meanwhile
-        return void tell("Add a signed file or scan a QR code first.");
+        return void tell(signsAddedFile() ? 'Add the file (PSBT) from the online page first, or go back to step 1.' : 'Add a signed file or scan a QR code first.');
       }
 
       const psbtArray = [];
@@ -6098,11 +6160,23 @@
         }
         const finalizedErr = checkFinalizedInputs(combined);
         if (finalizedErr) throw new Error(finalizedErr);
+        const signers = gatherInputs().filter(u => u.wif);  // read before the question, used after it
+        // All keys are here and nobody signs later: an input without one could never be finalized.
+        if (signsAddedFile()) {
+          const here = new Set(signers.map(u => `${u.txid}:${u.vout}`));
+          const extra = combined.txInputs.map(txIn => `${Buffer.from(txIn.hash).reverse().toString('hex')}:${txIn.index}`)
+            .filter((outpoint, i) => !here.has(outpoint) && !isInputSigned(combined.data.inputs[i]));
+          if (extra.length) {
+            const one = extra.length === 1;
+            return void tell(`The file spends ${plural(extra.length, 'coin')} that ${one ? 'is' : 'are'} not in step 1:${extra.slice(0, 3).map(outpoint => `\n${outpoint}`).join('')}` +
+              (extra.length > 3 ? `\nand ${(extra.length - 3).toLocaleString('en-US')} more` : '') + '\n\n' +
+              `Nothing was signed. Add ${one ? 'it with its private key' : 'them with their private keys'}, or make the file again without ${one ? 'it' : 'them'}.`);
+          }
+        }
         // Ask now, before any key on this page signs it. The second question is for one
         // that was not built here.
         const outs = outsFromPsbtOrTx(combined);
         const question = intentSnapshot ? formChangedQuestion(outs) : foreignTxQuestion(outs, foreignPsbtTotals(combined));
-        const signers = gatherInputs().filter(u => u.wif);  // read before the question, used after it
         if (question) {
           const before = pageState(), nothing = 'Nothing was combined or signed';
           showProgress('');  // nothing happens meanwhile
@@ -6164,10 +6238,11 @@
         // "Can not finalize input #N".
         const unmatched = [...wifByOutpoint.keys()].filter(k => !matched.has(k));
         if (unmatched.length) {
+          const addedFile = signsAddedFile() ? 'file' : 'signed file';
           throw new Error(
             `${plural(unmatched.length, 'WIF input')} in step 1 ${unmatched.length === 1 ? 'is' : 'are'} not in the ` +
-            `signed file, so ${unmatched.length === 1 ? 'it' : 'they'} cannot be signed:\n  ${unmatched.join('\n  ')}\n` +
-            `Add the signed file that contains ${unmatched.length === 1 ? 'this input, or remove it' : 'these inputs, or remove them'}.`);
+            `${addedFile}, so ${unmatched.length === 1 ? 'it' : 'they'} cannot be signed:\n  ${unmatched.join('\n  ')}\n` +
+            `Add the ${addedFile} that contains ${unmatched.length === 1 ? 'this input, or remove it' : 'these inputs, or remove them'}.`);
         }
         if (wifSigned > 0 || wifAlreadySigned > 0) {
           console.log(`[Combine] Signed ${wifSigned} WIF input(s) before finalizing` +

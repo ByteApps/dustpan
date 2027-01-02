@@ -10,6 +10,12 @@ The UI uses a 2-step wizard layout with numbered circles connected by a line: Bu
 **Dynamic layout** (`updateStepLayout()`):
 - **All WIFs**: `#combineSection` hidden, `#broadcastSection` visible, button says "Sign and review (nothing is sent yet)"
 - **Some or no WIFs**: `#combineSection` visible, `#broadcastSection` hidden (revealed after combine), button says "Create transaction to sign"
+- **Offline build, all WIFs** (`signsAddedFile()`): `#combineSection` visible, because Create refuses legacy coins there and the online page's
+  unsigned file is added instead; `#broadcastSection` only while there is a final transaction. A one-click transaction stands alone:
+  `#combineSection` stays hidden until the page is cleared or a failed Create takes that transaction away. A combined one keeps it
+  (`#combinedResult` has text). Introduction, list heading, button ("Sign and review"), the line after signing ("Signed. …") and two messages
+  have their own words. Combine makes the same checks as everywhere, and one more before its question: an unsigned input of the file
+  without a key here is refused by outpoint, because nobody signs later. A reused address brings all its coins on the online page.
 
 Called on init and whenever UTXOs change (add/remove/fetch/WIF entry).
 
@@ -59,7 +65,9 @@ Called on init and whenever UTXOs change (add/remove/fetch/WIF entry).
 - A question that lists outputs ends with `actuallySends()`: how many and how much in all, then the list, amount first (no indents: lines wrap). It can be cut
   off by the screen, so everything else the user needs, the fee included, comes before it and there is no closing question.
 - "Stay on …" names `previousNetwork`, the network that a no keeps, never what the dropdown shows.
-- Combine without a prior Create asks before any WIF signs, showing total in, total out and fee.
+- Combine without a prior Create asks before any WIF signs, showing total in, total out and fee (`foreignPsbtTotals()`). It also names a fee above 25%
+  of the inputs (`isLargeFee()`, shared with Create) and a lock time that is still in the future (`lockTimeWarning()`), unless every
+  sequence is final. Without a known height, so always offline, it names any block height and says that it should be about the current block.
 - `checkPrevoutsAgree()` (Create and Combine, before signing): the page row, `witnessUtxo` and the
   previous transaction (in the PSBT, or in `rawTxCache`) must agree on each coin's amount and script,
   and the output index must exist. A key signs over the PSBT's amount while the user sees the page's,
