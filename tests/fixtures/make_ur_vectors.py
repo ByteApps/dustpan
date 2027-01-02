@@ -7,11 +7,12 @@ The tests only read the JSON file; run this again only to change the vectors. Th
 argument is test/test.cpp of github.com/BlockchainCommons/bc-ur; without it, the "spec" part of
 the present file is kept. The sweep (the environment variable UR_SWEEP names a JSON file with
 what the page used and the unsigned PSBT it made) is kept as well when it is not given. Its seed
-is the public test mnemonic "abandon ... about".
+is the public test mnemonic "abandon ... about". "partial" (UR_PARTIAL) holds such an object for
+each of P2PKH, nested and native SegWit, for which SeedSigner returns nothing but partial signatures.
 
 If Create ever makes different bytes for the same coins, sign again: call ur_sweep() of
 test_psbt_builder.py on a fresh page with the present "sweep" without its "frames", put the
-"unsigned" it returns into that object, and name the file in UR_SWEEP.
+"unsigned" it returns into that object, and name the file in UR_SWEEP. The same for "partial".
 """
 import base64
 import hashlib
@@ -179,6 +180,8 @@ vectors = {
 }
 source = os.environ.get("UR_SWEEP")  # a file with {"rows": …, "outputs": …, "unsigned": base64}
 vectors["sweep"] = sweep(json.load(open(source))) if source else old.get("sweep")
+source = os.environ.get("UR_PARTIAL")
+vectors["partial"] = {kind: sweep(page) for kind, page in json.load(open(source)).items()} if source else old.get("partial")
 json.dump(vectors, open(OUT, "w"), indent=0, separators=(",", ":"))
 print("wrote", OUT, os.path.getsize(OUT), "bytes;", {k: re.match(r"ur:[a-z-]+/([\d-]*)", vectors[k]["frames"][0]).group(1)
       for k in ("ten", "other", "hundred")})

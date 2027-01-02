@@ -125,8 +125,31 @@ def ur_part(seq, total, length, checksum, data, kind="crypto-psbt", url=None, ta
     return f"ur:{kind}/{url or f'{seq}-{total}'}/{ur_words(body)}"
 
 
+# Is every signature of a final transaction valid? Computed here, from the coins of the test
+# ([{script, value}] in the order of the inputs), for single-key coins in their standard form.
+SIGNATURES_VALID = r"""([raw, coins]) => {
+    const b = window._bitcoin, B = window._Buffer, ecc = window._ecc, tx = b.Transaction.fromHex(raw);
+    const hex = x => B.from(x).toString('hex'), scripts = coins.map(c => B.from(c.script, 'hex')), values = coins.map(c => BigInt(c.value));
+    // DER -> the 64 bytes of r and s
+    const compact = sig => B.from([sig.slice(4, 4 + sig[3]), sig.slice(6 + sig[3], -1)]
+        .map(n => BigInt('0x' + hex(n)).toString(16).padStart(64, '0')).join(''), 'hex');
+    return tx.ins.length === coins.length ? tx.ins.map((input, i) => {
+        const spk = coins[i].script, wit = input.witness, ss = B.from(input.script);
+        if (spk.startsWith('5120')) return !ss.length && wit.length === 1 && wit[0].length === 64 &&
+            ecc.verifySchnorr(tx.hashForWitnessV1(i, scripts, values, 0), scripts[i].slice(2), wit[0]);
+        const legacy = spk.startsWith('76a9');
+        const [sig, pubkey] = legacy ? [ss.slice(1, 1 + ss[0]), ss.slice(2 + ss[0])] : wit;
+        const pay = b.payments.p2pkh({ pubkey }), wpkh = b.payments.p2wpkh({ pubkey }), nested = b.payments.p2sh({ redeem: wpkh });
+        const right = legacy ? [hex(pay.output), ''] : spk.startsWith('a914') ? [hex(nested.output), '16' + hex(wpkh.output)] : [hex(wpkh.output), ''];
+        const hash = legacy ? tx.hashForSignature(i, pay.output, 1) : tx.hashForWitnessV0(i, pay.output, values[i], 1);
+        return spk === right[0] && (legacy ? !wit.length : wit.length === 2 && hex(ss) === right[1]) &&
+            sig[sig.length - 1] === 1 && ecc.verify(hash, pubkey, compact(sig), true);
+    }) : [];
+}"""
+
+
 def ur_sweep(pg, sweep, start=0):
-    """Creates the sweep of two Taproot coins, lets SeedSigner's codes be scanned, combines."""
+    """Creates the sweep of these coins, lets SeedSigner's codes be scanned, combines."""
     pg.select_option("#network", "testnet")
     pg.evaluate("""s => {
         document.getElementById('utxoContainer').innerHTML = '';
@@ -166,17 +189,15 @@ def ur_sweep(pg, sweep, start=0):
     except Exception:
         pass
     # The signatures are checked here once more, against the coins of the rows
-    final = pg.evaluate("""s => {
+    final = pg.evaluate("""() => {
         const hex = window._fn.finalTxHex;
         if (!hex) return { clicks: window._clicks, button: document.getElementById('combinePsbt').getBoundingClientRect().toJSON(),
             disabled: document.getElementById('combinePsbt').disabled, scrolled: scrollY,
             said: document.getElementById('cardBroadcast').innerText.slice(0, 400) };
-        const tx = window._bitcoin.Transaction.fromHex(hex), B = window._Buffer;
-        const scripts = s.rows.map(r => B.from(r.script, 'hex')), values = s.rows.map(r => BigInt(r.value));
-        return { outs: tx.outs.map(o => Number(o.value)), signed: tx.ins.map((input, i) =>
-            input.witness.length === 1 && input.witness[0].length === 64 && window._ecc.verifySchnorr(
-                tx.hashForWitnessV1(i, scripts, values, 0), scripts[i].slice(2), input.witness[0])) };
-    }""", sweep)
+        return { hex, outs: window._bitcoin.Transaction.fromHex(hex).outs.map(o => Number(o.value)) };
+    }""")
+    if final.get("hex"):
+        final["signed"] = pg.evaluate(SIGNATURES_VALID, [final.pop("hex"), sweep["rows"]])
     return {"unsigned": unsigned, "texts": texts, "items": items, "final": final}
 
 
@@ -2400,6 +2421,18 @@ def run_tests(page, base_url):
          f"{done['texts'][-2:]}")
     test("UR sweep: combined into a final transaction with two valid signatures",
          done["final"] == {"outs": [sweep["output"]["value"]], "signed": [True, True]}, f"{done['final']} {sweep_said}")
+    prev_txs = {r["txid"]: r["prev"] for s in ur["partial"].values() for r in s["rows"]}
+    sweep_page.route("**/tx/*/hex", lambda route, req: route.fulfill(status=200, content_type="text/plain", body=prev_txs[req.url.split("/")[-2]],
+                                                                     headers={"Access-Control-Allow-Origin": "*"}))
+    for kind, sweep in ur["partial"].items():  # SeedSigner takes only one kind of coin in a transaction
+        sweep_page.evaluate("() => window._fn.resetAll()")
+        sweep_said.clear()
+        done = ur_sweep(sweep_page, sweep)
+        test(f"UR sweep, {kind}: the page makes the PSBT that SeedSigner signed", done["unsigned"] == sweep["unsigned"], f"{sweep_said}")
+        fields = sweep_page.evaluate("s => window._bitcoin.Psbt.fromBase64(s).data.inputs.map(i => Object.keys(i).join())", sweep["signed"])
+        test(f"UR sweep, {kind}: control: SeedSigner returned nothing but signatures", fields == ["partialSig"] * 2, f"{fields}")
+        test(f"UR sweep, {kind}: that code alone gives a final transaction with two valid signatures",
+             done["final"] == {"outs": [sweep["output"]["value"]], "signed": [True, True]}, f"{done['final']} {sweep_said}")
     sweep_page.close()
 
     # ========================================================
@@ -2524,6 +2557,214 @@ def run_tests(page, base_url):
     run = cc_scan([tx4[0], tx4[2], changed[2]])
     test("BBQr: another content for the same part starts anew", run[-1]["said"] == "Scanned 1 of 4 parts", f"{run[-1]}")
     cc.close()
+
+    # ========================================================
+    section("28d. A signer returns nothing but its signatures")
+    # ========================================================
+    # SeedSigner's PSBTParser.trim() keeps only partial_sigs, or the final witness of a Taproot
+    # input. Amount and script then come from the page. T.trim() below drops the same fields.
+    said, prev_txs = [], {}
+    bare = own_page(page, base_url, said)
+    bare.route("**/tx/*/hex", lambda route, req: route.fulfill(status=200, content_type="text/plain", body=prev_txs[req.url.split("/")[-2]],
+                                                               headers={"Access-Control-Allow-Origin": "*"}))
+    bare.select_option("#network", "testnet")
+    bare.evaluate(r"""() => {
+        const b = window._bitcoin, B = window._Buffer, F = window._fn, network = F.getSelectedNetwork();
+        const T = window.T = { signed: 0 };
+        const signInput = T.signInput = b.Psbt.prototype.signInput;
+        b.Psbt.prototype.signInput = function (...a) { T.signed++; return signInput.apply(this, a); };
+        // "!": its WIF is on the page
+        T.key = (kind) => {
+            const type = kind.replace('!', ''), kp = window._ECPair.makeRandom({ network }), pubkey = B.from(kp.publicKey);
+            const pay = type === 'p2tr' ? b.payments.p2tr({ internalPubkey: F.toXOnly(pubkey), network })
+                : type === 'p2sh-p2wpkh' ? b.payments.p2sh({ redeem: b.payments.p2wpkh({ pubkey, network }), network }) : b.payments[type]({ pubkey, network });
+            const prev = new b.Transaction();
+            prev.addInput(window._ecc.privateAdd(kp.privateKey, B.alloc(32)), 0);
+            prev.addOutput(pay.output, 100000n);
+            return { type, mine: kind !== type, kp, pubkey, address: pay.address, script: B.from(pay.output).toString('hex'), value: 100000, txid: prev.getId(), prev: prev.toHex() };
+        };
+        T.form = (kinds, shown) => {
+            F.resetAll();
+            document.getElementById('utxoContainer').innerHTML = '';
+            document.getElementById('outputContainer').innerHTML = '';
+            document.querySelector('.tip-preset[data-pct="0"]').click();
+            T.keys = kinds.map(T.key);
+            T.keys.forEach((k, i) => F.addFetchedInput(k.txid, 0, i ? k.value : shown, k.script, k.address,
+                k.mine ? null : { pubkey: k.pubkey.toString('hex') }, k.mine ? k.kp.toWIF() : null));
+            F.addOutput(null, 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx', T.keys.length * 100000 - 10000);
+            return T.keys.map(k => [k.txid, k.prev]);
+        };
+        T.der = (rs) => {
+            const ints = [rs.slice(0, 32), rs.slice(32)].map(n => {
+                const int = B.from([0, ...n]);
+                let at = 0;
+                while (int[at] === 0 && !(int[at + 1] & 0x80)) at++;
+                return B.concat([B.from([2, 33 - at]), int.slice(at)]);
+            });
+            return B.concat([B.from([0x30, ints[0].length + ints[1].length]), ...ints, B.from([1])]);
+        };
+        T.created = () => b.Psbt.fromBase64(T.unsigned, { network });
+        // The created PSBT as a signer with the keys of inputs `which` sees it, signed. as: another
+        // key; value: another amount; out: another amount sent, so another transaction.
+        T.sign = (which, { as, value, out } = {}) => {
+            let p = T.created();
+            if (out) {
+                const q = new b.Psbt({ network });
+                q.setLocktime(p.locktime);
+                p.txInputs.forEach((t, i) => q.addInput({ hash: t.hash, index: t.index, sequence: t.sequence, ...p.data.inputs[i] }));
+                p = q.addOutput({ script: T.created().txOutputs[0].script, value: BigInt(out) });
+            }
+            for (const i of which) {
+                const k = T.keys[i], inp = p.data.inputs[i];
+                if (value) inp.witnessUtxo = { ...inp.witnessUtxo, value: BigInt(value) };
+                if (as) {  // bitcoinjs refuses to sign with a wrong key: sign what it would sign, by hand
+                    const tx = b.Transaction.fromBuffer(p.data.getTransaction()), code = b.payments.p2pkh({ pubkey: k.pubkey }).output;
+                    const hash = k.type === 'p2pkh' ? tx.hashForSignature(i, code, 1) : tx.hashForWitnessV0(i, code, 100000n, 1);
+                    p.updateInput(i, { partialSig: [{ pubkey: as.pubkey, signature: T.der(as.kp.sign(hash)) }] });
+                } else T.signInput.call(p, i, k.type === 'p2tr' ? k.kp.tweak(b.crypto.taggedHash('TapTweak', F.toXOnly(k.pubkey))) : k.kp);
+                if (k.type === 'p2tr') p.finalizeInput(i);
+            }
+            return p;
+        };
+        T.trim = (signed) => {
+            const p = new b.Psbt({ network });
+            p.setVersion(signed.version).setLocktime(signed.locktime);
+            signed.txInputs.forEach(t => p.addInput({ hash: t.hash, index: t.index, sequence: t.sequence }));
+            signed.txOutputs.forEach(o => p.addOutput({ script: o.script, value: o.value }));
+            signed.data.inputs.forEach(({ finalScriptWitness, partialSig }, i) => {
+                if (finalScriptWitness || partialSig) p.updateInput(i, finalScriptWitness ? { finalScriptWitness } : { partialSig });
+            });
+            return p;
+        };
+    }""")
+
+    def bare_create(*kinds, shown=100000):
+        """Create through the form; shown: the amount that the page has for the first coin."""
+        said.clear()
+        prev_txs.update(dict(bare.evaluate("([kinds, shown]) => window.T.form(kinds, shown)", [list(kinds), shown])))
+        bare.fill("#feeRate", "20")
+        bare.click("#createPsbt")
+        psbt_shown(bare)
+        made = bare.evaluate("() => { T.unsigned = window._fn.lastPsbt && window._fn.lastPsbt.toBase64(); return !!T.unsigned; }")
+        if made:
+            said.clear()  # Create can ask about the fee
+        return made
+
+    def bare_combine(*files):
+        """Chooses these files and presses Combine. Returns (signed by WIF, valid final transaction, messages)."""
+        made = bare.evaluate(f"() => {{ window._fn.psbtAccumulator.length = 0; return [{', '.join(files)}].map(p => p.toBase64()); }}")
+        bare.evaluate("() => { T.signed = 0; window._fn.setStep(2); window._fn.showCard('cardBroadcast'); }")
+        bare.set_input_files("#psbtFiles", [{"name": f"signed-{i}.psbt", "mimeType": "application/octet-stream", "buffer": base64.b64decode(p)}
+                                            for i, p in enumerate(made)])
+        bare.wait_for_function("n => window._fn.psbtAccumulator.length === n", arg=len(files))
+        bare.click("#combinePsbt")
+        for _ in range(100):
+            if said or bare.evaluate("() => !!window._fn.finalTxHex"):
+                break
+            bare.wait_for_timeout(50)
+        final = bare.evaluate("() => window._fn.finalTxHex && [window._fn.finalTxHex, T.keys.map(k => ({ script: k.script, value: k.value }))]")
+        ok = bool(final) and all(bare.evaluate(SIGNATURES_VALID, final) or [False])
+        return bare.evaluate("() => T.signed"), ok, final and final[0], list(said)
+
+    def bare_valid(name, ready, files, wifs=0, asked=0):
+        signed, ok, _, told = bare_combine(*files)
+        test(f"Only signatures: {name}: valid transaction", ready and ok and signed == wifs and len(told) == asked, f"{ready} {ok} {signed} {told}")
+
+    def bare_refused(name, ready, files, *words):
+        signed, _, final, told = bare_combine(*files)
+        test(f"Only signatures: {name}: refused, no WIF used", ready and final is None and signed == 0 and len(told) == 1
+             and all(w in told[0] for w in words + ("Nothing was signed here",)), f"{ready} {signed} {final} {told}")
+
+    nested, ours = "p2sh-p2wpkh", ("p2wpkh!", "p2tr!", "p2pkh!", "p2sh-p2wpkh!")
+    for kind in ("p2wpkh", nested, "p2pkh"):
+        bare_valid(f"{kind}, alone", bare_create(kind), ["T.trim(T.sign([0]))"])
+        bare_valid(f"{kind}, three coins", bare_create(kind, kind, kind), ["T.trim(T.sign([0, 1, 2]))"])
+        for wif in ours:
+            bare_valid(f"{kind}, and a {wif[:-1]} WIF on the page", bare_create(wif, kind), ["T.trim(T.sign([1]))"], wifs=1)
+        mixed = (kind, "p2wpkh", "p2tr", "p2sh-p2wpkh!")
+        for name, files in (("another wallet's full file", ["T.trim(T.sign([0, 2]))", "T.sign([1])"]), ("that file first", ["T.sign([1])", "T.trim(T.sign([0, 2]))"])):
+            bare_valid(f"{kind} and Taproot, {name}, a WIF", bare_create(*mixed), files, wifs=1)
+        bare_valid(f"{kind}, two such files", bare_create(kind, kind), ["T.trim(T.sign([1]))", "T.trim(T.sign([0]))"])
+
+        # A bad signature is found before a WIF signs, also when the unsigned PSBT has the amount
+        for what, sign, why in (("by another key", "{ as: T.key('p2wpkh') }", "key"), ("for another transaction", "{ out: 50000 }", "not valid for this transaction")):
+            ready = bare_create("p2wpkh!", kind)
+            bad = f"T.trim(T.sign([1], {sign}))"
+            if "out" in sign:  # the signature of the other transaction, in this one
+                bad = f"(() => {{ const p = T.trim(T.created()); p.updateInput(1, {{ partialSig: T.sign([1], {sign}).data.inputs[1].partialSig }}); return p; }})()"
+            for name, files in (("", [bad]), (", with the unsigned PSBT", [bad, "T.created()"])):
+                bare_refused(f"{kind} signed {what}{name}", ready, files, "Input #2 (", why)
+                said.clear()
+
+        # Neither a row nor a cached previous transaction
+        ready = bare_create(kind)
+        bare.evaluate("() => { T.file = T.trim(T.sign([0])); window._fn.resetAll(); window._fn.rawTxCache.clear(); }")
+        bare_refused(f"{kind}, page without the coin", ready, ["T.file"], "Input #1 (", "was signed", "Add the unsigned PSBT")
+        said.clear()
+        bare_valid(f"{kind}, page without the coin, with the unsigned PSBT", ready, ["T.file", "T.created()"], asked=1)
+
+    # The page has a wrong amount: the signer, who knows better, signed over the real one
+    for kind in ("p2wpkh", nested):
+        ready = bare_create(kind, "p2wpkh!", shown=100001)
+        if kind == nested:  # its previous transaction would give the lie away at Create
+            test("Only signatures: nested SegWit with a wrong amount is refused at Create already", not ready and "100,001" in said[0], f"{said}")
+            bare_create(kind, "p2wpkh!")
+            ready = bare.evaluate("""() => { window._fn.rawTxCache.clear();
+                document.querySelector('#utxoContainer [data-utxo]').querySelectorAll('input')[2].value = '100001'; return true; }""")
+        bare_result = bare_combine("T.trim(T.sign([0], { value: 100000 }))")
+        test(f"Only signatures: {kind} over another amount than the page's: refused, no WIF used", ready and bare_result[0] == 0 and bare_result[2] is None
+             and "Input #1 (" in bare_result[3][-1] and "the amount may be wrong" in bare_result[3][-1], f"{bare_result}")
+
+    # What the file has itself stays: it is compared with the page, never replaced
+    ready = bare_create("p2wpkh", "p2wpkh!")
+    signed, _, final, told = bare_combine("(() => { const p = T.trim(T.sign([0])); p.updateInput(0, { witnessUtxo: { ...T.created().data.inputs[0].witnessUtxo, value: 99999n } }); return p; })()")
+    test("Only signatures: an amount in the file that differs from the page's is refused", ready and signed == 0 and final is None and "99,999 sats" in told[0], f"{told}")
+
+    # Multisig: this page cannot check it. With its scripts it is finalized as before, without them refused
+    wsh = bare.evaluate("""() => {
+        const b = window._bitcoin, F = window._fn, network = F.getSelectedNetwork(), made = {};
+        F.resetAll();
+        for (const how of ['p2wsh', 'p2sh', 'p2sh-p2wsh']) {
+            const keys = [0, 1].map(() => T.key('p2wpkh')), ms = b.payments.p2ms({ m: 2, pubkeys: keys.map(k => k.pubkey), network });
+            const inner = how === 'p2sh' ? ms : b.payments.p2wsh({ redeem: ms, network }), pay = how === 'p2wsh' ? inner : b.payments.p2sh({ redeem: inner, network });
+            const prev = new b.Transaction();
+            prev.addInput(keys[0].pubkey.slice(1), 0);
+            prev.addOutput(pay.output, 100000n);
+            const p = new b.Psbt({ network }).addInput({ hash: prev.getId(), index: 0, nonWitnessUtxo: prev.toBuffer(),
+                ...(how === 'p2sh' ? {} : { witnessScript: ms.output }), ...(how === 'p2wsh' ? {} : { redeemScript: inner.output }) });
+            p.addOutput({ script: window._Buffer.from(keys[0].script, 'hex'), value: 90000n });
+            keys.forEach(k => T.signInput.call(p, 0, k.kp));
+            made[how] = p;
+        }
+        T.multi = made;
+        return Object.keys(made);
+    }""")
+    for how in wsh:
+        said.clear()
+        _, _, final, told = bare_combine(f"T.multi['{how}']")
+        test(f"Only signatures: control: a complete {how} multisig file is still finalized", bool(final) and len(told) == 1, f"{told}")
+        bare.evaluate("() => window._fn.resetAll()")
+        said.clear()
+        bare_refused(f"{how} multisig without its scripts", True,
+                     [f"(() => {{ const p = T.trim(T.multi['{how}']); p.updateInput(0, {{ nonWitnessUtxo: T.multi['{how}'].data.inputs[0].nonWitnessUtxo }}); return p; }})()"],
+                     "Input #1 (", "the script behind its address is not known here", "Add the unsigned PSBT")
+    # A legacy P2SH signature does not commit to the amount: the page's own word for it is not taken
+    for shown, prev, want in ((60000, False, "its amount and address are not known here"), (100000, False, "its amount and address are not known here"),
+                              (60000, True, "60,000 sats"), (100000, True, None)):
+        bare.evaluate("""([shown, prev]) => { const F = window._fn, p = T.multi.p2sh, inp = p.data.inputs[0];
+            const tx = window._bitcoin.Transaction.fromBuffer(inp.nonWitnessUtxo), txid = tx.getId(), script = window._Buffer.from(tx.outs[0].script).toString('hex');
+            F.resetAll();
+            F.rawTxCache.clear();
+            document.getElementById('utxoContainer').innerHTML = '';
+            F.addFetchedInput(txid, 0, shown, script, F.decodeAddressFromScript(script, F.getSelectedNetwork()));
+            if (prev) F.rawTxCache.set(txid, tx.toHex());
+            T.file = T.trim(p);
+            T.file.updateInput(0, { redeemScript: inp.redeemScript }); }""", [shown, prev])
+        said.clear()
+        _, _, final, told = bare_combine("T.file")
+        test(f"Only signatures: legacy P2SH multisig, {shown:,} sats on the page, previous transaction {'known' if prev else 'unknown'}: {'refused' if want else 'finalized'}",
+             (final is None and len(told) == 1 and want in told[0] and "Input #1 (" in told[0]) if want else (bool(final) and len(told) == 1 and "Fee: 10,000 sats" in told[0]), f"{final} {told}")
+    bare.close()
 
     # ========================================================
     section("29. PSBT Accumulator List")

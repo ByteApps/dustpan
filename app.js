@@ -2867,10 +2867,10 @@
     }
 
     // Shown under the clicked button while more coins than LONG_SIGNING_COINS are
-    // signed, because signing freezes the page.
-    function showBusyNote(id, signing) {
-      document.getElementById(id).textContent = signing > LONG_SIGNING_COINS
-        ? 'The page does not respond while it signs. Leave this tab open.' : '';
+    // signed, or their signatures checked, because that freezes the page.
+    function showBusyNote(id, coins, does = 'signs') {
+      document.getElementById(id).textContent = coins > LONG_SIGNING_COINS
+        ? `The page does not respond while it ${does}. Leave this tab open.` : '';
     }
 
     function createLabel() {
@@ -2909,7 +2909,7 @@
       const button = document.getElementById('combinePsbt');
       button.disabled = !!running;
       button.textContent = (running && running.progress) || 'Combine signatures and review';
-      showBusyNote('combineBusy', running && running.signing);
+      showBusyNote('combineBusy', running && (running.signing || running.checking), running && running.checking ? 'checks' : 'signs');
       updateRemoveButton();
     }
 
@@ -4519,19 +4519,25 @@
       return out;
     }
 
-    // What is wrong with finalized input i, or null. prevouts: { script, value } or
-    // null per input. Judges the sighash type and refuses a high S itself.
-    function finalizedInputProblem(psbt, tx, i, prevouts) {
+    function hasPartialSig(input) {
+      return !isInputFinalized(input) && !!(input.partialSig && input.partialSig.length);
+    }
+
+    // What is wrong with input i, which is final or holds partial signatures, or null.
+    // prevouts: { script, value } or null per input. Judges the sighash type and refuses
+    // a high S itself. partial: the one of its partial signatures to judge.
+    function finalizedInputProblem(psbt, tx, i, prevouts, partial = null) {
       const inp = psbt.data.inputs[i];
-      const MISSING = 'was finished by the signer, but its amount and address are not known here. ' +
-        'Add the unsigned PSBT that you gave to the signer as well';
-      const SHAPE = 'was finished by the signer, but not in the way its address needs';
-      const INVALID = 'was finished by the signer with a signature that is not valid for this transaction. ' +
+      const DONE = partial ? 'was signed' : 'was finished by the signer';
+      const ADD_UNSIGNED = 'Add the unsigned PSBT that you gave to the signer as well';
+      const MISSING = `${DONE}, but its amount and address are not known here. ${ADD_UNSIGNED}`;
+      const SHAPE = partial ? 'was signed with a key that does not belong to its address' : `${DONE}, but not in the way its address needs`;
+      const INVALID = `${partial ? 'has' : `${DONE} with`} a signature that is not valid for this transaction. ` +
         'It may belong to another transaction, or the amount may be wrong';
       if (!prevouts[i]) return MISSING;
       const script = Buffer.from(prevouts[i].script), spk = script.toString('hex');
       const scriptSig = Buffer.from(inp.finalScriptSig || []);
-      const witness = inp.finalScriptWitness ? parseWitnessStack(inp.finalScriptWitness) : [];
+      let witness = inp.finalScriptWitness ? parseWitnessStack(inp.finalScriptWitness) : [];
       const ecdsa = (sig, pubkey, hashFor) => {
         const problem = ecdsaSigProblem(sig);
         if (problem) return problem;
@@ -4551,7 +4557,7 @@
         return ecc.verifySchnorr(hash, script.subarray(2), sig.slice(0, 64)) ? null : INVALID;
       }
       if (/^76a914[0-9a-f]{40}88ac$/.test(spk)) {
-        const parts = parseScript(scriptSig) || [];
+        const parts = partial ? [{ data: partial.signature }, { data: partial.pubkey }] : parseScript(scriptSig) || [];
         if (witness.length || parts.length !== 2 || !parts[0].data || !parts[1].data) return SHAPE;
         const [sig, pubkey] = parts.map(o => o.data);
         if (!isHash(pubkey, spk.slice(6, 46))) return SHAPE;
@@ -4559,42 +4565,67 @@
       }
       let program = script;
       if (isP2shScript(spk)) {
-        program = scriptSig.subarray(1);  // nested SegWit: one push, of the P2WPKH program
-        if (scriptSig[0] !== 22 || !isHash(program, spk.slice(4, 44))) program = null;
+        program = partial ? Buffer.from(inp.redeemScript || []) : scriptSig.subarray(1);  // nested SegWit: one push, of the P2WPKH program
+        if ((!partial && scriptSig[0] !== 22) || !isHash(program, spk.slice(4, 44))) program = null;
       } else if (scriptSig.length) return SHAPE;
       if (!program || program.length !== 22 || program[0] !== 0 || program[1] !== 20) {
+        if (partial) {  // multisig and the like: bitcoinjs finalizes it, if the PSBT has its scripts
+          return program && (inp.witnessScript || !/^0020[0-9a-f]{64}$/.test(program.toString('hex'))) ? null
+            : `was signed, but the script behind its address is not known here, or the key does not belong to it. ${ADD_UNSIGNED}`;
+        }
         return 'was finished by the signer, and this page can check that only for a single key: legacy (P2PKH), ' +
           'nested SegWit, native SegWit and Taproot. Add a signed file in which this input is signed but not finalized';
       }
+      if (partial) witness = [partial.signature, partial.pubkey];
       if (witness.length !== 2 || witness[1].length !== 33 || !isHash(witness[1], program.toString('hex', 2))) return SHAPE;
       const code = bitcoin.payments.p2pkh({ hash: program.subarray(2) }).output;
       return ecdsa(witness[0], witness[1], type => tx.hashForWitnessV0(i, code, BigInt(prevouts[i].value), type));
     }
 
-    // Checks every finalized input, before a key on this page is used. A missing
-    // amount and script are filled in from the page's row, because Taproot signatures
-    // and the fee limit of extractTransaction() need them. Returns an error or null.
+    // The P2WPKH program behind a P2SH script: what the input holds, or from the key that
+    // signed it or the row's key. Null unless it hashes to the script.
+    function nestedRedeemScript(inp, row, spk, network) {
+      if (!isP2shScript(spk)) return null;
+      const held = [inp.redeemScript, inp.finalScriptSig && inp.finalScriptSig.slice(1)].find(script => script && script.length === 22 &&
+        script[0] === 0 && script[1] === 20 && Buffer.from(bitcoin.crypto.hash160(script)).toString('hex') === spk.slice(4, 44));
+      if (held) return Buffer.from(held);
+      const keys = [...(inp.partialSig || []).map(sig => sig.pubkey), row && inputPubkey(row, network)];
+      return keys.map(pubkey => p2shP2wpkhRedeemScript(pubkey, spk, network)).find(Boolean) || null;
+    }
+
+    // Checks every finalized input and every partial signature, before a key on this page
+    // is used. SeedSigner returns nothing but the signatures. So a missing amount and script
+    // are filled in from the page, for the inputs still to be signed here too: signatures,
+    // finalizing and the fee limit of extractTransaction() need them. What the PSBT has
+    // itself is never replaced. A row's amount is taken only where the signature commits to
+    // it: legacy P2PKH and P2SH need the previous transaction. Returns an error or null.
     function checkFinalizedInputs(psbt) {
-      const inputs = psbt.data.inputs;
-      if (!inputs.some(isInputFinalized)) return null;
+      const inputs = psbt.data.inputs, network = getSelectedNetwork();
+      if (!inputs.some(inp => isInputFinalized(inp) || hasPartialSig(inp))) return null;
       const rows = new Map(gatherInputs().map(u => [`${u.txid}:${u.vout}`, u]));
       const outpoints = psbt.txInputs.map(txIn => `${Buffer.from(txIn.hash).reverse().toString('hex')}:${txIn.index}`);
       const problems = [];
       inputs.forEach((inp, i) => {
-        if (!isInputFinalized(inp) || inp.witnessUtxo || inp.nonWitnessUtxo) return;
+        if (inp.witnessUtxo || inp.nonWitnessUtxo) return;
         const row = rows.get(outpoints[i]), raw = rawTxCache.get(outpoints[i].split(':')[0]);
         const spk = row ? row.scriptPubKey.toLowerCase() : '';
-        if (row && row.value >= 0 && (isWitnessProgramScript(spk) || isP2shScript(spk))) {
+        if (row && row.value >= 0 && (isWitnessProgramScript(spk) || nestedRedeemScript(inp, row, spk, network))) {
           psbt.updateInput(i, { witnessUtxo: { script: hexToBytes(spk), value: BigInt(row.value) } });
         } else if (raw) psbt.updateInput(i, { nonWitnessUtxo: Buffer.from(raw, 'hex') });
       });
       const prevouts = inputs.map((inp, i) => nonWitnessPrevout(psbt, i) || inp.witnessUtxo || null);
       const tx = bitcoin.Transaction.fromBuffer(psbt.data.getTransaction());
       inputs.forEach((inp, i) => {
-        if (!isInputFinalized(inp)) return;
+        const partials = hasPartialSig(inp) ? inp.partialSig : [];
+        if (!isInputFinalized(inp) && !partials.length) return;
+        if (partials.length && prevouts[i] && !inp.redeemScript) {
+          const redeemScript = nestedRedeemScript(inp, rows.get(outpoints[i]), Buffer.from(prevouts[i].script).toString('hex'), network);
+          if (redeemScript) psbt.updateInput(i, { redeemScript });
+        }
         let problem;
-        try { problem = finalizedInputProblem(psbt, tx, i, prevouts); }
-        catch (e) { problem = `was finished by the signer, but could not be checked (${e.message || e})`; }
+        try {
+          problem = (partials.length ? partials : [null]).map(partial => finalizedInputProblem(psbt, tx, i, prevouts, partial)).find(Boolean);
+        } catch (e) { problem = `was ${partials.length ? 'signed' : 'finished by the signer'}, but could not be checked (${e.message || e})`; }
         if (problem) problems.push(`Input #${i + 1} (${outpoints[i]}) ${problem}.`);
       });
       return problems.length ? `${problems.join('\n')}\n\nNothing was signed here.` : null;
@@ -5991,9 +6022,8 @@
       const mine = combining = { session: pageSession, progress: '' };
       updateCombineButton();
       try {
-        await combineAndFinalize((text, signing) => {
-          mine.progress = text;
-          mine.signing = signing;
+        await combineAndFinalize((text, signing, checking) => {
+          Object.assign(mine, { progress: text, signing, checking });
           updateCombineButton();
         });
       } finally {
@@ -6002,15 +6032,29 @@
       }
     };
 
+    // How many inputs of the added files are signed. For the button's label only: it is read before a wait.
+    function countSignedInputs() {
+      const signed = new Set();
+      try {
+        for (const item of psbtAccumulator) {
+          bitcoin.Psbt.fromBuffer(item.data).data.inputs.forEach((inp, i) => { if (isInputSigned(inp)) signed.add(i); });
+        }
+      } catch (e) { /* Combine reads the files again and says what is wrong */ }
+      return signed.size;
+    }
+
     // It waits for the paint before anything is read, and for its question. After that
     // stopIfChanged() makes sure that what was asked about is what gets signed.
     async function combineAndFinalize(showProgress) {
       const session = pageSession;
       const rows = Array.from(document.querySelectorAll('#utxoContainer [data-utxo]'));
       const keys = rows.filter(row => !!getRowWif(row)).length;
-      const busy = psbtAccumulator.length > 0 && keys > 0 && rows.length > BUSY_LABEL_COINS;
+      const signs = psbtAccumulator.length > 0 && keys > 0 && rows.length > BUSY_LABEL_COINS;
+      const checks = signs ? 0 : countSignedInputs();
+      const busy = signs ? [signingLabel(keys), keys]
+        : checks > BUSY_LABEL_COINS ? [`Checking ${checks.toLocaleString('en-US')} signatures…`, 0, checks] : null;
       if (busy) {
-        showProgress(signingLabel(keys), keys);
+        showProgress(...busy);
         await afterPaint();
         if (pageSession !== session) return;
       }
@@ -6065,7 +6109,7 @@
           const answer = await askAll([[question, `${signers.length ? 'Sign' : 'Finalize'} this transaction`, 'Go back']], before, nothing);
           if (answer === false && !intentSnapshot) throw new Error('Combine cancelled: destinations/amounts were not confirmed.');
           if (!answer) return;
-          if (busy) showProgress(signingLabel(keys), keys);
+          if (busy) showProgress(...busy);
           await afterPaint();  // the dialog is gone before signing freezes the page
           if (stopIfChanged(before, nothing)) return;
           // A previous transaction can have arrived meanwhile and contradict an amount.

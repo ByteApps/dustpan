@@ -157,9 +157,20 @@ attaches it from the WIF for uploaded PSBTs that lack it. The helper verifies
 wrong key never attaches a bogus script.
 
 ## Inputs a Signer Has Finalized
-Passport Prime finalizes all its inputs; SeedSigner returns Taproot inputs with only `finalScriptWitness`.
-`checkFinalizedInputs()` runs before any WIF signs: exact shape and a valid signature for this transaction, single-key
-types only. Missing UTXO data comes from the page row or `rawTxCache`, else Combine refuses and asks for the unsigned PSBT.
+Passport Prime finalizes all its inputs. SeedSigner strips the PSBT it returns: of a Taproot input only `finalScriptWitness` is left, of
+any other only the partial signatures, without amount, script, `redeemScript` or key origin. (It also refuses a PSBT with more than one kind of coin.)
+`checkFinalizedInputs()` runs before any WIF signs, on final inputs and on partial signatures, whether or not data was missing:
+
+- **Missing UTXO data comes from the page row or `rawTxCache`**, for every input as soon as one is signed, so also for a WIF input that
+  the signer left empty. The row's amount is used only for SegWit, whose signatures commit to it. A P2SH coin counts as nested SegWit only
+  when its P2WPKH `redeemScript` is known and hashes to its script (`nestedRedeemScript()`: from the input, the signing key or the row's key).
+  P2PKH and any other P2SH take only the previous transaction. What the PSBT has itself is never replaced. If a signed input stays
+  without, Combine refuses and asks for the unsigned PSBT.
+- **A missing `redeemScript`** of nested SegWit is attached only when it hashes to the script, from the key that signed or else the row's key.
+- **Final inputs**: exact shape and a valid signature for this transaction, single-key types only.
+- **Partial signatures** of single-key coins: the address's own key, and valid for this transaction and amount. Multisig is left
+  to bitcoinjs as before, but is refused when its scripts are missing. `tapKeySig` is not verified here (only its sighash).
+
 `finalizeRemainingInputs()` finalizes the rest; never call `finalizeAllInputs()` on uploads.
 
 ## Sighash Policy (hard block, no override)

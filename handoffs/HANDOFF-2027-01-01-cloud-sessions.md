@@ -63,7 +63,11 @@ fee rate on legacy coins.
 ## Open
 
 1. **Real devices, blocked on the owner.** Never tried: a phone's camera, a Coldcard Q by QR code, SeedSigner, a real Passport
-   Prime. The tests use simulators or the maker's signing code. Next step: one small testnet4 sweep with each.
+   Prime. On 2027-01-02 eleven regtest sweeps went by QR pictures only, read from the page's and the device's screen: the Q1
+   simulator (1 and 7 coins), SeedSigner's own code (BIP84, BIP86, BIP49, as UR and as BBQr) and Passport Prime's signer (BIP84,
+   BIP86, BIP49; its codes were drawn by SeedSigner's encoder). They found three faults, fixed in #53. What they cannot show: a
+   lens, glare, focus, a small screen, the devices' menus, and Prime's own QR codes and export. Without the previous
+   transaction, Prime's strict check refuses BIP84 coins. Next step: one small testnet4 sweep with each.
 2. **A click on Combine that did nothing, once.** In one full cloud run on `051bcb5` the check "offline: a sweep signed by
    SeedSigner is scanned as UR and combined" (`unit`) failed: no error, no result. About 440 repetitions did not show it again,
    so the cause is unknown, and a fault of the page is not ruled out. Since #45 a failure prints where the click landed.
