@@ -1,12 +1,14 @@
 /**
  * Pure JavaScript decoder and encoder for UR codes, the animated QR codes in which SeedSigner,
- * Passport and others show a signed PSBT and scan an unsigned one. Zero external dependencies.
+ * Passport and others show a signed PSBT and scan an unsigned one, and in which SeedSigner shows the
+ * public key of an account. Zero external dependencies.
  *
  * Written from the specifications of Blockchain Commons:
  *   BCR-2020-005  Uniform Resources (ur:type/... and ur:type/seq-len/...)
  *   BCR-2020-012  Bytewords (minimal style: first and last letter of each word)
  *   BCR-2024-001  Multipart UR (fountain codes)
  *   BCR-2020-006  crypto-psbt (a CBOR byte string)
+ *   BCR-2020-015  crypto-account, with BCR-2020-010 (crypto-output) and BCR-2020-007 (crypto-hdkey)
  * The random numbers and the order of the draws follow their reference bc-ur (BSD-2-Clause-Patent),
  * as every decoder and encoder must; no code was copied from it or from its ports.
  *
@@ -21,6 +23,8 @@ const URDecoder = (function () {
   const MAX_PARTS = 4000;   // 2 MB in parts of 525 bytes
   const MAX_BYTES = 2 * 1024 * 1024;
   const PSBT_TYPES = ['crypto-psbt', 'psbt', 'bytes'];  // each is a CBOR byte string
+  const ACCOUNT_TYPES = ['crypto-account'];
+  const MAX_ACCOUNT_BYTES = 10000;  // SeedSigner's have about 100 to 700
 
   // The message is one of the reasons below, never scanned data.
   class Refused extends Error {}
@@ -95,7 +99,7 @@ const URDecoder = (function () {
   // CBOR: only what a UR needs, in its one deterministic form
   // ============================================================
 
-  const UINT = 0, BYTES = 2, ARRAY = 4;
+  const UINT = 0, BYTES = 2, TEXT = 3, ARRAY = 4, MAP = 5, TAG = 6, SIMPLE = 7;
 
   function cborReader(bytes) {
     let pos = 0;
@@ -112,15 +116,38 @@ const URDecoder = (function () {
       if (value < [24, 0x100, 0x10000][info - 24]) refuse('unreadable');  // not the shortest form
       return value;
     }
+    function string(major) {
+      const length = head(major);
+      if (length > bytes.length - pos) refuse('unreadable');
+      pos += length;
+      return bytes.subarray(pos - length, pos);
+    }
+    // Any item that an account can hold, at most `depth` deep: a number, a Uint8Array, an array,
+    // a Map with numbers as keys, { tag, content } or a boolean. What a text says is not kept.
+    function value(depth) {
+      if (!depth || pos >= bytes.length) refuse('unreadable');
+      const major = bytes[pos] >> 5;
+      if (major === BYTES) return string(BYTES);
+      if (major === TEXT) { string(TEXT); return null; }
+      const n = head(major);
+      if (major === UINT) return n;
+      if (major === TAG) return { tag: n, content: value(depth - 1) };
+      if (major === SIMPLE && (n === 20 || n === 21)) return n === 21;
+      if (major !== ARRAY && major !== MAP) refuse('unreadable');
+      const items = [], map = new Map();
+      for (let i = 0; i < n; i++) {
+        if (major === ARRAY) { items.push(value(depth - 1)); continue; }
+        const key = head(UINT);
+        if (map.has(key)) refuse('unreadable');
+        map.set(key, value(depth - 1));
+      }
+      return major === ARRAY ? items : map;
+    }
     return {
       uint: () => head(UINT),
       array: () => head(ARRAY),
-      bytes() {
-        const length = head(BYTES);
-        if (length > bytes.length - pos) refuse('unreadable');
-        pos += length;
-        return bytes.subarray(pos - length, pos);
-      },
+      bytes: () => string(BYTES),
+      value: () => value(16),
       end() { if (pos !== bytes.length) refuse('unreadable'); },
     };
   }
@@ -344,9 +371,100 @@ const URDecoder = (function () {
     return frame;
   }
 
+  // ============================================================
+  // An account: descriptors, each with the public key of the account
+  // ============================================================
+
+  const HDKEY = 303, KEYPATH = 304, COIN_INFO = 305, ECKEY = 306, OUTPUT = 308;
+  // The script tags around a key, from the outside in: 400 sh, 404 wpkh, 409 tr
+  const ADDRESS_TYPES = { '404': 'p2wpkh', '400,404': 'p2sh-p2wpkh', '409': 'p2tr' };
+  const MULTISIG = [406, 407, 410];  // multi, sortedmulti, cosigner
+  const SECRETS = [300, 301, 309];   // seed, seed words, a share of a seed
+
+  const isBytes = (item, length) => item instanceof Uint8Array && item.length === length;
+
+  // Whether a private key or a seed is anywhere in there: the whole code is then refused, used or not
+  function holdsPrivateKey(item) {
+    if (Array.isArray(item)) return item.some(holdsPrivateKey);
+    if (item instanceof Map) return [...item.values()].some(holdsPrivateKey);
+    if (!item || item.content === undefined) return false;
+    const content = item.content, tag = item.tag > 40000 ? item.tag - 40000 : item.tag;  // the newer tags are 40300 and so on
+    if (SECRETS.includes(tag)) return true;
+    if ((tag === HDKEY || tag === ECKEY) && content instanceof Map) {
+      const data = content.get(3);
+      if (content.get(2) || (tag === HDKEY && (content.get(1) || isBytes(data, 32) || (isBytes(data, 33) && !data[0])))) return true;
+    }
+    return holdsPrivateKey(content);
+  }
+
+  // { type, testnet, key, chainCode, xfp, parent, path }, or { multisig } for one that is no single key
+  function readDescriptor(item, master) {
+    const scripts = [];
+    if (item && item.tag === OUTPUT) item = item.content;
+    while (item && item.tag >= 400 && item.tag <= 410) {
+      scripts.push(item.tag);
+      item = item.content;
+    }
+    const type = ADDRESS_TYPES[scripts.join()];
+    if (!type || !item || item.tag !== HDKEY) {
+      // SeedSigner shows its key for a multisig as wsh(key) or sh(key): then the path tells, 48h or 45h
+      const parts = item?.content?.get?.(6)?.content?.get?.(1), purpose = Array.isArray(parts) ? parts[0] : null;
+      return { multisig: purpose === 48 || purpose === 45 || scripts.some(tag => MULTISIG.includes(tag)) };
+    }
+
+    const tagged = (number, tag) => {
+      const part = item.content.get(number);
+      if (!part || part.tag !== tag || !(part.content instanceof Map)) refuse('unreadable');
+      return part.content;
+    };
+    if (!(item.content instanceof Map)) refuse('unreadable');
+    const key = item.content.get(3), chainCode = item.content.get(4), parent = item.content.get(8) ?? 0;
+    if (!isBytes(key, 33) || !isBytes(chainCode, 32) || !Number.isInteger(parent)) refuse('unreadable');
+    if (item.content.has(7)) refuse('unreadable');  // other addresses than 0/i and 1/i
+    const coin = item.content.has(5) ? tagged(5, COIN_INFO) : new Map();
+    const network = coin.get(2) ?? 0;
+    if ((coin.get(1) ?? 0) !== 0 || (network !== 0 && network !== 1)) refuse('unreadable');  // not Bitcoin
+
+    const origin = tagged(6, KEYPATH), parts = origin.get(1), path = [];
+    if (!Array.isArray(parts) || parts.length % 2) refuse('unreadable');
+    for (let i = 0; i < parts.length; i += 2) {
+      if (!Number.isInteger(parts[i]) || parts[i] >= 0x80000000 || typeof parts[i + 1] !== 'boolean') refuse('unreadable');
+      path.push({ index: parts[i], hardened: parts[i + 1] });
+    }
+    const source = origin.get(2) ?? master;
+    if ((origin.get(3) ?? path.length) !== path.length || (master ?? source) !== source) refuse('contradiction');
+    if (source !== undefined && !Number.isInteger(source)) refuse('unreadable');
+    return { type, testnet: network === 1, key: key.slice(), chainCode: chainCode.slice(), path,
+      xfp: (source ?? 0).toString(16).padStart(8, '0'), parent };
+  }
+
+  /**
+   * The bytes of a complete crypto-account. Returns { keys, multisig }: one key for each descriptor
+   * with a single key and a type of address that Dustpan knows, and whether there is a multisig one;
+   * or { refused: 'unreadable' | 'private-key' | 'contradiction' }. Never throws. xfp is the
+   * fingerprint of the master key in 8 hex digits, 00000000 when the code does not say.
+   * That the key belongs to its path, and the path to the type, is for the caller to check.
+   */
+  function readAccount(bytes) {
+    try {
+      if (bytes.length > MAX_ACCOUNT_BYTES) refuse('unreadable');
+      const cbor = cborReader(bytes), account = cbor.value();
+      cbor.end();
+      if (holdsPrivateKey(account)) refuse('private-key');
+      if (!(account instanceof Map) || !Array.isArray(account.get(2))) refuse('unreadable');
+      const found = account.get(2).map(item => readDescriptor(item, account.get(1)));
+      return { keys: found.filter(item => item.type), multisig: found.some(item => item.multisig) };
+    } catch (err) {
+      return { refused: err instanceof Refused ? err.message : 'unreadable' };
+    }
+  }
+
   const isPsbt = bytes => [0x70, 0x73, 0x62, 0x74, 0xff].every((byte, i) => bytes[i] === byte);
 
-  function create() {
+  // For a PSBT, or with 'account' for an account: the bytes are then for readAccount()
+  function create(content = 'psbt') {
+    const forAccount = content === 'account';
+    const types = forAccount ? ACCOUNT_TYPES : PSBT_TYPES;
     let current = null;    // { id, parts }: the message being put together
     let stranger = null;   // the last frame, when it belongs to another message
     let failed = null;     // { id, seqNum, reason }: the frame that completed a message without a PSBT
@@ -359,6 +477,7 @@ const URDecoder = (function () {
     }
 
     function unwrap(type, message, total) {
+      if (forAccount) return { state: 'complete', type, bytes: message.slice(), total };
       const cbor = cborReader(message);
       const bytes = cbor.bytes().slice();
       cbor.end();
@@ -399,7 +518,7 @@ const URDecoder = (function () {
         if (message) {
           try {
             const result = unwrap(frame.type, message, frame.total);
-            if (!isPsbt(result.bytes)) failed = { id: frame.message, seqNum: frame.seqNum, reason: 'other-content' };
+            if (!forAccount && !isPsbt(result.bytes)) failed = { id: frame.message, seqNum: frame.seqNum, reason: 'other-content' };
             return result;
           } catch (err) {
             if (!(err instanceof Refused)) throw err;
@@ -416,7 +535,7 @@ const URDecoder = (function () {
      * One scanned text. Returns one of
      *   { state: 'progress', type, recovered, useful, total }
      *   { state: 'complete', type, bytes, total }
-     *   { state: 'other-type', type }              nothing that can hold a PSBT
+     *   { state: 'other-type', type }              nothing that can hold what is wanted
      *   { state: 'refused', reason }               'unreadable' | 'damaged' | 'other-content' | 'too-large'
      * The parts collected so far are dropped when all are there, also if the whole is 'damaged'
      * (wrong checksum) or has 'other-content' (right checksum, but not one byte string), and when
@@ -429,7 +548,7 @@ const URDecoder = (function () {
       try {
         const lower = text.toLowerCase();
         const named = /^ur:([a-z0-9-]{1,40})\//.exec(lower);
-        result = named && !PSBT_TYPES.includes(named[1])
+        result = named && !types.includes(named[1])
           ? { state: 'other-type', type: named[1] }
           : take(parseFrame(lower));
       } catch (err) {
@@ -509,6 +628,7 @@ const URDecoder = (function () {
   return Object.freeze({
     create,
     createEncoder,
+    readAccount,
     isUR: text => typeof text === 'string' && /^ur:/i.test(text),
     MAX_PARTS, MAX_BYTES,
     // For the tests

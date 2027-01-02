@@ -13,6 +13,7 @@ Usage:
     python3 tests/test_psbt_builder.py --headed      # visible browser
 """
 
+import base64
 import hashlib
 import http.server
 import json
@@ -177,6 +178,54 @@ def ur_sweep(pg, sweep, start=0):
                 tx.hashForWitnessV1(i, scripts, values, 0), scripts[i].slice(2), input.witness[0])) };
     }""", sweep)
     return {"unsigned": unsigned, "texts": texts, "items": items, "final": final}
+
+
+def account_vectors():
+    with open(os.path.join(_TEST_DIR, "fixtures", "account_vectors.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def bbqr_parts(data, kind, count, encoding="Z"):
+    """BBQr frames made here from the specification, not by the library that reads them."""
+    if encoding == "Z":
+        packer = zlib.compressobj(9, zlib.DEFLATED, -10)
+        data = packer.compress(data) + packer.flush()
+    step = math.ceil(len(data) / count / 5) * 5  # 5 bytes are 8 letters
+    digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    parts = [data[i:i + step] for i in range(0, len(data), step)]
+    two = lambda n: digits[n // 36] + digits[n % 36]
+    return [f"B${encoding}{kind}{two(len(parts))}{two(i)}"
+            + (part.hex().upper() if encoding == "H" else base64.b32encode(part).decode().rstrip("=")) for i, part in enumerate(parts)]
+
+
+def film(pg, frames):
+    """A camera that sees these QR codes, one after the other, again and again."""
+    pg.evaluate("""frames => {
+        const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d');
+        canvas.width = canvas.height = 720;
+        const codes = frames.map(f => QRGenerator.generateQR(f, QRGenerator.EC_L));
+        let i = 0;
+        const draw = () => {
+            const code = codes[i++ % codes.length], size = Math.floor(720 / (code.length + 8));
+            ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 720, 720);
+            QRGenerator.qrToCanvas(code, ctx, 4 * size, 4 * size, size, 0);
+        };
+        draw();
+        clearInterval(window._film);
+        window._film = setInterval(draw, 200);
+        navigator.mediaDevices.getUserMedia = async () => canvas.captureStream(30);
+    }""", frames)
+
+
+def own_page(page, base_url, dialogs):
+    """A page of its own, with mempool.space mocked; its messages go to `dialogs`."""
+    pg = page.context.new_page()
+    pg.add_init_script("window.__TEST_MODE__ = true;")
+    on_dialog(pg, lambda d: (dialogs.append(d.message), d.accept()))
+    pg.route("**/*mempool.space/**", lambda route, req: route.fulfill(status=404, body="not found"))
+    pg.route("**/blocks/tip/height", lambda route, req: route.fulfill(status=200, content_type="text/plain", body="900000"))
+    open_settled(pg, base_url)
+    return pg
 
 
 # ============================================================
@@ -2310,7 +2359,7 @@ def run_tests(page, base_url):
     boxes = [b for texts in (frames[:3], [account], ["ur:crypto-sskr/aeae"], ["ur:crypto-multi-accounts/aeae"], ["ur:crypto-output/aeae"], ["ur:crypto-hdkey/aeae"], ["ur:constructor/aeae"],
                              ur["text_bytes_type"] + ur["text_bytes_type"][-1:], [too_large["4 GB"]],
                              ["UR:CRYPTO-PSBT/1-3/AE"], poisoned, odd_frames["an array"],
-                             ["B$2P0200AAAA"], ["Hello World"]) for b in cancel_box(texts)]
+                             ["B$2P0200AAAA"], ["B$2J0200AAAA"], ["B$HP0100AAAA"], ["B$HT0100AAAA"], ["Hello World"]) for b in cancel_box(texts)]
     test("Scanner at 360 px: Cancel Scan is 44 px high and never moves",
          len({tuple(b) for b in boxes}) == 1 and boxes[0][1] >= 44, f"{sorted({tuple(b) for b in boxes})}")
     page.set_viewport_size(before)
@@ -2352,6 +2401,129 @@ def run_tests(page, base_url):
     test("UR sweep: combined into a final transaction with two valid signatures",
          done["final"] == {"outs": [sweep["output"]["value"]], "signed": [True, True]}, f"{done['final']} {sweep_said}")
     sweep_page.close()
+
+    # ========================================================
+    section("28c. BBQr: the transaction that a Coldcard Q finalized")
+    # ========================================================
+    # Above 920 bytes a Coldcard Q shows a finalized transaction as BBQr of type T, not as hex.
+    said = []
+    cc = own_page(page, base_url, said)
+    posts = []
+    cc.route("**/api/tx", lambda route, req: (posts.append(req.post_data), route.fulfill(
+        status=200, content_type="text/plain", body=txid_of(req.post_data))))
+
+    def cc_state():
+        return cc.evaluate("""() => ({ hex: window._fn.finalTxHex, list: window._fn.psbtAccumulator.map(i => i.label),
+            said: document.getElementById('qrScanProgress').textContent, bar: document.getElementById('qrProgressBar').style.width,
+            send: document.getElementById('broadcastSection').style.display !== 'none', off: document.getElementById('broadcastTx').disabled })""")
+
+    def cc_scan(frames):
+        """What the page says after each frame; the last one is waited for."""
+        out = []
+        for frame in frames:
+            cc.evaluate("async f => { await window._fn.handleScannedQR(f, []); }", frame)
+            out.append(cc_state())
+        return out
+
+    def cc_create():
+        cc.evaluate("() => { window._fn.stopQrScanner(); window._fn.resetAll(); }")
+        cc.select_option("#network", "testnet")
+        cc.evaluate("""() => {
+            const net = window._fn.getSelectedNetwork(), B = window._Buffer, b = window._bitcoin;
+            document.getElementById('utxoContainer').innerHTML = '';
+            document.getElementById('outputContainer').innerHTML = '';
+            window._keys = Array.from({ length: 7 }, () => window._ECPair.makeRandom({ network: net }));
+            window._keys.forEach((k, i) => { const p = b.payments.p2wpkh({ pubkey: k.publicKey, network: net });
+                window._fn.addFetchedInput((i + 10).toString(16).repeat(32).padStart(64, '0').slice(-64), i, 50000, B.from(p.output).toString('hex'), p.address); });
+            window._fn.addOutput(null, 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx', 349000);
+            document.querySelectorAll('.tip-preset').forEach(x => x.classList.remove('active'));
+            document.querySelector('.tip-preset[data-pct="0"]').classList.add('active');
+            document.getElementById('tipSats').value = '';
+        }""")
+        cc.fill("#feeRate", "2")
+        said.clear()
+        cc.click("#createPsbt")
+        psbt_shown(cc)
+        # The device: signs every coin of the unsigned PSBT and makes the transaction
+        made = cc.evaluate("""() => {
+            const b = window._bitcoin, B = window._Buffer, unsigned = window._fn.lastPsbt.toBase64(), net = window._fn.getSelectedNetwork();
+            const sign = (type, change) => {
+                let p = b.Psbt.fromBase64(unsigned, { network: net });
+                if (change) { const q = new b.Psbt({ network: net }); q.setLocktime(p.locktime); p.txInputs.forEach((t, i) => q.addInput({ hash: t.hash, index: t.index,
+                    sequence: t.sequence, witnessUtxo: p.data.inputs[i].witnessUtxo })); q.addOutput({ script: p.txOutputs[0].script, value: p.txOutputs[0].value - 1n }); p = q; }
+                window._keys.forEach((k, i) => { if (type !== 1) p.updateInput(i, { sighashType: type }); p.signInput(i, k, [type]); });
+                correct = correct && p.validateSignaturesOfAllInputs((pubkey, hash, sig) => window._ecc.verify(hash, pubkey, sig));
+                p.finalizeAllInputs();
+                return p.extractTransaction(true);
+            };
+            let correct = true;
+            const good = sign(1), legacy = sign(1);
+            legacy.ins[2].script = B.concat(legacy.ins[2].witness.map(item => B.from([item.length, ...item])));
+            legacy.ins[2].witness = [];
+            return { unsigned, good: good.toHex(), other: sign(1, true).toHex(), weak: sign(0x81).toHex(), legacy: legacy.toHex(), correct };
+        }""")
+        cc.evaluate("() => window._fn.showCard('cardBroadcast')")
+        return made
+
+    device = cc_create()
+    good = bytes.fromhex(device["good"])
+    test("BBQr T: setup: 7 coins, correctly signed, above the 920 bytes of a plain hex code", device["correct"] and len(good) > 920 and not said, f"{len(good)} {said}")
+    for name, why in (("other", "does not match the transaction you created"), ("weak", "SIGHASH_ALL|ANYONECANPAY"), ("legacy", "scriptSig instead of a witness")):
+        told = []
+        for frames in (bbqr_parts(bytes.fromhex(device[name]), "T", 3), [device[name].upper()]):
+            said.clear()
+            state = cc_scan(frames)[-1]
+            told.append(list(said))
+            test(f"BBQr T: {name}: refused, nothing kept ({'BBQr' if len(frames) > 1 else 'plain hex'})", state["hex"] is None and not state["send"]
+                 and state["list"] == [] and state["said"] == "Scanned transaction rejected." and len(said) == 1 and why in said[0], f"{state} {said}")
+        test(f"BBQr T: {name}: the same message as for the plain hex code", told[0] == told[1], f"{told}")
+    said.clear()
+    film(cc, bbqr_parts(good, "T", 4))
+    cc.click("#scanQrBtn")
+    try:
+        cc.wait_for_function("() => window._fn.finalTxHex", timeout=20000)
+    except Exception:
+        pass
+    state = cc_state()
+    test("BBQr T: filmed with the camera: taken as the final transaction, not listed as a PSBT", state["hex"] == device["good"] and state["list"] == []
+         and state["send"] and state["said"] == "Signed transaction scanned!" and not said, f"{state} {said}")
+    test("BBQr T: the camera is off", cc.evaluate("() => document.getElementById('qrScannerArea').style.display") == "none")
+    cc.click("#broadcastTx")
+    cc.wait_for_timeout(300)
+    test("BBQr T: the Send button sends that transaction once", posts == [device["good"]] and not said, f"{len(posts)} {said}")
+
+    device = cc_create()
+    good = bytes.fromhex(device["good"])
+    cc.evaluate("() => { window._off = []; const b = document.getElementById('broadcastTx'); new MutationObserver(() => window._off.push(b.disabled)).observe(b, { attributes: true }); }")
+    state = cc_scan(bbqr_parts(good, "T", 1, "H"))[-1]
+    test("BBQr T: the Send button waits before it can be pressed", state["hex"] == device["good"] and state["off"], f"{state}")
+    test("BBQr T: also without compression (base32)", cc_create() and cc_scan(bbqr_parts(b"\x02\0\0\0junk", "T", 1, "2"))[-1]["said"] == "Scanned transaction rejected."
+         and "could not decode" in said[-1], f"{said}")
+
+    # Other content, and two codes at once
+    cc.evaluate("() => { window._fn.stopQrScanner(); window._fn.resetAll(); }")
+    said.clear()
+    psbt = base64.b64decode(device["unsigned"])
+    run = cc_scan(bbqr_parts(b"{}" * 300, "J", 2, "H"))
+    test("BBQr of another type: said plainly, nothing listed", [r["said"] for r in run] == ["This QR code is not a signed transaction. Show the signed transaction on the device."] * 2
+         and run[-1]["list"] == [], f"{run[-1]}")
+    run = cc_scan(bbqr_parts(good, "P", 2))
+    test("BBQr P without the magic bytes of a PSBT: not listed", run[-1]["list"] == [] and run[-1]["bar"] == "0%"
+         and run[-1]["said"] == "This QR code holds other data, not a PSBT.", f"{run[-1]}")
+    run = cc_scan(bbqr_parts(psbt, "T", 2))
+    test("BBQr T that holds no transaction: not taken", run[-1]["hex"] is None and run[-1]["list"] == []
+         and run[-1]["said"] == "This QR code holds other data, not a signed transaction.", f"{run[-1]}")
+    tx3, tx4, psbt3 = bbqr_parts(good, "T", 3), bbqr_parts(good, "T", 4), bbqr_parts(psbt, "P", 3)
+    run = cc_scan([tx3[0], tx3[1], "B$HJ0100AA", psbt3[2], psbt3[0], psbt3[1]])
+    test("BBQr: parts of another type are never mixed, and the new code is read whole", [r["said"] for r in run[3:5]] == ["Scanned 1 of 3 parts", "Scanned 2 of 3 parts"]
+         and run[-1]["list"] == ["BBQr scan (3 parts, PSBT)"] and run[-1]["hex"] is None, f"{run[-1]}")
+    test("BBQr P: the PSBT is listed byte for byte", cc.evaluate("() => window._Buffer.from(window._fn.psbtAccumulator[0].data).toString('base64')") == device["unsigned"])
+    run = cc_scan([tx3[0], tx3[1], tx4[2]])
+    test("BBQr: another number of parts starts anew", run[-1]["said"] == "Scanned 1 of 4 parts", f"{run[-1]}")
+    changed = bbqr_parts(bytes.fromhex(device["weak"]), "T", 4)
+    run = cc_scan([tx4[0], tx4[2], changed[2]])
+    test("BBQr: another content for the same part starts anew", run[-1]["said"] == "Scanned 1 of 4 parts", f"{run[-1]}")
+    cc.close()
 
     # ========================================================
     section("29. PSBT Accumulator List")
@@ -2778,6 +2950,334 @@ def run_tests(page, base_url):
     cancel_btn = page.evaluate('() => !!document.getElementById("cancelFetchScanBtn")')
     test("cancelFetchScanBtn exists", cancel_btn == True, f"got {cancel_btn}")
 
+
+    # ========================================================
+    section("35b. Fetch QR Scanner: SeedSigner's xpub, static and animated")
+    # ========================================================
+    # Made by SeedSigner's own encoder classes (tests/fixtures/make_account_vectors.py)
+    acc = account_vectors()
+    XFP = acc["xfp"]
+    said = []
+    ss = own_page(page, base_url, said)
+    asked = []
+    first_of = {v["first"] for n in ("testnet", "mainnet") for v in acc[n].values()}
+
+    def ss_utxos(route, request):
+        addr = request.url.split("/address/")[1].split("/")[0]
+        asked.append(addr)
+        txid = hashlib.sha256(addr.encode()).hexdigest()
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(
+            [{"txid": txid, "vout": 0, "value": 50000, "status": {"confirmed": True}}] if addr in first_of else []))
+    ss.route("**/address/*/utxo", ss_utxos)
+
+    def ss_reset(network="testnet"):
+        ss.evaluate("() => { window._fn.stopFetchQrScanner(); document.getElementById('hdImportOverlay').style.display = 'none'; window._fn.resetAll(); }")
+        ss.select_option("#network", network)
+        said.clear()
+
+    def ss_state():
+        return ss.evaluate("""() => ({ open: document.getElementById('hdImportOverlay').style.display === 'flex',
+            asksType: document.getElementById('hdImportStepType').style.display !== 'none', badge: document.getElementById('hdTypeBadge').textContent,
+            first: document.querySelector('#hdAddrList .hd-addr')?.textContent, field: document.getElementById('fetchAddress').value,
+            status: document.getElementById('fetchStatus').textContent, scan: document.getElementById('fetchScanProgress').textContent,
+            labels: [...document.querySelectorAll('.xpub-xfp')].map(i => i.value), rows: [...document.querySelectorAll('#utxoContainer .hw-xfp')].map(i => i.value),
+            paths: [...document.querySelectorAll('#utxoContainer .hw-path')].map(i => i.value) })""")
+
+    def ss_paste(text):
+        ss.fill("#fetchAddress", text)
+        ss.click("#fetchUtxosBtn")
+        return ss_state()
+
+    def ss_scan(*frames):
+        for frame in frames:
+            ss.evaluate("f => window._fn.handleFetchScannedQR(f)", frame)
+        return ss_state()
+
+    def ss_import():
+        ss.click("#hdAddrList input >> nth=0")
+        ss.click("#hdImportGo")
+        ss.wait_for_selector("#hdImportOverlay", state="hidden", timeout=15000)
+        return ss_state()
+
+    BADGE = {"p2wpkh": "Native SegWit", "p2tr": "Taproot", "p2sh-p2wpkh": "Nested SegWit"}
+    for network in ("testnet", "mainnet"):
+        for kind, v in acc[network].items():
+            for how, frames in (("static", [v["static"]]), (f"animated, {v['parts']} parts", v["frames"][:v["parts"]])):
+                ss_reset(network)
+                r = ss_scan(*frames)
+                test(f"SeedSigner {network} {kind}, {how}: the address list opens with the right type and address",
+                     r["open"] and not r["asksType"] and r["badge"] == BADGE[kind] and r["first"] == v["first"] and r["field"] == v["static"], f"{r}")
+                r = ss_import()
+                test(f"SeedSigner {network} {kind}, {how}: the fingerprint is filled in, the path is the one of the code",
+                     r["labels"] == [XFP] and r["rows"] == [XFP] and r["paths"] == [v["path"].replace("h", "'") + "/0/0"] and r["field"] == "", f"{r}")
+    test("SeedSigner: no other address was ever asked for", set(asked) == first_of, f"{set(asked) - first_of}")
+
+    # From the camera to a PSBT, with the buttons: nothing is typed
+    for network, kind in (("testnet", "p2wpkh"), ("testnet", "p2tr")):
+        ss_reset(network)
+        v = acc[network][kind]
+        film(ss, v["frames"][2:])  # some plain parts are missed: mixed ones stand in for them
+        ss.click("#fetchScanQrBtn")
+        try:
+            ss.wait_for_selector("#hdImportDialog", state="visible", timeout=20000)
+        except Exception:
+            pass
+        r = ss_state()
+        test(f"SeedSigner {kind}, filmed: the address list opens and the camera is off", r["open"] and r["first"] == v["first"]
+             and ss.evaluate("() => document.getElementById('fetchScannerArea').style.display") == "none", f"{r}")
+        ss_import()
+        ss.evaluate("""a => { document.getElementById('softwareSignerOverride').checked = false; document.getElementById('outputContainer').innerHTML = '';
+            window._fn.addOutput(null, a, 49000); document.querySelectorAll('.tip-preset').forEach(b => b.classList.remove('active'));
+            document.querySelector('.tip-preset[data-pct="0"]').classList.add('active'); document.getElementById('tipSats').value = ''; }""", TESTNET_P2WPKH)
+        ss.fill("#feeRate", "1")
+        ss.click("#createPsbt")
+        psbt_shown(ss)
+        origin = ss.evaluate("""() => { const i = window._fn.lastPsbt?.data.inputs[0], d = (i?.bip32Derivation || i?.tapBip32Derivation || [])[0];
+            return d && [window._Buffer.from(d.masterFingerprint).toString('hex'), d.path]; }""")
+        test(f"SeedSigner {kind}: the PSBT carries the device's own key origin", origin == [XFP, v["path"].replace("h", "'") + "/0/0"], f"{origin} {said}")
+
+    # Typed or pasted
+    vpub = acc["testnet"]["p2wpkh"]["static"]
+    bare = vpub.split("]")[1]
+    for name, text in (("h", vpub), ("’", vpub.replace("h/", "’/").replace("h]", "’]")), ("′", vpub.replace("h/", "′/").replace("h]", "′]")), ("'", vpub.replace("h/", "'/").replace("h]", "']")), ("capital letters in the fingerprint", vpub.replace(XFP, XFP.upper()))):
+        ss_reset()
+        ss_paste(f"  {text} ")
+        r = ss_import()
+        test(f"pasted key with origin ({name}): imported with the fingerprint", r["labels"] == [XFP] and r["rows"] == [XFP] and r["field"] == "", f"{r}")
+    ss_reset()
+    r = ss_scan(*[f for f in acc["one_part"]["frames"]])
+    test("SeedSigner, high density: 2 parts", r["open"] and r["first"] == acc["testnet"]["p2wpkh"]["first"], f"{r}")
+    ss.click("#hdImportCancel")
+    ss_paste(bare)
+    r = ss_import()
+    test("a cancelled import leaves no fingerprint for the plain key", r["labels"] == [""] and r["rows"] == [""], f"{r}")
+    ss.evaluate("() => document.querySelectorAll('#hdAddrList input').forEach(i => { i.checked = false; })")
+    first_of.add("tb1qd7spv5q28348xl4myc8zmh983w5jx32cjhkn97")  # 0/1 of the same account
+    ss_paste(vpub)
+    ss.click("#hdAddrList input >> nth=1")
+    r = ss_import()
+    test("the fingerprint of a later scan reaches the coins that were there before", r["labels"] == [XFP] * 2 and r["rows"] == [XFP] * 2, f"{r}")
+
+    # A master key is its own fingerprint, so a wrong one shows
+    top = ss.evaluate("() => { const w = window.__vendor.bs58check; return w.encode(w.decode('xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8')); }")
+    own = ss.evaluate("x => { const d = window._Buffer.from(window.__vendor.bs58check.decode(x)); return window._Buffer.from(window._bitcoin.crypto.hash160(d.slice(45))).toString('hex').slice(0, 8); }", top)
+    ss_reset("mainnet")
+    r = ss_paste(f"[{own}]{top}")
+    test("a master key with its fingerprint: asks for the type, as without", r["open"] and r["asksType"], f"{r}")
+    ss.click("#hdImportClose")
+    r = ss_paste(f"[{XFP}]{top}")
+    test("refused: a master key with another fingerprint", not r["open"] and "does not belong to this key" in r["status"], f"{r}")
+
+    # Another fingerprint was typed for this key
+    for typed in ("aabbccdd", "aabb"):
+        ss_reset()
+        ss_paste(bare)
+        ss_import()
+        ss.fill(".xpub-xfp", typed)
+        ss_paste(vpub)
+        ss.click("#hdAddrList input >> nth=1")
+        r = ss_import()
+        test(f"a typed fingerprint ({typed}) is kept, and the difference is told", r["labels"][0] == typed and r["rows"][0] == typed
+             and XFP not in r["labels"] + r["rows"] and f"\n⚠ This key came with the fingerprint {XFP}" in r["status"] and "That one was kept" in r["status"], f"{r}")
+    # The same while the dialog stays open after a failed lookup: the note is only under the field
+    ss_reset()
+    ss_paste(bare)
+    ss_import()
+    ss.fill(".xpub-xfp", "aabbccdd")
+    down = lambda route, request: route.fulfill(status=500, body="down")
+    shows = "() => document.getElementById('hdImportStatus').textContent"
+    boxes = []
+    ss.set_viewport_size({"width": 360, "height": 740})
+    ss.route("**/address/*/utxo", down)
+    for text in (bare, vpub):
+        ss_paste(text)
+        ss.click("#hdAddrList input >> nth=1")
+        ss.click("#hdImportGo")
+        ss.wait_for_selector("#hdImportStatus", state="visible", timeout=15000)
+        boxes.append((ss.evaluate(shows), *ss.evaluate("""() => ['hdImportDialog', 'hdImportGo'].map(id => {
+            const el = document.getElementById(id);  // at rest: a button moves a little under the mouse
+            el.style.transition = el.style.transform = 'none';
+            const { y, height } = el.getBoundingClientRect();
+            el.style.transition = el.style.transform = '';
+            return { y, height }; })""")))
+        ss.click("#hdImportCancel")
+    ss.unroute("**/address/*/utxo", down)
+    r = ss_state()
+    test("a failed lookup: text and size of the dialog are those of the plain key", "Could not check: 0/1" in boxes[0][0] and boxes[0] == boxes[1], f"{boxes}")
+    test("a failed lookup: Import is on a screen of 360 x 740", boxes[1][2]["y"] + boxes[1][2]["height"] <= 740, f"{boxes[1]}")
+    test("a failed lookup: the note can be read after the dialog is closed", not r["open"] and "Could not check: 0/1" in r["status"]
+         and f"\n⚠ This key came with the fingerprint {XFP}" in r["status"] and r["labels"] == ["aabbccdd"], f"{r}")
+    ss.set_viewport_size({"width": 1280, "height": 720})
+    ss.evaluate("() => window._fn.resetAll()")
+    ss_paste(bare)
+    r = ss_import()
+    test("after a reset no fingerprint is left", r["labels"] == [""], f"{r}")
+
+    # No fingerprint in the code
+    ss_reset()
+    ss_paste(vpub.replace(XFP, "00000000"))
+    r = ss_import()
+    test("the fingerprint 00000000 means unknown: left out, and said", r["labels"] == [""] and "type it above the coins" in r["status"], f"{r}")
+
+    # Refusals. A text that holds nothing but a public key stays in the field, anything else goes.
+    def refused(name, r, words, field=""):
+        test(f"refused: {name}", not r["open"] and words in r["status"] and r["field"] == field and r["labels"] == [] and asked == [], f"{r}")
+    def other(key, **swap):
+        """The same key with another version, depth, number or key data; the checksum is right."""
+        return ss.evaluate("""([key, swap]) => { const w = window.__vendor.bs58check, d = window._Buffer.from(w.decode(key));
+            for (const [at, hex] of Object.entries(swap)) window._Buffer.from(hex, 'hex').copy(d, Number(at.slice(1)));
+            return w.encode(d); }""", [key, swap])
+    ss_reset()
+    asked.clear()
+    tpub = acc["testnet"]["p2tr"]["static"].split("]")[1]
+    wrong, standard, private = "does not belong to this key", "not from a standard account", "private key"
+    for name, text, words in (
+            ("another account number", f"[{XFP}/84h/1h/1h]{bare}", wrong), ("last number not hardened", f"[{XFP}/84h/1h/0]{bare}", wrong),
+            ("path shorter than the key is deep", f"[{XFP}/84h/1h]{bare}", wrong), ("path longer", f"[{XFP}/84h/1h/0h/0]{bare}", wrong),
+            ("no path", f"[{XFP}]{bare}", wrong), ("coin of mainnet", f"[{XFP}/84h/0h/0h]{bare}", wrong),
+            ("vpub with the path of Taproot", f"[{XFP}/86h/1h/0h]{bare}", wrong), ("number above 2^31", f"[{XFP}/84h/1h/2147483648]{bare}", wrong),
+            ("BIP44", acc["custom"]["static"], standard), ("an unknown purpose", acc["strange"]["static"], standard),
+            ("84, not hardened", f"[{XFP}/84/1h/0h]{tpub}", standard), ("multisig", acc["multisig"]["static"], "multisig"),
+            ("Vpub with a path of a single key", f"[{XFP}/84h/1h/0h]{other(bare, _0='02575483')}", "multisig"),
+            ("another network", acc["mainnet"]["p2wpkh"]["static"], "Mainnet extended key but testnet/regtest selected")):
+        refused(f"{name}, pasted", ss_paste(text), words, text)
+        refused(f"{name}, scanned", ss_scan(text), words, text)
+    secret = ss.evaluate("""() => { const net = window._fn.getSelectedNetwork(), k = window._ECPair.makeRandom({ network: net }); return k.toWIF(); }""")
+    tprv = other(bare, _0="04358394", _45="00" + "11" * 32)
+    unread, no_key = "The key could not be read and was not kept", "is not a public key with its origin"
+    said_of = {"one letter changed": unread, "a word": unread, "text after the key": no_key, "no end of the bracket": no_key, "fingerprint of 7 digits": no_key,
+               "WIF in place of the fingerprint": no_key}
+    main_wif = ss.evaluate("() => window._ECPair.makeRandom().toWIF()")
+    for name, text in (("tprv with one letter changed", f"[{XFP}/84h/1h/0h]{tprv[:-1]}{'d' if tprv[-1] != 'd' else 'e'}"), ("zprv", f"[{XFP}/84h/1h/0h]{other(tprv, _0='04b2430c')}"),
+                       ("WIF of another network", f"[{XFP}/84h/1h/0h]{main_wif}"), ("a word", f"[{XFP}/84h/1h/0h]nonsense"), ("tprv", f"[{XFP}/84h/1h/0h]{tprv}"), ("WIF", f"[{XFP}/84h/1h/0h]{secret}"), ("WIF in place of the fingerprint", f"[{secret}/84h/1h/0h]{bare}"),
+                       ("private key data under the version of a vpub", f"[{XFP}/84h/1h/0h]{other(bare, _45='00' + '11' * 32)}"), ("one letter changed", vpub[:-1] + ("d" if vpub[-1] != "d" else "e")),
+                       ("text after the key", vpub + "/0/*"), ("no end of the bracket", "[" + secret), ("fingerprint of 7 digits", vpub.replace(XFP, XFP[1:]))):
+        for how, r in (("pasted", ss_paste(text)), ("scanned", ss_scan(text))):
+            refused(f"{name}, {how}", r, said_of.get(name, "like a wallet's private key and was not kept"))
+            test(f"refused: {name}, {how}: not repeated anywhere", not any(s in ss.evaluate("() => document.body.innerText + [...document.querySelectorAll('input')].map(i => i.value)")
+                 for s in (secret, tprv, main_wif, text)))
+
+    made = acc["made"]
+    for name, words in (
+            ("private", private), ("private, not marked", private), ("master key", private), ("private beside a good one", private), ("private inside a multisig", private),
+            ("multisig", "multisig"), ("two types", "more than one type"), ("pkh", "cannot find coins"), ("another account number", ""), ("not hardened", standard),
+            ("too short a path", standard), ("wrong depth", wrong), ("two fingerprints", wrong), ("another type than the path", standard),
+            ("another coin than the path", wrong), ("another currency", "could not be understood"), ("other children", "could not be understood")):
+        ss_reset("mainnet")
+        r = ss_scan(made[name])
+        if name == "another account number":  # the key is made for the path of the code, so only the addresses tell
+            test("UR account: the number of the account is the one of the code", r["open"] and r["field"].startswith(f"[{XFP}/84h/0h/1h]zpub"), f"{r}")
+            continue
+        kept = r["field"] and "private" not in name and name != "master key"
+        refused(f"UR account: {name}", r, words, r["field"] if kept else "")
+    for name, frames, words in (("multisig", acc["multisig"]["frames"], "multisig"), ("BIP44", acc["custom"]["frames"], "cannot find coins"),
+                                ("an unknown purpose: SeedSigner gives every type", acc["strange"]["frames"], standard)):
+        ss_reset()
+        refused(f"SeedSigner animated, {name}", ss_scan(*frames), words)
+    ss_reset()
+    refused("SeedSigner animated, another network", ss_scan(*acc["mainnet"]["p2tr"]["frames"]), "Mainnet extended key but testnet/regtest selected", acc["mainnet"]["p2tr"]["static"])
+    for name in ("wpkh", "wpkh and a multisig key", "no parent fingerprint", "fingerprint only in the account"):
+        ss_reset("mainnet")
+        ss_scan(made[name])
+        r = ss_import()
+        test(f"UR account: {name}: imported", r["labels"] == [XFP] and r["paths"] == ["m/84'/0'/0'/0/0"], f"{r}") if r["labels"] else \
+            test(f"UR account: {name}: imported", "No coins" in r["status"] and ss.evaluate("x => window._fn.knownOriginFor(x)?.xfp", "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu") == XFP, f"{r}")
+    ss_reset("mainnet")
+    ss_scan(made["no fingerprint"])
+    test("UR account: no fingerprint: said", "type it above the coins" in ss_import()["status"])
+
+    # Malformed CBOR, built here. Nothing is thrown and nothing opens.
+    def account_ur(body):
+        return f"ur:crypto-account/{ur_words(body)}"
+    ss_reset("mainnet")
+    asked.clear()
+    for name, body in (("no accounts", b"\xa2\x01\x1a\x73\xc5\xda\x0a\x02\x80"), ("empty map", b"\xa0"), ("a list", b"\x80"), ("nested tags", b"\xd9\x01\x94" * 3000 + b"\xa0"),
+                       ("nested lists", b"\x81" * 5000 + b"\x00"), ("a huge count", b"\xa2\x01\x00\x02\x9a\xff\xff\xff\xff\xa0"), ("the same key twice", b"\xa2\x01\x00\x01\x00"),
+                       ("bytes after it", b"\xa2\x01\x00\x02\x80\x00"), ("a descriptor that is a number", b"\xa2\x01\x00\x02\x81\x05"), ("a script around nothing", b"\xa2\x01\x00\x02\x81\xd9\x01\x94\xa0"),
+                       ("a key that is a number", b"\xa2\x01\x00\x02\x81\xd9\x01\x94\xd9\x01\x2f\x05"), ("a path that is text", b"\xa2\x01\x00\x02\x81\xd9\x01\x91\xd9\x01\x2f\xa1\x06\xd9\x01\x30\xa1\x01\x41\x30"), ("an empty key", b"\xa2\x01\x00\x02\x81\xd9\x01\x94\xd9\x01\x2f\xa0"),
+                       ("text as a key of the map", b"\xa1\x61\x61\x00"), ("endless map", b"\xbf\xff"), ("12,000 bytes", b"\xa2\x01\x00\x02\x59\x2e\xe0" + bytes(12000)),
+                       ("a float", b"\xa2\x01\xf9\x00\x00\x02\x80")):
+        r = ss_scan(account_ur(body))
+        test(f"UR account, malformed: {name}", not r["open"] and r["field"] == "" and (r["status"] or r["scan"]), f"{r}")
+        ss.evaluate("() => { document.getElementById('fetchStatus').textContent = ''; }")
+
+    # A seed beside a usable key: the good frame again, with one more item in its list of accounts
+    words = re.findall(r"\b[a-z]{4}\b", re.search(r"const WORDS =(.*?);", open(os.path.join(_PROJECT_ROOT, "ur_decoder.js"), encoding="utf-8").read(), re.S).group(1))
+    value = {w[0] + w[3]: i for i, w in enumerate(words)}
+    letters = made["wpkh"].split("/")[1].lower()
+    good_account = bytes(value[letters[i:i + 2]] for i in range(0, len(letters), 2))[:-4]
+    def beside(extra):
+        return account_ur(good_account.replace(b"\x02\x81", b"\x02\x82", 1) + extra)
+    hdkey = good_account[good_account.index(b"\xd9\x01\x2f"):]
+    for name, tag in (("a seed", 300), ("seed words", 301), ("a share of a seed", 309), ("a seed, newer tag", 40300)):
+        ss_reset("mainnet")
+        refused(f"UR account: {name} beside a good key", ss_scan(beside(b"\xd9" + tag.to_bytes(2, "big") + b"\xa1\x01\x41\x07")), private)
+    ss_reset("mainnet")
+    test("UR account: setup: another harmless item beside the good key is skipped", ss_scan(beside(b"\xd9\x01\x93" + hdkey))["open"])
+    ss_reset("mainnet")
+    refused("UR account: wsh of a single key is not called multisig", ss_scan(account_ur(good_account.replace(b"\xd9\x01\x94", b"\xd9\x01\x91", 1))), "cannot find coins")
+
+    # The border of the field, while typing and after a change of the network
+    ss_reset()
+    border = "() => document.getElementById('fetchAddress').style.borderColor"
+    for name, text, like in (("with its origin", vpub, bare), ("with a wrong path", vpub.replace("/0h]", "/1h]"), "nonsense"),
+                             ("of another network", acc["mainnet"]["p2wpkh"]["static"], "nonsense")):
+        ss.fill("#fetchAddress", text)
+        got = ss.evaluate(border)
+        ss.fill("#fetchAddress", like)
+        test(f"the border of a key {name} is that of {'a valid' if like == bare else 'an invalid'} entry", got == ss.evaluate(border) and got != "", got)
+    ss.fill("#fetchAddress", bare)
+    valid = ss.evaluate(border)
+    ss.fill("#fetchAddress", "nonsense")
+    invalid = ss.evaluate(border)
+    ss.fill("#fetchAddress", vpub)
+    seen = []
+    for network in ("mainnet", "testnet"):
+        ss.select_option("#network", network)
+        seen.append((ss.input_value("#fetchAddress"), ss.evaluate(border)))
+    test("the border follows a change of the network", seen == [(vpub, invalid), (vpub, valid)] and valid != invalid, f"{seen}")
+
+    # An old refusal goes when the camera opens, the text of a running lookup stays
+    ss_reset()
+    ss_paste(acc["custom"]["static"])
+    for name, text, left in (("an old refusal goes", None, ""), ("another text stays", "Looking for coins...", "Looking for coins...")):
+        if text:
+            ss.evaluate("t => { document.getElementById('fetchStatus').textContent = t; }", text)
+        film(ss, acc["testnet"]["p2wpkh"]["frames"][:1])
+        ss.click("#fetchScanQrBtn")
+        ss.wait_for_selector("#fetchScannerArea", state="visible")
+        test(f"opening the camera: {name}", ss_state()["status"] == left, ss_state()["status"])
+        ss.click("#cancelFetchScanBtn")
+    ss_paste(acc["custom"]["static"])
+    left = ss.evaluate("""() => { navigator.mediaDevices.getUserMedia = () => new Promise(() => {});
+        document.getElementById('fetchScanQrBtn').click(); return document.getElementById('fetchStatus').textContent; }""")
+    test("an old refusal goes at the click, before the camera answers", left == "", left)
+
+    # While scanning
+    ss_reset()
+    for text, words in (("UR:CRYPTO-PSBT/1-10/AEAE", "a transaction"), (f"ur:crypto-seed/{ur_words(b'secret')}", "a seed"), ("ur:crypto-hdkey/aeae", "an extended key"), ("ur:constructor/aeae", "something else")):
+        r = ss_scan(text)
+        test(f"another UR code ({words}): said, scanning goes on", words in r["scan"] and "public key (xpub) instead" in r["scan"] and r["field"] == "" and r["status"] == "", f"{r}")
+    frames = acc["testnet"]["p2wpkh"]["frames"]
+    test("UR account: progress", ss_scan(*frames[:3])["scan"] == "Recovered 3 of 5 parts")
+    test("UR account: a frame that cannot be read is no reset", "could not be read" in ss_scan(frames[3][:-4])["scan"] and ss_scan(frames[3])["scan"] == "Recovered 4 of 5 parts")
+    for name, act in (("stopping", "window._fn.stopFetchQrScanner()"), ("Reset", "window._fn.resetAll()"),
+                      ("starting", "navigator.mediaDevices.getUserMedia = () => new Promise(() => {}), window._fn.startFetchQrScanner(), 0")):
+        ss_scan(*frames[:3])
+        ss.evaluate(f"() => {{ {act}; }}")
+        test(f"UR account: {name} the scanner forgets the parts", ss_scan(frames[4])["scan"] == "Recovered 1 of 5 parts")
+    ss.evaluate("() => window._fn.stopFetchQrScanner()")
+    psbt_side = ss.evaluate("""f => { window._fn.handleScannedQR(f, []); return document.getElementById('qrScanProgress').textContent; }""", frames[0])
+    test("step 2 still says that an account is no signed PSBT", "an account, not a signed PSBT" in psbt_side, psbt_side)
+    ss.set_viewport_size({"width": 320, "height": 700})
+    boxes = ss.evaluate("""texts => { document.getElementById('fetchScannerArea').style.display = '';
+        document.getElementById('fetchScanProgress').textContent = 'Point camera at QR code...';
+        const top = () => Math.round(document.getElementById('cancelFetchScanBtn').getBoundingClientRect().top - document.getElementById('fetchScannerArea').getBoundingClientRect().top);
+        const seen = [top()]; for (const t of texts) { window._fn.handleFetchScannedQR(t); seen.push(top()); } return seen; }""",
+                        [frames[0], "ur:crypto-sskr/aeae", "ur:crypto-multi-accounts/aeae", "ur:crypto-output/aeae", "ur:crypto-psbt/aeae", "ur:crypto-account/aeae"])
+    test("fetch scanner at 320 px: Cancel Scan never moves", len(set(boxes)) == 1, f"{boxes}")
+    test("no message of this section was a dialog", said == [], f"{said}")
+    ss.close()
 
     # ========================================================
     section("36. resetAll, Clickable Steps, Network Switch")

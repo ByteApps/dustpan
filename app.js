@@ -270,6 +270,7 @@
     // Fetch QR scanner (separate from PSBT scanner)
     let fetchScannerStream = null;
     let fetchScannerAnimFrame = null;
+    const fetchUrDecoder = URDecoder.create('account');
 
     // ── display helpers ─────────────────────────────────────────
 
@@ -503,8 +504,7 @@
     function handleScannedQR(data, binaryData) {
       // BBQr frame
       if (data && data.startsWith('B$')) {
-        handleBBQrPart(data);
-        return;
+        return handleBBQrPart(data);
       }
       // UR frame (SeedSigner, Passport)
       if (URDecoder.isUR(data)) {
@@ -550,26 +550,27 @@
         }
       } catch (e) { /* not hex */ }
       // Try raw transaction hex (Coldcard Q outputs finalized tx, not PSBT, when all inputs are signed)
-      try {
-        if (/^[0-9a-fA-F]+$/.test(data) && data.length >= 10 && data.length % 2 === 0) {
-          const versionHex = data.substring(0, 8).toLowerCase();
-          if (versionHex === '01000000' || versionHex === '02000000') {
-            const scanErr = checkFinalTx(data.toLowerCase());
-            if (scanErr) {
-              stopQrScanner();
-              document.getElementById('qrScanProgress').textContent = 'Scanned transaction rejected.';
-              tell('Scanned transaction rejected:\n\n' + scanErr);
-              return;
-            }
-            stopQrScanner();
-            return takeScannedTx(data.toLowerCase()).catch(() => {
-              document.getElementById('qrScanProgress').textContent = 'QR detected — not a PSBT';
-            });
-          }
-        }
-      } catch (e) { /* not raw tx */ }
+      const taken = /^[0-9a-fA-F]+$/.test(data) && data.length % 2 === 0 && handleScannedTxHex(data.toLowerCase());
+      if (taken) return taken;
       // QR detected but not a PSBT
       document.getElementById('qrScanProgress').textContent = 'QR detected — not a PSBT';
+    }
+
+    // A signed transaction from a plain QR code or from BBQr. Returns null if it does not look
+    // like one, else a promise: it was taken, or refused with a message.
+    function handleScannedTxHex(hex) {
+      if (!/^0[12]000000../.test(hex)) return null;
+      const progress = document.getElementById('qrScanProgress');
+      try {
+        const scanErr = checkFinalTx(hex);
+        stopQrScanner();
+        if (scanErr) {
+          progress.textContent = 'Scanned transaction rejected.';
+          tell('Scanned transaction rejected:\n\n' + scanErr);
+          return Promise.resolve();
+        }
+        return takeScannedTx(hex).catch(() => { progress.textContent = 'QR detected — not a PSBT'; });
+      } catch (e) { return null; }
     }
 
     async function takeScannedTx(hex) {
@@ -587,38 +588,46 @@
       const progress = document.getElementById('qrScanProgress');
       const barContainer = document.getElementById('qrProgressBarContainer');
       const bar = document.getElementById('qrProgressBar');
-      const totalParts = parseInt(data.substring(4, 6), 36);
-      const partNum = parseInt(data.substring(6, 8), 36);
-      const existingPartNums = new Set(
-        bbqrParts.map(p => parseInt(p.substring(6, 8), 36))
-      );
-      if (!existingPartNums.has(partNum)) {
-        bbqrParts.push(data);
+      // B$, encoding, file type, number of parts (2), number of this part (2)
+      const fileType = data[3];
+      if (fileType !== 'P' && fileType !== 'T') {
+        progress.textContent = 'This QR code is not a signed transaction. Show the signed transaction on the device.';
+        return;
       }
+      const totalParts = parseInt(data.substring(4, 6), 36);
+      const samePart = bbqrParts.find(p => p.substring(6, 8) === data.substring(6, 8));
+      // Another code is shown: its parts must not be mixed with those of the one before
+      if (bbqrParts.length && (bbqrParts[0].substring(0, 6) !== data.substring(0, 6) || (samePart && samePart !== data))) {
+        bbqrParts = [];
+      }
+      if (!bbqrParts.includes(data)) bbqrParts.push(data);
       const scannedCount = bbqrParts.length;
       barContainer.style.visibility = 'visible';
       bar.style.width = `${(scannedCount / totalParts) * 100}%`;
       progress.textContent = `Scanned ${scannedCount} of ${totalParts} parts`;
-      if (scannedCount === totalParts) {
-        try {
-          const result = joinQRs(bbqrParts);
-          const raw = result.raw instanceof Uint8Array
-            ? result.raw
-            : new Uint8Array(result.raw);
-          const fileType = result.fileType;
-          const label = fileType === 'P'
-            ? `BBQr scan (${totalParts} parts, PSBT)`
-            : `BBQr scan (${totalParts} parts, type=${fileType})`;
-          progress.textContent = 'BBQr scan complete!';
-          addPsbtToList(label, 'qr', raw);
-          stopQrScanner();
-        } catch (err) {
-          progress.textContent = `BBQr decode error: ${err.message}. Retrying...`;
-          bbqrParts = [];
-          bar.style.width = '0%';
-        }
+      if (scannedCount !== totalParts) return;
+      const startAgain = (text) => {
+        progress.textContent = text;
+        bbqrParts = [];
+        bar.style.width = '0%';
+      };
+      let raw;
+      try {
+        raw = new Uint8Array(joinQRs(bbqrParts).raw);
+      } catch (err) {
+        return startAgain(`BBQr decode error: ${err.message}. Retrying...`);
       }
+      if (fileType === 'T') {  // a Coldcard Q that finalized every input
+        return handleScannedTxHex(Buffer.from(raw).toString('hex')) ||
+          startAgain('This QR code holds other data, not a signed transaction.');
+      }
+      if (!isPsbtBytes(raw)) return startAgain('This QR code holds other data, not a PSBT.');
+      progress.textContent = 'BBQr scan complete!';
+      addPsbtToList(`BBQr scan (${totalParts} parts, PSBT)`, 'qr', raw);
+      stopQrScanner();
     }
+
+    const isPsbtBytes = bytes => [0x70, 0x73, 0x62, 0x74, 0xff].every((byte, i) => bytes[i] === byte);
 
     // What else wallets show as a UR code, for the message
     const UR_TYPE_NAMES = {
@@ -655,7 +664,7 @@
         } else if (bar.style.width === '0%' || !bar.style.width) {
           progress.textContent = 'This UR code could not be read. Hold the camera still...';
         }
-      } else if ([0x70, 0x73, 0x62, 0x74, 0xff].every((byte, i) => result.bytes[i] === byte)) {
+      } else if (isPsbtBytes(result.bytes)) {
         progress.textContent = 'UR scan complete!';
         addPsbtToList(`UR scan (${result.total} ${result.total === 1 ? 'part' : 'parts'}, PSBT)`, 'qr', result.bytes);
         stopQrScanner();
@@ -688,13 +697,20 @@
         if (address) return { value: address, autoFetch: true };
       }
 
-      // 3. Extended key, WIF, or plain address — use as-is
+      // 3. An account key with its origin, as SeedSigner shows it. Anything else in this form
+      // can be a private key: it does not get into the field.
+      if (trimmed.startsWith('[')) {
+        const { error, isPublic } = readKeyWithOrigin(trimmed);
+        return error && !isPublic ? { error } : { value: trimmed, autoFetch: true };
+      }
+
+      // 4. Extended key, WIF, or plain address — use as-is
       if (isExtendedKey(trimmed)) return { value: trimmed, autoFetch: true };
       if (isWif(trimmed)) return { value: trimmed, autoFetch: true };
       const net = getSelectedNetwork();
       if (validateBitcoinAddress(trimmed, net)) return { value: trimmed, autoFetch: true };
 
-      // 4. Unrecognized but non-empty string — paste as-is, let user decide
+      // 5. Unrecognized but non-empty string — paste as-is, let user decide
       return { value: trimmed, autoFetch: false };
     }
 
@@ -702,6 +718,9 @@
       const area = document.getElementById('fetchScannerArea');
       const video = document.getElementById('fetchQrVideo');
       const progress = document.getElementById('fetchScanProgress');
+      const statusEl = document.getElementById('fetchStatus');
+      fetchUrDecoder.reset();
+      if (statusEl.textContent === keyRefusal) statusEl.textContent = '';
       progress.textContent = 'Starting camera...';
       const session = pageSession;
       let stream = null;
@@ -726,6 +745,7 @@
     }
 
     function stopFetchQrScanner() {
+      fetchUrDecoder.reset();  // first, as in stopQrScanner()
       if (fetchScannerAnimFrame) {
         cancelAnimationFrame(fetchScannerAnimFrame);
         fetchScannerAnimFrame = null;
@@ -769,7 +789,17 @@
 
     function handleFetchScannedQR(data) {
       const progress = document.getElementById('fetchScanProgress');
-      const result = parseFetchQrData(data);
+      const result = URDecoder.isUR(data) ? readFetchURPart(data) : parseFetchQrData(data);
+      if (result && result.scanOn) {
+        progress.textContent = result.scanOn;
+        return;
+      }
+      if (result && result.error) {
+        progress.textContent = '';
+        stopFetchQrScanner();
+        showKeyRefusal(result.error);
+        return;
+      }
 
       if (!result) {
         progress.textContent = 'QR detected \u2014 not a recognized address or key';
@@ -784,6 +814,120 @@
       if (result.autoFetch) {
         fetchUtxos();
       }
+    }
+
+    // Remembered, so that the next scan can take it away, and nothing but it: a lookup can be running.
+    let keyRefusal = null;
+    function showKeyRefusal(text) {
+      document.getElementById('fetchStatus').textContent = keyRefusal = text;
+    }
+
+    // One frame of a UR code. Returns { scanOn: text } while it is not complete, else the same
+    // as parseFetchQrData().
+    function readFetchURPart(data) {
+      const result = fetchUrDecoder.receive(data);
+      if (result.state === 'progress') return { scanOn: `Recovered ${result.recovered} of ${result.total} parts` };
+      if (result.state === 'other-type') {
+        const name = Object.hasOwn(UR_TYPE_NAMES, result.type) ? UR_TYPE_NAMES[result.type]
+          : /^(crypto-)?psbt$/.test(result.type) ? 'a transaction' : 'something else';
+        return { scanOn: `This QR code is ${name}. Show an address or the wallet's public key (xpub) instead.` };
+      }
+      if (result.state === 'refused') {
+        return { scanOn: result.reason === 'damaged'
+          ? 'The scanned parts do not fit together. Starting again...'
+          : 'This UR code could not be read. Hold the camera still...' };
+      }
+      const { text, error } = accountKeyText(result.bytes);
+      return error ? { error } : parseFetchQrData(text);
+    }
+
+    // ── An account key with its origin: [fingerprint/84h/0h/0h]zpub… ──
+    // SeedSigner shows this as a static code, or the same as a crypto-account (animated).
+
+    const PRIVATE_KEY_CODE = 'This looks like a wallet\'s private key and was not kept. ' +
+      'Dustpan takes a wallet\'s public key (xpub, ypub, zpub) or one private key in WIF form.';
+    const UNREADABLE_KEY = 'The key could not be read and was not kept. Check it, or copy it again.';
+    const NOT_KEY_WITH_ORIGIN = 'This is not a public key with its origin, like [fingerprint/84h/0h/0h]zpub. It was not kept.';
+    const MULTISIG_KEY = 'This is the key of a multisig wallet. Dustpan can only sweep wallets with a single key. Nothing was added.';
+    const ORIGIN_MISMATCH = 'The path does not belong to this key, its type of address or its network. Nothing was added.';
+    const NOT_STANDARD_PATH = 'This key is not from a standard account (84h Native SegWit, 86h Taproot, 49h Nested SegWit), so the device ' +
+      'could not find its keys again. Nothing was added.';
+
+    // The text that the same device shows as a static code, or { error }
+    function accountKeyText(bytes) {
+      const { refused, keys, multisig } = URDecoder.readAccount(bytes);
+      if (refused === 'private-key') return { error: PRIVATE_KEY_CODE };
+      if (refused === 'contradiction') return { error: ORIGIN_MISMATCH };
+      if (refused) return { error: 'This account code could not be understood. Show the public key (xpub) as a static QR code. Nothing was added.' };
+      // Before the count: for a path that it does not know, SeedSigner lists the one key under every type
+      if (keys.length && !keys.some(k => k.path[0]?.index === HD_TYPES[k.type].purpose)) return { error: NOT_STANDARD_PATH };
+      if (keys.length > 1) {
+        return { error: 'This code holds more than one type of address. On the device, export only the one you want: ' +
+          'Native SegWit, Nested SegWit or Taproot. Nothing was added.' };
+      }
+      if (!keys.length) {
+        return { error: multisig ? MULTISIG_KEY
+          : 'This account has a type of address that Dustpan cannot find coins for with a public key. Nothing was added.' };
+      }
+      const { type, testnet, key, chainCode, xfp, parent, path } = keys[0];
+      const last = path.at(-1);
+      const raw = Buffer.alloc(78);
+      raw.write({ p2wpkh: ['04b24746', '045f1cf6'], 'p2sh-p2wpkh': ['049d7cb2', '044a5262'], p2tr: ['0488b21e', '043587cf'] }[type][testnet ? 1 : 0], 0, 'hex');
+      raw[4] = path.length;
+      raw.writeUInt32BE(parent, 5);
+      raw.writeUInt32BE(last.index + (last.hardened ? 0x80000000 : 0), 9);
+      raw.set(chainCode, 13);
+      raw.set(key, 45);
+      return { text: `[${xfp}${path.map(p => `/${p.index}${p.hardened ? 'h' : ''}`).join('')}]${bs58check.encode(raw)}` };
+    }
+
+    // Only for the choice of the message: xprv and the like (the version bytes make these letters, so a
+    // wrong checksum does not matter), a WIF of any network, or private data under a public version.
+    function looksPrivate(key) {
+      if (/^[tuvxyz]prv/i.test(key)) return true;
+      for (const net of [bitcoin.networks.bitcoin, bitcoin.networks.testnet]) {
+        try { ECPair.fromWIF(key, net); return true; } catch (e) { /* no WIF of this network */ }
+      }
+      try { return bs58check.decode(key)[45] === 0; } catch (e) { return false; }
+    }
+
+    // { xpub, xfp, types } for openHdImport(), or { error, isPublic }. isPublic: the text holds
+    // nothing but a public key and its origin, so it may stay in the field. A wrong origin is
+    // refused, never repaired: the device could not sign with it.
+    function readKeyWithOrigin(text) {
+      const match = /^\[([0-9a-f]{8})((?:\/\d{1,10}['’′h]?)*)\]([1-9a-z]+)$/i.exec(text);
+      if (!match) return { error: NOT_KEY_WITH_ORIGIN };
+      const [, fingerprint, pathText, xpub] = match, xfp = fingerprint.toLowerCase();
+      let key, isTestnet, node, prefixTypes, multisig;
+      try {
+        ({ key, isTestnet } = normalizeExtendedKey(xpub));
+        node = bip32.fromBase58(key, isTestnet ? bitcoin.networks.testnet : bitcoin.networks.bitcoin);
+        const version = getOriginalVersionHex(xpub);
+        prefixTypes = XPUB_ADDRESS_TYPES.get(version).map(t => t.type);
+        multisig = ['02aa7ed3', '02575483', '0295b43f', '024289ef'].includes(version);  // Zpub, Vpub, Ypub, Upub
+      } catch (e) {
+        return { error: looksPrivate(xpub) ? PRIVATE_KEY_CODE : UNREADABLE_KEY };
+      }
+      const no = error => ({ error, isPublic: true });
+      const wrongNetwork = extendedKeyNetworkError(isTestnet);
+      if (wrongNetwork) return no(wrongNetwork);
+      const path = pathText.split('/').slice(1).map(p => ({ index: parseInt(p, 10), hardened: /\D$/.test(p) }));
+      // The key itself says how deep it is and its own number; a master key is its own fingerprint.
+      // Whether the fingerprint above an account key is right, only the device knows.
+      const last = path.at(-1);
+      if (path.some(p => p.index >= 0x80000000) || path.length !== node.depth ||
+          (last && last.index + (last.hardened ? 0x80000000 : 0) !== node.index) ||
+          (!last && Buffer.from(node.fingerprint).toString('hex') !== xfp)) return no(ORIGIN_MISMATCH);
+      if (multisig || (path.length && path[0].index === 48)) return no(MULTISIG_KEY);
+      let types = prefixTypes;
+      if (path.length) {  // else a master key: hdFullPathFor() knows its path too
+        const type = Object.keys(HD_TYPES).find(t => HD_TYPES[t].purpose === path[0].index);
+        if (!type || path.length !== 3 || !path.every(p => p.hardened)) return no(NOT_STANDARD_PATH);
+        // xpub and tpub are used for every type; the others name theirs
+        if (path[1].index !== (isTestnet ? 1 : 0) || (prefixTypes.length === 1 && prefixTypes[0] !== type)) return no(ORIGIN_MISMATCH);
+        types = [type];
+      }
+      return { xpub, xfp, types };
     }
 
     // Detect local server mode and auto-select network:
@@ -1733,6 +1877,13 @@
       endRemovalUndo(true);
 
       // Dispatch: xpub scan vs WIF vs single-address fetch
+      if (address.startsWith('[')) {  // a key with its origin; see readKeyWithOrigin()
+        const origin = readKeyWithOrigin(address);
+        if (!origin.error) return openHdImport(origin.xpub, { ...origin, entered: address });
+        if (!origin.isPublic) document.getElementById('fetchAddress').value = '';
+        showKeyRefusal(origin.error);
+        return;
+      }
       if (isExtendedKey(address)) { return openHdImport(address); }
       if (isWif(address)) { return fetchUtxosFromWif(address); }
 
@@ -1827,12 +1978,20 @@
       'p2sh-p2wpkh': { label: 'Nested SegWit', hint: '3… · BIP49 · older wallets', purpose: 49 },
     };
     const HD_PAGE = 20;
-    const hd = { xpub: null, node: null, depth: 0, coinType: 0, types: [], type: null,
+    const hd = { xpub: null, xfp: '', entered: null, node: null, depth: 0, coinType: 0, types: [], type: null,
                  chain: 0, shown: HD_PAGE, selected: new Set(), busy: false };
 
-    function openHdImport(xpubStr) {
+    // What is wrong with a key of this network while another one is selected, or null
+    function extendedKeyNetworkError(isTestnet) {
+      const isMainnetSelected = (getSelectedNetwork() === bitcoin.networks.bitcoin);
+      if (isTestnet && isMainnetSelected) return 'Testnet extended key but mainnet selected. Switch network.';
+      if (!isTestnet && !isMainnetSelected) return 'Mainnet extended key but testnet/regtest selected. Switch network.';
+      return null;
+    }
+
+    // origin: what readKeyWithOrigin() found out, and the text of the field it came from
+    function openHdImport(xpubStr, origin = {}) {
       const statusEl = document.getElementById('fetchStatus');
-      const net = getSelectedNetwork();
       // A string can look like an extended key (right prefix) and still be
       // invalid base58check; without this the throw was silent and the user
       // got no feedback at all.
@@ -1843,13 +2002,9 @@
         statusEl.textContent = 'Invalid extended public key.';
         return;
       }
-      const isMainnetSelected = (net === bitcoin.networks.bitcoin);
-      if (isTestnet && isMainnetSelected) {
-        statusEl.textContent = 'Testnet extended key but mainnet selected. Switch network.';
-        return;
-      }
-      if (!isTestnet && !isMainnetSelected) {
-        statusEl.textContent = 'Mainnet extended key but testnet/regtest selected. Switch network.';
+      const wrongNetwork = extendedKeyNetworkError(isTestnet);
+      if (wrongNetwork) {
+        statusEl.textContent = wrongNetwork;
         return;
       }
       const versionHex = getOriginalVersionHex(xpubStr);
@@ -1860,10 +2015,12 @@
       }
       const bip32Net = isTestnet ? bitcoin.networks.testnet : bitcoin.networks.bitcoin;
       hd.xpub = xpubStr;
+      hd.xfp = origin.xfp || '';
+      hd.entered = origin.entered || xpubStr;
       hd.node = bip32.fromBase58(canonical, bip32Net);
       hd.depth = hd.node.depth;
       hd.coinType = isTestnet ? 1 : 0;
-      hd.types = addressTypes.map(t => t.type);
+      hd.types = origin.types || addressTypes.map(t => t.type);
       hd.type = null; hd.chain = 0; hd.shown = HD_PAGE; hd.selected = new Set(); hd.busy = false;
       statusEl.textContent = '';
       hdShowStatus('');
@@ -2018,6 +2175,32 @@
       hdCloseDialog();
     }
 
+    // The fingerprint that came with a scanned or pasted key, as if the user had typed it. One
+    // that is on the page already stays; the difference is told. Returns what to add to the status,
+    // on a line of its own.
+    function takeHdFingerprint(xpub, xfp) {
+      if (!xfp) return '';
+      if (/^0+$/.test(xfp)) {  // what some wallets write when they do not know it
+        return hdFingerprints.has(xpub) ? '' : '\nThis key came without the master fingerprint: type it above the coins.';
+      }
+      const labels = [...document.querySelectorAll('.utxo-source-label[data-xpub-source]')]
+        .filter(label => label.getAttribute('data-xpub-source') === xpub).map(label => label.querySelector('.xpub-xfp'));
+      const rows = [...document.querySelectorAll('#utxoContainer [data-utxo]')]
+        .filter(row => row.querySelector('.hw-xpub')?.value.trim() === xpub).map(row => row.querySelector('.hw-xfp'));
+      const typed = [hdFingerprints.get(xpub), ...[...labels, ...rows].map(field => field?.value.trim())]
+        .find(value => value && value.toLowerCase() !== xfp);
+      if (typed) {
+        return `\n⚠ This key came with the fingerprint ${xfp}, but this page already has another one for this wallet. ` +
+          'That one was kept: check it, or the device will not sign.';
+      }
+      setHdFingerprint(xpub, xfp);
+      labels.filter(field => field && !field.value.trim()).forEach(field => {
+        field.value = xfp;
+        field.dispatchEvent(new Event('input'));  // to the rows under it
+      });
+      return '';
+    }
+
     // Factored: one source label per chain group of an import. Stamped with
     // the xpub so a fingerprint typed into any label mirrors to every label
     // of the same wallet and the rows under them.
@@ -2161,6 +2344,7 @@
         let totalUtxoCount = 0, totalSats = 0;
         // Remember every selected HD address's origin (even empty) so a later
         // change/self-send to one of them can carry genuine derivation.
+        const xfpNote = takeHdFingerprint(hd.xpub, hd.xfp);
         rememberHdWallet(Math.max(...entries.map(e => e.index)));
         for (const entry of entries) {
           rememberAddressOrigin(entry.address, {
@@ -2211,8 +2395,10 @@
           const totalBtc = (totalSats / 1e8).toFixed(8).replace(/\.?0+$/, '');
           statusEl.textContent = failNote + `Imported ${plural(totalUtxoCount, 'coin')} (${totalBtc} BTC) from ` +
             `${adding.length} of ${plural(entries.length, 'selected address', 'selected addresses')}.` + skipNote + emptyNote;
-          if (!failed.length) clearFetchInputIfStill(hd.xpub);
+          if (!failed.length) clearFetchInputIfStill(hd.entered);
         }
+        const shown = statusEl.textContent;
+        statusEl.textContent += xfpNote;  // not in the dialog: it would push Import off a small screen
         updateFeeCalc();
         updateOutputPercentages();
         updateStepLayout();
@@ -2225,7 +2411,7 @@
           hd.chain = Number(failed[0].path.split('/')[0]);
         }
         hdRenderList();
-        hdShowStatus(statusEl.textContent);
+        hdShowStatus(shown);
       } catch (err) {
         if (err.noServer && lookup.stale()) lookup.cancelled(LOOKUP_CANCELLED);
         else statusEl.textContent = err.noServer ? err.message : 'Error: ' + err.message;
@@ -6587,14 +6773,14 @@
 
     // Fetch UTXOs button
     document.getElementById('fetchUtxosBtn').addEventListener('click', fetchUtxos);
+    const isFetchable = text => text.startsWith('[') ? !readKeyWithOrigin(text).error
+      : validateBitcoinAddress(text, getSelectedNetwork()) || isExtendedKey(text) || isWif(text);
     // Live-validate the fetch address input
     const fetchAddrInput = document.getElementById('fetchAddress');
     fetchAddrInput.addEventListener('input', () => {
       const val = fetchAddrInput.value.trim();
       if (!val) { colourField(fetchAddrInput, false); return; }
-      const net = getSelectedNetwork();
-      const valid = validateBitcoinAddress(val, net) || isExtendedKey(val) || isWif(val);
-      colourField(fetchAddrInput, valid);
+      colourField(fetchAddrInput, isFetchable(val));
     });
 
     function broadcastLabel() {
@@ -6712,9 +6898,7 @@
       // Re-validate fetch address
       const fa = document.getElementById('fetchAddress');
       if (fa.value.trim()) {
-        const net = getSelectedNetwork();
-        const v = fa.value.trim();
-        colourField(fa, validateBitcoinAddress(v, net) || isExtendedKey(v) || isWif(v));
+        colourField(fa, isFetchable(fa.value.trim()));
       }
     }
 

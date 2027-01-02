@@ -209,8 +209,8 @@
     .qr-help { color: var(--text-secondary); font-size: 0.8rem; margin: 0.5rem 0 0.6rem; }
     .qr-help span { display: inline-block; }
     /* Room for the text and the bar's slot reserved, so that Cancel Scan stays where it is while messages change. */
-    #qrScanProgress { text-align: center; color: var(--text-secondary); font-size: 0.85rem; line-height: 1.4; min-height: 2.8em; margin-top: 0.4rem; }
-    @media (max-width: 480px) { #qrScanProgress { min-height: 4.2em; } }  /* the longest ones take three lines on a phone */
+    #qrScanProgress, #fetchScanProgress { text-align: center; color: var(--text-secondary); font-size: 0.85rem; line-height: 1.4; min-height: 2.8em; margin-top: 0.4rem; }
+    @media (max-width: 480px) { #qrScanProgress, #fetchScanProgress { min-height: 4.2em; } }  /* the longest ones take three lines on a phone */
     #qrProgressBarContainer { visibility: hidden; max-width: 350px; margin: 0.4rem auto 0; background: rgba(255,255,255,0.1); border-radius: 4px; height: 8px; overflow: hidden; }
     @media (max-width: 480px), (pointer: coarse) { #cancelScanBtn { min-height: 44px; } }
     /* The same square whether it holds a code or a message, so that nothing moves on a switch. */
@@ -483,12 +483,12 @@
             <video id="fetchQrVideo" autoplay playsinline muted style="width:100%; display:block;"></video>
             <canvas id="fetchQrScanCanvas" style="display:none;"></canvas>
           </div>
-          <div id="fetchScanProgress" style="text-align:center; color:var(--text-secondary); font-size:0.85rem; margin-top:0.4rem;"></div>
+          <div id="fetchScanProgress"></div>
           <div style="text-align:center; margin-top:0.5rem;">
             <button type="button" id="cancelFetchScanBtn" class="btn-secondary" style="width:auto;">Cancel Scan</button>
           </div>
         </div>
-        <div id="fetchStatus" style="font-size:0.85rem;color:var(--text-secondary);margin-top:0.3rem;"></div>
+        <div id="fetchStatus" style="white-space:pre-line;font-size:0.85rem;color:var(--text-secondary);margin-top:0.3rem;"></div>
       </div>
       <div id="offlineFetchHint" style="display:none;color:var(--text-secondary);font-size:0.85rem;margin-bottom:1rem;">
         Offline build &mdash; coin lookups need a network, so add each coin with

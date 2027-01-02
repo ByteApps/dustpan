@@ -27,7 +27,7 @@ The fetch input also accepts WIF private keys (Wallet Import Format). `isWif(inp
 
 **Deferred WIF signing (mixed mode)**: When `someUtxosHaveWif()` returns true (mixed mode — some UTXOs have WIFs, some don't), WIF inputs are intentionally left unsigned at PSBT creation time. The unsigned PSBT is shown via QR/file for the HW wallet to sign its inputs. After the HW-signed PSBT is uploaded, the combine step signs WIF inputs in the browser via `ECPair.fromWIF()` + `psbt.signInput()`, then finalizes. This deferred approach avoids the Coldcard Q auto-finalize bug: if WIF inputs were pre-signed, the CC Q would see all inputs signed and auto-finalize via QR, incorrectly putting P2WPKH signatures in scriptSig (P2PKH-style) instead of witness.
 
-**Dispatch order** in `fetchUtxos()`: `isExtendedKey()` → `isWif()` → single address.
+**Dispatch order** in `fetchUtxos()`: text that starts with `[` (`readKeyWithOrigin()`) → `isExtendedKey()` → `isWif()` → single address.
 
 ## HD Wallet Import Dialog (xpub/zpub)
 The fetch input accepts extended public keys (xpub/zpub/vpub/tpub/ypub/upub). Detecting one
@@ -61,6 +61,22 @@ unlimited addresses and **only the ticked ones are ever queried**.
 - Test hook exposes `openHdImport`, `hdPickType`, `hdDerive`, `hdFullPath`, `importHdAddresses`,
   `hdRenderList` and the `hdState` getter. `_test_coldcard_website_e2e.py` drives the dialog
   (tpub → type step → select the funded index) instead of relying on a scan.
+
+## Key With Its Origin (`[fingerprint/84h/0h/0h]zpub…`)
+SeedSigner shows its xpub this way; pasted text works too, with `h`, `'` or the typographic `’` and `′`. `readKeyWithOrigin()` checks it, then `openHdImport(xpub, origin)`
+opens the dialog as for the bare key. The fingerprint is used at the import, as if it had been typed (`takeHdFingerprint()`).
+
+- **Refused, with nothing added**: the number of path elements is not the key's depth, or the last one is not its child number; the path is not
+  `purpose'/coin'/account'` with purpose 84, 86 or 49 (the rows would get a guessed path that the device does not know); the purpose does not
+  fit the prefix, or the coin type the network; a master key (depth 0) with another fingerprint than its own; multisig (Zpub, Ypub, purpose 48).
+  The network messages are those of the bare key.
+- **The purpose names the address type**, so an `xpub` or `tpub` with its origin skips the type step.
+- The fingerprint above an account key cannot be checked against the key: only the device knows. An animated code has the key's child number
+  from its own path, so there that number proves nothing.
+- **A different fingerprint that is on the page already is kept** and the difference is told after the import, on a line of its own in `#fetchStatus` (never in the dialog, where it would push Import off a small screen). `00000000` means that the wallet
+  did not know it: it is left out, and said.
+- **Text in brackets that holds anything but a public key is not kept**: it can be a WIF or an xprv. A scan never puts it into the field,
+  a click on "Find coins" empties the field, and no message repeats it.
 
 ## Xpub Auto-Derivation (Hardware Wallet)
 The HW wallet section includes an xpub field that auto-derives the compressed public key. Three functions handle this:
