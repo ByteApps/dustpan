@@ -53,9 +53,13 @@ assets. Guard-by-guard:
   path instead of racing a doomed request. `updateLocktimeSummary()` adds one extra sentence to the
   hint when offline and the height is still unknown.
 - **No previous-transaction lookup.** Create skips `fetchAllNonWitnessUtxos()`. Coins that cannot be
-  signed without one (P2PKH, P2SH of unknown kind) are refused, and the message sends the user to the
-  online page (asked about instead for a software signer, see "Previous Transactions"); nested SegWit with a
-  known key goes through.
+  signed without one (P2PKH, P2SH of unknown kind) are refused (asked about instead for a software signer, see
+  "Previous Transactions"); nested SegWit with a known key goes through. The message gives the way (`offlineRoute()`): the
+  online page makes an unsigned file from the coin's address, never from its key, with the software-wallet box
+  ticked, and step 2 here signs it ("Dynamic layout" in `docs/flow-and-broadcast.md`). Coins without a key here go in by hand
+  there, and their wallet signs first. After an earlier Create the page must be cleared first, because Combine refuses a file that
+  differs from `intentSnapshot`. When only P2SH coins are missing, no route is given: a key that fits would have made them nested SegWit.
+  An uncompressed key (`5…`, `9…` on test networks) adds 32 vB per input that the online page cannot know, so the text suggests a higher fee rate.
 - **Fetch UI hidden.** `#utxoFetchGroup` (the address/xpub/WIF input, its 📷 scanner, and the
   "Find coins" button) is hidden; `#offlineFetchHint` explains manual entry (`+ Add a coin by hand`) or
   building the PSBT elsewhere. Manual add, WIF entry, and PSBT upload/scan/combine/sign are

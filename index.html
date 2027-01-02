@@ -610,7 +610,7 @@
     <h2 id="broadcastHeading">2. Review and send</h2>
 
     <div id="combineSection">
-      <p style="color:var(--text-secondary);font-size:0.85rem;margin-top:0;">Add the signed file (PSBT) from each wallet, or scan its QR code. Private keys you entered in step 1 sign by themselves.</p>
+      <p id="combineIntro" style="color:var(--text-secondary);font-size:0.85rem;margin-top:0;">Add the signed file (PSBT) from each wallet, or scan its QR code. Private keys you entered in step 1 sign by themselves.</p>
       <div id="uploadRow" style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap;">
         <label for="psbtFiles" class="btn-secondary" style="width:auto; flex:0 0 auto; white-space:nowrap; cursor:pointer; display:inline-block; text-align:center;">&#128194; Choose files</label>
         <input type="file" id="psbtFiles" multiple class="psbt-upload" style="display:none;"/>
@@ -632,7 +632,7 @@
       </div>
 
       <div id="psbtListContainer" style="display:none; margin-top:0.8rem;">
-        <div style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:0.3rem;">Signed files added (PSBT):</div>
+        <div id="psbtListHeading" style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:0.3rem;">Signed files added (PSBT):</div>
         <div id="psbtList"></div>
       </div>
 

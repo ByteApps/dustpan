@@ -52,7 +52,7 @@ Each output row has a value (sats) field, a small read-only percentage label bel
 - **Refusal** (`missingPrevTxProblem()`): a coin that is neither SegWit nor nested SegWit with a known
   redeemScript never goes into a PSBT without its previous transaction. One exception, asked about
   (`prevTxQuestion()`): the software-signer box is ticked and the coin has no WIF, because Bitcoin Core
-  fills it in itself. A hardware wallet and Sparrow do not accept such a file. A P2SH coin among them is
+  fills it in itself. A hardware wallet and Sparrow do not accept such a file. In the offline build the message says how the online page helps (`offlineRoute()`). A P2SH coin among them is
   called "coin", never "legacy": it may be nested SegWit, and `nestedHint()` names the two ways out, its WIF in its
   row or the wallet's ypub (upub on test networks). A WIF in the fetch field finds P2WPKH and P2TR coins only.
 - **PSBT fields**: native SegWit and Taproot carry `witnessUtxo` only, P2SH both, P2PKH and anything else
