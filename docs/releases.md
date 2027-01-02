@@ -13,7 +13,27 @@ approval click would protect nothing: the protections are `main` only, the visib
    **A version that was ever signed is never used again**: after a deleted draft, or a failure after the signing step, take the next number.
    The run refuses a version that is not higher than every `v<version>` tag. If the version itself is released, it is green and does nothing.
 3. `python3 ci/release.py verify <version>`, from an up-to-date `main`. It checks key, version, commit, files and checksum.
-4. Ask the owner before publishing. Afterwards run the same command again: it must say PUBLISHED, and now compares the tag too.
+4. Ask the owner before publishing. Then one of two ways:
+   - the owner clicks Publish on the draft; or
+   - after the owner's yes to this version, a pull request that changes only `ci/approved-release` is merged. The file is one line,
+     `<version> <SHA-256 of dustpan-offline.html>`. `.github/workflows/release-publish.yml` then publishes the draft, if it passes
+     the checks of `verify`, holds exactly that page, and no newer version has a tag.
+     It also refuses a pre-release, a text without the section "Verify before use" as `draft` wrote it, and a release built from the approving commit
+     itself: `VERSION` and its approval are never merged together.
+     Take the checksum from the release run on `main` that made the draft, never from the draft, whose files could have been replaced:
+     it is the line `SHA256:` in the log of the job "Sign", step "Sign", and comes from the job "Build twice". That job's own log shows
+     only the digest of the zip, which is another number.
+
+   Afterwards run the command of step 3 again: it must say PUBLISHED, and now compares the tag too.
+
+- **GitHub cannot know who approved**: whoever can merge can publish. So a session writes the line in `ci/approved-release` only after the
+  owner's yes to that very version. A cloud session cannot publish in another way: its token gets a 403 for changing releases.
+- **A red publishing run** says whether anything was published. "WAS PUBLISHED, but the check afterwards failed", "may be PUBLISHED or not", or a run that was
+  cancelled or timed out: look at the release at once and tell the owner. Any other error of `ci/release.py`: nothing was changed.
+  Running it again is safe: what is published already is only checked, and a draft is published only while `ci/approved-release` on
+  `main` is still the one of that run. To take an approval back before it was carried out, revert the file.
+- **A pull request that changes `VERSION` never changes a workflow.** GitHub's documentation says that `GITHUB_TOKEN` cannot create or update a
+  release whose target commit itself changes files under `.github/workflows`. The draft or the publishing would fail, after the signing.
 
 - **Release code is key code**: everything under `.github/workflows/` (any workflow on `main` can ask for the key), `ci/release.py`,
   `ci/sign-release.sh`, `ci/release-key.asc`, `tools/build-offline.py`, the review gate (`ci/review*`, `ci/*claude-code*`), their tests, and how `VERSION` is used. The `key-crypto` pair writes and reviews it, and a session merges a change to it
@@ -61,15 +81,11 @@ The findings are in the log and the summary of the run; it posts no comments. It
   `startup_failure`, with no job and no log, and cannot be run again. The owner made a policy for `.github/workflows/review.yml` only. A policy
   for all workflows could stop CI and releases.
 
+**A required check** on `main` since 2027-01-02: without its green a pull request cannot be merged. The environment `review` allows only
+`main`, which the owner confirmed in its settings, so a workflow that a pull request brings along cannot use it.
+
 **Measured on GitHub** (2027-01-01, #50 and #51): without the policy the run does not start. With it, a draft was red within seconds and never reached
 Claude. Ready for review, a planted `alert()` was found as a must-fix, with the right rule, in 17 seconds. The check is attached to the head
 commit. Pull requests and later pushes of a cloud session carry the owner's account (#50, #52). The download works on the runner, and the real answer has the expected fields.
 
-**Not yet measured**, replace this list by what later runs show:
-
-1. whether the environment `review` keeps out a workflow that a pull request brings along. GitHub lists the run's deployment under the pull
-   request's branch, so look at the environment's rule itself: only `main`;
-2. whether the check can be made required;
-3. whether the runner refuses to let another process of the same user read the memory of `Runner.Worker`.
-
-The check becomes required only after one green and one red run with the real token.
+**Not yet measured**: whether the runner refuses to let another process of the same user read the memory of `Runner.Worker`.

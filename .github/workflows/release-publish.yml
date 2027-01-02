@@ -1,0 +1,33 @@
+# Publishes the draft release that the owner approved.
+# The approval is a merged change of ci/approved-release: "<version> <SHA-256 of dustpan-offline.html>".
+# A session writes that line only after the owner's yes to this version (docs/releases.md). GitHub cannot check that:
+# whoever can merge to main can publish.
+name: release-publish
+
+on:
+  push:
+    branches: [main]
+    paths: [ci/approved-release]
+
+permissions: {}
+
+# The group of release.yml, so that a draft is never made while another one is published.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish the approved draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check the draft, publish it, download it and check again
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/release.py publish

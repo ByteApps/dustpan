@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ci/sign-release.sh, ci/release.py, .github/workflows/release.yml and the README's verify command.
+"""ci/sign-release.sh, ci/release.py, the workflows release.yml and release-publish.yml, and the README's verify command.
 
 The keys are made here, for this run only, in keyrings of their own. GitHub is a fake `gh`. The scripts run from a
 copy of the repository's files in which only the pinned fingerprint and the public key are replaced.
@@ -274,23 +274,44 @@ if args[:2] == ["release", "create"]:
         if state["tamper"] and path.endswith(state["tamper"]): data += b"x"
         state["blobs"].append(data.hex())
         assets.append({"id": len(state["blobs"]) - 1, "name": os.path.basename(path)})
-    state["releases"].append({"tag_name": args[2], "draft": "--draft" in args, "target_commitish": opt("--target"),
+    state["releases"].append({"id": 4711, "prerelease": False, "tag_name": args[2], "draft": "--draft" in args, "target_commitish": opt("--target"),
                               "html_url": "https://example/draft", "assets": assets, "body": open(opt("--notes-file")).read()})
     save()
     sys.exit(0)
 if args[0] != "api": sys.exit("gh: unexpected " + str(args))
-path = args[-1]
+patch = args[1:3] == ["-X", "PATCH"]
+path = args[3] if patch else args[-1]
 m = re.fullmatch(r"repos/o/r/(.*)", path)
 if not m: sys.exit("gh: wrong repository " + path)
 path = m.group(1)
-if m := re.fullmatch(r"releases/assets/(\d+)", path):
+if patch:  # publishing makes the tag
+    if args[4:] != ["-F", "draft=false", "-f", "make_latest=true"]: sys.exit("gh: unexpected " + str(args))
+    release = next(r for r in state["releases"] if path == f"releases/{r.get('id')}")
+    release["draft"] = False
+    state["tags"][release["tag_name"]] = {"type": "commit", "sha": release["target_commitish"]}
+    state.update(state["on_publish"])
+    save()
+    print(json.dumps({**release, **state["answer"]}))
+elif path == "contents/ci/approved-release?ref=main":
+    if "Accept: application/vnd.github.raw+json" not in args: sys.exit("gh: no Accept header")
+    if state.get("approval") is None: sys.exit("gh: Not Found (HTTP 404)")
+    sys.stdout.buffer.write(state["approval"].encode())
+elif m := re.fullmatch(r"releases/assets/(\d+)", path):
     if "Accept: application/octet-stream" not in args: sys.exit("gh: no Accept header")
     sys.stdout.buffer.write(bytes.fromhex(state["blobs"][int(m.group(1))]))
 elif m := re.fullmatch(r"git/matching-refs/tags/(.*)", path):  # by prefix, as GitHub does
-    print(json.dumps([{"ref": "refs/tags/" + t, "object": o} for t, o in state["tags"].items() if t.startswith(m.group(1))]))
+    shown = {} if state["tags_behind"] else state["tags"]
+    state["tags_behind"] = max(0, state["tags_behind"] - 1)
+    save()
+    print(json.dumps([{"ref": "refs/tags/" + t, "object": o} for t, o in shown.items() if t.startswith(m.group(1))]))
 elif m := re.fullmatch(r"releases\?per_page=100&page=(\d+)", path):
     shown = [r for r in state["releases"] if state["writer"] or not r["draft"]]
     page = int(m.group(1))
+    if state["behind"]:  # the list still shows what was published as a draft
+        shown = [{**r, "draft": True} for r in shown]
+        if len(shown) < 100 * page:  # the last page
+            state["behind"] -= 1
+            save()
     print(json.dumps(shown[100 * (page - 1):100 * page]))
 elif m := re.fullmatch(r"compare/([0-9a-f]{40})\.\.\.main", path):
     print(json.dumps({"status": state["compare"]}))
@@ -304,10 +325,12 @@ def releasing(base: Path, env: dict, a: Key):
     gh = base / "bin/gh"
     gh.write_text(FAKE_GH)
     gh.chmod(0o755)
+    (base / "bin/sitecustomize.py").write_text("import time\ntime.sleep = lambda seconds: None\n")  # Python loads it at its start
     root = tree(base, "release", a)
     state_path, out_path = base / "state.json", base / "out"
     tag = f"v{VERSION}"
-    clean = {"tags": {}, "releases": [], "blobs": [], "calls": [], "compare": "identical", "writer": True, "down": "", "tamper": ""}
+    clean = {"tags": {}, "releases": [], "blobs": [], "calls": [], "compare": "identical", "writer": True, "down": "", "tamper": "",
+             "on_publish": {}, "behind": 0, "tags_behind": 0, "answer": {}}
     old = [{"tag_name": f"v0.0.{n}", "draft": False} for n in range(100)]  # the first page is full
 
     def state():
@@ -317,7 +340,7 @@ def releasing(base: Path, env: dict, a: Key):
         state_path.write_text(json.dumps({**(state() if keep else clean), **(state_changes or {})}))
         out_path.write_text("")
         r = run([sys.executable, "ci/release.py", *args],
-                {**env, "PATH": f"{base / 'bin'}{os.pathsep}{env['PATH']}", "FAKE_GH": str(state_path), "GH_TOKEN": "t",
+                {**env, "PATH": f"{base / 'bin'}{os.pathsep}{env['PATH']}", "FAKE_GH": str(state_path), "PYTHONPATH": str(base / "bin"), "GH_TOKEN": "t",
                  "GITHUB_REPOSITORY": "o/r", "GITHUB_SHA": SHA, "GITHUB_REF": "refs/heads/main",
                  "GITHUB_OUTPUT": str(out_path), "GITHUB_STEP_SUMMARY": str(out_path), **more}, cwd=root)
         r.said, r.out = r.stdout + r.stderr, out_path.read_text()
@@ -412,6 +435,123 @@ def releasing(base: Path, env: dict, a: Key):
     newer = {**public, "tags": {"v2.0.0": commit}, "releases": [{**public["releases"][0], "tag_name": "v2.0.0"}]}
     refused("verify: older signed files under a new version", "the signature is not for v2.0.0", "verify", "2.0.0", state_changes=newer)
 
+    print("\nPublishing the approved draft")
+    approval = root / "ci/approved-release"
+    line = f"{VERSION} {digest}\n"
+    drafted = {**drafted, "releases": [*old, *drafted["releases"]], "tags": lower}  # lower versions are out
+    published = {**public, "releases": [*old, *public["releases"]], "tags": {**lower, tag: commit}}
+    later = {"GITHUB_SHA": OTHER_SHA}  # the merge of the approval comes after the commit that was built
+
+    def patches():
+        return [c for c in state()["calls"] if c[0] != "api" or any(x in " ".join(c) for x in ("-X", "-F", "-f", "--method", "--input"))]
+
+    def publish(text=line, **kw):
+        approval.unlink(missing_ok=True)
+        if text is not None:
+            approval.write_bytes(text.encode())
+        kw["state_changes"] = {"approval": text, **kw["state_changes"]}  # main has the same, unless a test says otherwise
+        return ask("publish", **{**later, **kw})
+
+    def not_published(name, reason, text=line, changes=None, **kw):
+        r = publish(text, state_changes={**drafted, **(changes or {})}, **kw)
+        test(f"publish refuses {name}", r.returncode != 0 and reason in r.said and "Traceback" not in r.said
+             and "PUBLISHED, but" not in r.said and not patches(), r.said)
+
+    for text, name in ((line, "the approved draft"), (line.rstrip(), "also without a newline at the end")):
+        r = publish(text, state_changes=drafted)
+        now = state()
+        test(f"publish: {name}", r.returncode == 0 and "::notice::Published" in r.said and "DRAFT" in r.said and "PUBLISHED" in r.said
+             and now["tags"].get(tag) == commit and not now["releases"][-1]["draft"], r.said)
+        test("publish: one change, of exactly this release", patches() ==
+             [["api", "-X", "PATCH", "repos/o/r/releases/4711", "-F", "draft=false", "-f", "make_latest=true"]], str(patches()))
+    test("publish: downloads all files again afterwards", sum("releases/assets/" in c[-1] for c in now["calls"]) == 6)
+    for behind in ("behind", "tags_behind"):
+        r = publish(state_changes={**drafted, "on_publish": {behind: 2}})
+        test(f"publish: GitHub's list of {'tags' if 'tags' in behind else 'releases'} may be a moment behind", r.returncode == 0
+             and "::notice::Published" in r.said and state()[behind] == 0, r.said)
+    for name, tags in (("", {}), (", also below a newer version", {"v2.0.0": commit})):
+        r = publish(state_changes={**published, "tags": {**published["tags"], **tags}})
+        test(f"publish: already published ends green, and nothing is changed{name}", r.returncode == 0
+             and "::notice::" in r.said and "already published" in r.said and not patches(), r.said)
+
+    not_published("when there is no approval", "must be one line", None)
+    for bad in ("", "\n", VERSION, f"{digest} {VERSION}\n", f"v{line}", f" {line}", f"{line}\n", line * 2, f"{VERSION}  {digest}\n",
+                f"{VERSION} {digest.upper()}\n", f"{VERSION} {digest[:-1]}\n", f"{VERSION} {digest} \n", f"{VERSION} {digest}\r\n",
+                f"# yes\n{line}"):
+        not_published(f"the approval {bad.replace(digest, '<sha>')!r}", "must be one line", bad)
+    for other in ("1.10.9", "1.10.11", "1.10.010", "1.10"):
+        not_published(f"an approval of {other}", f"names {other}, but VERSION is {VERSION}", f"{other} {digest}\n")
+    not_published("another SHA-256", "is not the approved one", f"{VERSION} {'0' * 64}\n")
+    not_published("a published release with another SHA-256", "is not the approved one", f"{VERSION} {'0' * 64}\n", published)
+    not_published("another branch", "on main only", GITHUB_REF="refs/heads/agent/x")
+    mine = drafted["releases"][-1]
+    for name, reason, release in (
+            ("a file too many", "exactly these files", {"assets": [*mine["assets"], {"id": 0, "name": "more.exe"}]}),
+            ("a missing file", "exactly these files", {"assets": mine["assets"][:2]}),
+            ("a draft of a branch", "names no commit", {"target_commitish": "main"}),
+            ("a draft that names another commit", "the signature is not for", {"target_commitish": OTHER_SHA})):
+        not_published(name, reason, changes={"releases": [{**mine, **release}]})
+
+    for name, text in (("was taken back", None), ("names another version by now", f"2.0.0 {digest}\n"), ("differs by one byte", line.rstrip())):
+        not_published(f"when the approval on main {name}", "HTTP 404" if text is None else "is not the one of this run", changes={"approval": text})
+    not_published("a release built from the approving commit itself", "nobody saw the draft", GITHUB_SHA=SHA)
+    not_published("a pre-release", "pre-release", changes={"releases": [{**mine, "prerelease": True}]})
+    for name, body in (("no text", None), ("no section on verifying", "What is new\n"),
+                       ("another commit in its text", mine["body"].replace(SHA, OTHER_SHA)),
+                       ("another SHA-256 in its text", mine["body"].replace(digest, "0" * 64)),
+                       ("another link in its text", mine["body"].replace("github.com/o/r#", "github.com/x/r#"))):
+        not_published(f"a draft with {name}", "lacks the section", changes={"releases": [{**mine, "body": body}]})
+    r = publish(state_changes={**drafted, "releases": [{**mine, "body": mine["body"].strip().replace("\n", "\r\n")}]})
+    test("publish: GitHub may give the text with other line ends", r.returncode == 0 and "::notice::Published" in r.said, r.said)
+
+    def blobs(names, sign=None, text=None):
+        """The release's files, with these replaced."""
+        made = list(drafted["blobs"])
+        if sign:
+            fresh(root, text or "<html>release</html>\n")
+            sign()
+        for asset in mine["assets"]:
+            if asset["name"].removeprefix(PAGE) in names:
+                made[asset["id"]] = (root / "dist" / asset["name"]).read_bytes().hex() if sign else made[asset["id"]] + "78"
+        return made
+
+    everything = ("", ".asc", ".sha256")
+    not_published("a changed page", "signature is not valid", changes={"blobs": blobs([""])})
+    not_published("a signature for an older version", "the signature is not for", changes={"blobs": blobs([".asc"], lambda: a.sign(page, f"v1.10.9 {SHA}"))})
+    not_published("a changed .sha256", ".sha256 does not match", changes={"blobs": blobs([".sha256"])})
+    resigned = blobs(everything, lambda: a.sign(page, f"v{VERSION} {SHA}"), "<html>another</html>\n")
+    not_published("another page with a good signature", "is not the approved one", changes={"blobs": resigned})
+    fresh(root)
+    not_published("when a newer version has a tag", "not higher than v1.10.11", changes={"tags": {**lower, "v1.10.11": commit}})
+    not_published("a draft whose tag exists", "the tag exists already", changes={"tags": {tag: commit}})
+    not_published("two drafts", "there are 2", changes={"releases": [mine, {**mine, "id": 4712}]})
+    not_published("a draft beside a published release", "there are 2", changes={"releases": [mine, {**mine, "id": 4712, "draft": False}]})
+    not_published("when there is no release", "there are 0", changes={"releases": old})
+    not_published("when the token sees no drafts", "there are 0", changes=reader)
+    not_published("a commit that is not on main", "is not on main", changes={"compare": "diverged"})
+    for part in ("matching-refs/tags/" + tag, "matching-refs/tags/v", "releases?", "compare", "releases/assets", "contents/"):
+        not_published(f"when GitHub gives no answer about {part}", "HTTP 502", changes={"down": part})
+
+    r = publish(state_changes={**drafted, "down": "PATCH"})
+    test("publish: no answer to the change itself is red, and called unknown", r.returncode != 0 and "may be PUBLISHED or not" in r.said
+         and "HTTP 502" in r.said and len(patches()) == 1, r.said)
+    for answer in ({"draft": True}, {"draft": None}):
+        r = publish(state_changes={**drafted, "answer": answer})
+        test(f"publish: the answer {answer} to the change is red, and called unknown", r.returncode != 0
+             and "may be PUBLISHED or not" in r.said and "WAS PUBLISHED" not in r.said and len(patches()) == 1, r.said)
+    for name, reason, change in (
+            ("another page with a good signature", "not those that were checked before", {"blobs": resigned}),
+            ("a changed page", "signature", {"blobs": blobs([""])}),
+            ("a tag at another commit", "signature is not for", {"tags": {tag: {"type": "commit", "sha": OTHER_SHA}}}),
+            ("a release that is still a draft", "still a draft", {"tags": {}, "releases": [mine]}),
+            ("a list that never catches up", "the tag exists already", {"behind": 99}),
+            ("no answer from GitHub", "HTTP 502", {"down": "releases?"}),
+            ("an answer that is no release", "html_url", {"releases": [{k: v for k, v in mine.items() if k != "html_url"} | {"draft": False}]})):
+        r = publish(state_changes={**drafted, "on_publish": change})
+        test(f"publish: afterwards {name} is red, and says that it was published", r.returncode != 0 and len(patches()) == 1
+             and "WAS PUBLISHED, but the check afterwards failed" in r.said and reason in r.said
+             and "::notice::Published" not in r.said and "Traceback" not in r.said, r.said)
+
 
 def workflow():
     print("\nThe workflows")
@@ -458,6 +598,18 @@ def workflow():
          uploads == {"build": [f"one/dist/{PAGE}", f"one/dist/{PAGE}.sha256"], "sign": [f"dist/{PAGE}.asc"]}, str(uploads))
     test("the signing script can be started", os.access(ROOT / "ci/sign-release.sh", os.X_OK))
     test("a run is never cancelled by the next", flow["concurrency"] == {"group": "release", "cancel-in-progress": False})
+    publishing = yaml.safe_load((ROOT / ".github/workflows/release-publish.yml").read_text())
+    test("release-publish.yml: a change of ci/approved-release on main is the only trigger",
+         publishing[True] == {"push": {"branches": ["main"], "paths": ["ci/approved-release"]}}, str(publishing[True]))
+    test("release-publish.yml: no permission by default, and never together with release.yml",
+         publishing["permissions"] == {} and publishing["concurrency"] == flow["concurrency"])
+    # The whole job: so no secret, environment, condition or expression in a run block either.
+    test("release-publish.yml: one job that may write contents, with the same checkout and one step",
+         set(publishing) == {"name", True, "permissions", "concurrency", "jobs"} and publishing["jobs"] == {"publish": {
+             "name": "Publish the approved draft", "runs-on": "ubuntu-24.04", "timeout-minutes": 10,
+             "permissions": {"contents": "write"}, "steps": [jobs["draft"]["steps"][0], {
+                 "name": "Check the draft, publish it, download it and check again",
+                 "env": {"GH_TOKEN": "${{ github.token }}"}, "run": "python3 ci/release.py publish"}]}}, str(publishing["jobs"]))
     called = {n: yaml.safe_load((ROOT / f".github/workflows/{n}.yml").read_text()) for n in ("ci", "testnet4")}
     test("ci.yml keeps its triggers and can be called", called["ci"][True] ==
          {"push": {"branches": ["main"]}, "pull_request": {"branches": ["main"]}, "workflow_call": None}, str(called["ci"][True]))
@@ -551,6 +703,9 @@ def texts(base: Path, env: dict, a: Key, b: Key, old: Key, gone: Key):
     version = (ROOT / "VERSION").read_text()
     test("VERSION is one line like 1.6.1", bool(re.fullmatch(r"(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}\n", version, re.A)), repr(version))
     test("VERSION has its release notes", version == "1.6.0\n" or (ROOT / f"release-notes/{version.strip()}.md").is_file())
+    approval = ROOT / "ci/approved-release"  # missing until the first release is published this way
+    test("ci/approved-release is missing, or one line: version and SHA-256", not approval.exists()
+         or bool(re.fullmatch(rb"(0|[1-9]\d*)(\.(0|[1-9]\d*)){2} [0-9a-f]{64}\n", approval.read_bytes())))
     pages = [ROOT / "README.md", ROOT / "CLAUDE.md", *(ROOT / "release-notes").glob("*.md"), *(ROOT / "docs").glob("*.md")]
     test("no template braces in what GitHub Pages builds", not [p.name for p in pages if re.search(r"\{\{|\{%", p.read_text(encoding="utf-8"))])
 
