@@ -5,14 +5,14 @@ repository. `CLAUDE.md` has the architecture and the working rules; this file ha
 what is not proven yet.
 
 **Most important:** `main` is the live site, and people sign real money with it. No pull request and no issue is open
-(apart from the one that updates this file), and v1.6.0 is released.
+(apart from the one that updates this file), and v1.7.0 is released.
 
 ## State
 
 | | |
 |---|---|
-| `main` | `2a84445` (#56) before this update. It has the fix for legacy coins in the offline file (#57), which is not in v1.7.0 |
-| Latest release | v1.7.0 is signed and drafted (2027-01-02), built from `7fdfc64` (#54); it was still a draft when this was written. The first real signing on GitHub worked, and the testnet4 wallet does reach the called `testnet4.yml`. Until it is published, v1.6.0 is the latest, without the fixes of #53 |
+| `main` | `d04fe02` (#58) before this update. It has the fix for legacy coins in the offline file (#57), which is not in v1.7.0 |
+| Latest release | v1.7.0, built from `7fdfc64` (#54), signed by GitHub and published on 2027-01-02 by the merge of `ci/approved-release` (#58): the first real run of both. Its tag and files were verified afterwards |
 | `testnet4.yml` on `main` | last run by hand 2027-01-02 02:26 UTC, on `fb6bc7e`: green. Green again in the release run on `7fdfc64`, the same day |
 
 ## Shipped lately
@@ -74,8 +74,7 @@ fee rate on legacy coins.
    Next step: when it fails again, read `clicks` in its output.
 3. **v1.7.0 lacks #57**: its offline file cannot sweep a legacy coin (address starting with 1) with its WIF, and its notes say so. The fix
    is on `main` and needs the next version.
-4. **Publishing by a merged `ci/approved-release` has never run on GitHub.** The tests use a fake `gh`. Watch the first run.
-5. **Keys expire:** the release key on 2028-01-01, the owner's key of the releases up to v1.6.0 on 2027-09-29.
+4. **Keys expire:** the release key on 2028-01-01, the owner's key of the releases up to v1.6.0 on 2027-09-29.
 
 ## Setup
 
